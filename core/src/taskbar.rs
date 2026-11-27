@@ -1,0 +1,681 @@
+//! Hide and restore the Windows taskbar, and keep it hidden while the bar runs.
+//!
+//! Rules (Sajjad):
+//! - Maximized windows run under our floating bar: when the Windows taskbar is hidden, every monitor's work area is
+//!   the whole monitor (SPI_SETWORKAREA). No app bar space is reserved. A restore puts the saved work areas back.
+//! - The taskbar's auto-hide setting is never touched (it is saved by Windows; a crash would leave it changed).
+//! - If the bar crashes, is killed or quits, the Windows taskbar MUST come back. Layers:
+//!   1. clean quit / WM_ENDSESSION / Ctrl+C / panic hook restore in process;
+//!   2. `rtb-guard.exe`, a separate tiny process that waits on the bar process and restores when it ends in any way
+//!      (spawned through a short-lived middle process, so killing the bar's process tree does not kill it);
+//!      the bar starts a new guard when the guard dies;
+//!   3. `rtb restore-taskbar` always works (also with no state file).
+//! - The state file is written BEFORE anything is changed (write-ahead), and the original work areas are kept
+//!   while the taskbar is hidden, so a second hide never saves our own full-screen areas as "original".
+//!
+//! Tests never touch the real taskbar: `Target::Fake` aims at windows with a test class name (prefix `RtbFake`) on a
+//! hidden desktop, and only simulates work-area changes. Hiding the REAL taskbar needs `allow_real(true)`, which only
+//! the CLI flag `--real-taskbar` sets.
+use crate::monitors;
+use crate::util::*;
+use serde_json::{Value, json};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+use windows::Win32::Foundation::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::PCWSTR;
+
+pub const FAKE_PREFIX: &str = "RtbFake";
+pub const OWNER_CLASS: &str = "RustTaskbarOwner";
+
+static ALLOW_REAL: AtomicBool = AtomicBool::new(false);
+
+/// Let this process hide the REAL Windows taskbar (only the bar app and `rtb taskbar hold --real-taskbar`).
+pub fn allow_real(yes: bool) {
+    ALLOW_REAL.store(yes, Ordering::SeqCst);
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Target {
+    Real,
+    /// Test windows: primary class = the name, secondary class = the name + "2".
+    Fake(String),
+}
+
+impl Target {
+    pub fn parse(s: &str) -> Res<Target> {
+        if s.eq_ignore_ascii_case("real") {
+            return Ok(Target::Real);
+        }
+        let c = s.strip_prefix("fake:").unwrap_or(s);
+        Target::fake(c)
+    }
+    pub fn fake(class: &str) -> Res<Target> {
+        if !class.starts_with(FAKE_PREFIX) || !class.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return Err(format!("a test class name must start with {FAKE_PREFIX} and use only letters, digits and _"));
+        }
+        Ok(Target::Fake(class.to_string()))
+    }
+    pub fn id(&self) -> String {
+        match self {
+            Target::Real => "real".into(),
+            Target::Fake(c) => format!("fake:{c}"),
+        }
+    }
+    pub fn is_real(&self) -> bool {
+        matches!(self, Target::Real)
+    }
+    pub fn classes(&self) -> [String; 2] {
+        match self {
+            Target::Real => ["Shell_TrayWnd".into(), "Shell_SecondaryTrayWnd".into()],
+            Target::Fake(c) => [c.clone(), format!("{c}2")],
+        }
+    }
+    pub fn state_path(&self) -> PathBuf {
+        let n = match self {
+            Target::Real => "taskbar-real.json".to_string(),
+            Target::Fake(c) => format!("taskbar-{c}.json"),
+        };
+        data_dir().join(n)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// state file
+
+#[derive(Clone, Debug, Default)]
+pub struct State {
+    pub hidden: bool,
+    pub owner_pid: u32,
+    pub guard_pid: u32,
+    /// (monitor rect, its work area) as they were before the first hide
+    pub saved: Vec<(RECT, RECT)>,
+    /// fake target only: the work areas we would have set (nothing is applied for a fake target)
+    pub simulated: Vec<RECT>,
+}
+
+impl State {
+    pub fn load(t: &Target) -> State {
+        let Ok(s) = std::fs::read_to_string(t.state_path()) else { return State::default() };
+        let Ok(v) = serde_json::from_str::<Value>(&s) else { return State::default() };
+        let rects = |k: &str| -> Vec<RECT> { v[k].as_array().map(|a| a.iter().filter_map(rect_from_json).collect()).unwrap_or_default() };
+        let saved = v["saved"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|e| Some((rect_from_json(&e["monitor"])?, rect_from_json(&e["work"])?))).collect())
+            .unwrap_or_default();
+        State {
+            hidden: v["hidden"].as_bool().unwrap_or(false),
+            owner_pid: v["owner_pid"].as_u64().unwrap_or(0) as u32,
+            guard_pid: v["guard_pid"].as_u64().unwrap_or(0) as u32,
+            saved,
+            simulated: rects("simulated"),
+        }
+    }
+    pub fn json(&self) -> Value {
+        json!({
+            "hidden": self.hidden, "owner_pid": self.owner_pid, "guard_pid": self.guard_pid,
+            "saved": self.saved.iter().map(|(m, w)| json!({"monitor": rect_json(m), "work": rect_json(w)})).collect::<Vec<_>>(),
+            "simulated": self.simulated.iter().map(rect_json).collect::<Vec<_>>(),
+        })
+    }
+    pub fn save(&self, t: &Target) -> Res<()> {
+        let mut v = self.json();
+        v["target"] = json!(t.id());
+        write_atomic(&t.state_path(), serde_json::to_string_pretty(&v).unwrap().as_bytes())
+    }
+}
+
+/// Update one field of the state file under a lock (owner and guard both write it).
+static STATE_LOCK: Mutex<()> = Mutex::new(());
+
+pub fn set_guard_pid(t: &Target, pid: u32) {
+    let _g = STATE_LOCK.lock();
+    let mut st = State::load(t);
+    st.guard_pid = pid;
+    let _ = st.save(t);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// windows of the target
+
+/// Every top-level window of the target's two classes on this thread's desktop.
+pub fn tray_windows(t: &Target) -> Vec<HWND> {
+    let mut out = vec![];
+    for c in t.classes() {
+        let cw = wide(&c);
+        let mut after: Option<HWND> = None;
+        for _ in 0..64 {
+            match unsafe { FindWindowExW(None, after, PCWSTR(cw.as_ptr()), PCWSTR::null()) } {
+                Ok(h) if !h.is_invalid() => {
+                    out.push(h);
+                    after = Some(h);
+                }
+                _ => break,
+            }
+        }
+    }
+    out
+}
+
+fn visible(h: HWND) -> bool {
+    unsafe { IsWindowVisible(h).as_bool() }
+}
+
+fn win_rect(h: HWND) -> RECT {
+    let mut r = RECT::default();
+    unsafe {
+        let _ = GetWindowRect(h, &mut r);
+    }
+    r
+}
+
+/// Show or hide without waiting on the window's thread (a hung Explorer never hangs the bar or the guard), then
+/// wait up to `wait` for the change to show.
+fn show_all(ws: &[HWND], show: bool, wait: Duration) {
+    let cmd = if show { SW_SHOWNA } else { SW_HIDE };
+    for &h in ws {
+        if visible(h) != show {
+            unsafe {
+                let _ = ShowWindowAsync(h, cmd);
+            }
+        }
+    }
+    let t0 = Instant::now();
+    while t0.elapsed() < wait && ws.iter().any(|&h| visible(h) != show && unsafe { IsWindow(Some(h)).as_bool() }) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+pub fn status(t: &Target) -> Value {
+    let ws: Vec<Value> = tray_windows(t)
+        .into_iter()
+        .map(|h| json!({"hwnd": h.0 as isize, "class": class_name(h), "visible": visible(h), "rect": rect_json(&win_rect(h))}))
+        .collect();
+    let mons: Vec<Value> = monitors::list().iter().map(|m| json!({"rect": rect_json(&m.rect), "work": rect_json(&m.work)})).collect();
+    json!({"target": t.id(), "state_file": t.state_path().display().to_string(), "state": State::load(t).json(), "windows": ws, "monitors": mons, "work_area_changes_real": t.is_real()})
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// work areas
+
+/// Work area of a monitor when the Windows taskbar `tray` sits on one of its edges (used to restore when no saved
+/// value exists). A tray that is not on an edge of the monitor leaves the monitor rect.
+pub fn work_from_tray(mon: &RECT, tray: &RECT) -> RECT {
+    let mut w = *mon;
+    if monitors::overlap(mon, tray) == 0 {
+        return w;
+    }
+    let full_w = tray.left <= mon.left && tray.right >= mon.right;
+    let full_h = tray.top <= mon.top && tray.bottom >= mon.bottom;
+    if full_w && tray.bottom >= mon.bottom && tray.top > mon.top {
+        w.bottom = tray.top;
+    } else if full_w && tray.top <= mon.top && tray.bottom < mon.bottom {
+        w.top = tray.bottom;
+    } else if full_h && tray.left <= mon.left && tray.right < mon.right {
+        w.left = tray.right;
+    } else if full_h && tray.right >= mon.right && tray.left > mon.left {
+        w.right = tray.left;
+    }
+    w
+}
+
+/// What a restore sets: per current monitor, the saved work area (same monitor rect), else the one the tray
+/// windows imply. Only monitors whose work area differs are listed: (monitor, new work area).
+pub fn restore_plan(saved: &[(RECT, RECT)], mons: &[(RECT, RECT)], trays: &[RECT]) -> Vec<(RECT, RECT)> {
+    let mut out = vec![];
+    for (mon, cur) in mons {
+        let want = match saved.iter().find(|(m, _)| rect_eq(m, mon)) {
+            Some((_, w)) => *w,
+            None => {
+                let tray = trays.iter().max_by_key(|t| monitors::overlap(mon, t)).filter(|t| monitors::overlap(mon, t) > 0);
+                match tray {
+                    Some(t) => work_from_tray(mon, t),
+                    None => *cur,
+                }
+            }
+        };
+        if !rect_eq(&want, cur) {
+            out.push((*mon, want));
+        }
+    }
+    out
+}
+
+fn set_work_area(r: &RECT) -> Res<()> {
+    use windows::Win32::UI::WindowsAndMessaging::{SPI_SETWORKAREA, SPIF_SENDCHANGE, SystemParametersInfoW};
+    let mut rr = *r;
+    unsafe { SystemParametersInfoW(SPI_SETWORKAREA, 0, Some(&mut rr as *mut _ as *mut _), SPIF_SENDCHANGE) }.map_err(|e| format!("SPI_SETWORKAREA: {}", e.message()))
+}
+
+/// Make every monitor's work area the whole monitor (real target), or record it (fake target).
+/// Returns the monitors changed.
+pub fn apply_full_work_area(t: &Target, st: &mut State) -> Vec<RECT> {
+    let mut changed = vec![];
+    for m in monitors::list() {
+        if rect_eq(&m.work, &m.rect) {
+            continue;
+        }
+        if t.is_real() {
+            if set_work_area(&m.rect).is_ok() {
+                changed.push(m.rect);
+            }
+        } else if !st.simulated.iter().any(|r| rect_eq(r, &m.rect)) {
+            st.simulated.push(m.rect);
+            changed.push(m.rect);
+        }
+    }
+    changed
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// hide / restore
+
+pub fn hide(t: &Target, owner_pid: u32) -> Res<Value> {
+    if t.is_real() && !ALLOW_REAL.load(Ordering::SeqCst) {
+        return Err("hiding the real Windows taskbar needs the explicit --real-taskbar flag".into());
+    }
+    let _g = STATE_LOCK.lock();
+    let mut st = State::load(t);
+    if !st.hidden {
+        st.saved = monitors::list().iter().map(|m| (m.rect, m.work)).collect();
+        st.simulated.clear();
+    }
+    st.hidden = true;
+    st.owner_pid = owner_pid;
+    st.save(t)?; // write-ahead: the guard can always undo what follows
+    let ws = tray_windows(t);
+    show_all(&ws, false, Duration::from_millis(300));
+    let changed = apply_full_work_area(t, &mut st);
+    st.save(t)?;
+    Ok(json!({"target": t.id(), "hidden_windows": ws.len(), "work_areas_set": changed.iter().map(rect_json).collect::<Vec<_>>(), "simulated": !t.is_real()}))
+}
+
+/// Bring the taskbar back. Safe to run any time: with nothing hidden it changes nothing. `dry` only reports.
+pub fn restore(t: &Target, dry: bool) -> Res<Value> {
+    let _g = STATE_LOCK.lock();
+    let mut st = State::load(t);
+    let ws = tray_windows(t);
+    let to_show: Vec<HWND> = ws.iter().copied().filter(|&h| !visible(h)).collect();
+    let mons: Vec<(RECT, RECT)> = monitors::list().iter().map(|m| (m.rect, m.work)).collect();
+    let trays: Vec<RECT> = ws.iter().map(|&h| win_rect(h)).collect();
+    // work areas are put back only when we changed them (state says hidden); a plain restore with nothing hidden
+    // never writes a work area
+    let plan = if st.hidden && t.is_real() { restore_plan(&st.saved, &mons, &trays) } else { vec![] };
+    let report = json!({
+        "target": t.id(), "dry_run": dry, "was_hidden": st.hidden, "windows_to_show": to_show.len(),
+        "work_areas": plan.iter().map(|(m, w)| json!({"monitor": rect_json(m), "work": rect_json(w)})).collect::<Vec<_>>(),
+        "simulated_cleared": st.simulated.len(),
+    });
+    if dry {
+        return Ok(report);
+    }
+    show_all(&to_show, true, Duration::from_millis(500));
+    let mut errs = vec![];
+    for (_, w) in &plan {
+        if let Err(e) = set_work_area(w) {
+            errs.push(e);
+        }
+    }
+    st.hidden = false;
+    st.simulated.clear();
+    st.save(t)?;
+    let mut r = report;
+    r["shown_now"] = json!(to_show.iter().filter(|&&h| visible(h)).count());
+    r["errors"] = json!(errs);
+    Ok(r)
+}
+
+pub fn process_alive(pid: u32) -> bool {
+    use windows::Win32::System::Threading::*;
+    if pid == 0 {
+        return false;
+    }
+    unsafe {
+        let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) else { return false };
+        let alive = WaitForSingleObject(h, 0) == WAIT_TIMEOUT;
+        let _ = CloseHandle(h);
+        alive
+    }
+}
+
+pub fn log(line: &str) {
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(data_dir().join("guard.log")) {
+        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+        let _ = writeln!(f, "{t} pid={} {line}", std::process::id());
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// guard process
+
+/// rtb-guard.exe next to this exe.
+pub fn guard_exe() -> Option<PathBuf> {
+    let p = std::env::current_exe().ok()?.with_file_name("rtb-guard.exe");
+    p.is_file().then_some(p)
+}
+
+fn spawn(cmd: &str, flags: windows::Win32::System::Threading::PROCESS_CREATION_FLAGS) -> Res<windows::Win32::System::Threading::PROCESS_INFORMATION> {
+    use windows::Win32::System::Threading::*;
+    let mut cw = wide(cmd);
+    let si = STARTUPINFOW { cb: size_of::<STARTUPINFOW>() as u32, ..Default::default() };
+    let mut pi = PROCESS_INFORMATION::default();
+    unsafe { CreateProcessW(None, Some(windows::core::PWSTR(cw.as_mut_ptr())), None, None, false, flags, None, PCWSTR::null(), &si, &mut pi) }
+        .map_err(|e| e.message())?;
+    Ok(pi)
+}
+
+/// Start a guard for `owner_pid`, detached from our process tree: a middle `rtb-guard --detach` starts the real
+/// guard and exits with its PID as the exit code. Returns the guard's PID.
+pub fn spawn_guard(t: &Target, owner_pid: u32) -> Res<u32> {
+    use windows::Win32::System::Threading::*;
+    let exe = guard_exe().ok_or("rtb-guard.exe is missing next to this program")?;
+    let cmd = format!("\"{}\" --detach --owner {owner_pid} --target {} --data \"{}\"", exe.display(), t.id(), data_dir().display());
+    let pi = spawn(&cmd, CREATE_NO_WINDOW)?;
+    unsafe {
+        let _ = CloseHandle(pi.hThread);
+        let w = WaitForSingleObject(pi.hProcess, 5000);
+        let mut code = 0u32;
+        let _ = GetExitCodeProcess(pi.hProcess, &mut code);
+        let _ = CloseHandle(pi.hProcess);
+        if w != WAIT_OBJECT_0 || code == 0 || code == 259 {
+            return Err("the guard did not start".into());
+        }
+        Ok(code)
+    }
+}
+
+/// For `rtb-guard --detach`: start the real guard (breaking away from a job when allowed) and return its PID.
+pub fn spawn_guard_child(args: &str) -> Res<u32> {
+    use windows::Win32::System::Threading::*;
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let cmd = format!("\"{}\" {args}", exe.display());
+    let pi = spawn(&cmd, CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB).or_else(|_| spawn(&cmd, CREATE_NO_WINDOW))?;
+    unsafe {
+        let _ = CloseHandle(pi.hThread);
+        let _ = CloseHandle(pi.hProcess);
+    }
+    Ok(pi.dwProcessId)
+}
+
+/// The guard's whole job: wait for the owner to end, then restore when the state says hidden.
+pub fn guard_main(t: &Target, owner_pid: u32) {
+    use windows::Win32::System::Threading::*;
+    log(&format!("guard started for owner {owner_pid} target {}", t.id()));
+    unsafe {
+        if let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE, false, owner_pid) {
+            WaitForSingleObject(h, INFINITE);
+            let _ = CloseHandle(h);
+        }
+    }
+    let st = State::load(t);
+    if st.hidden && (st.owner_pid == owner_pid || !process_alive(st.owner_pid)) {
+        match restore(t, false) {
+            Ok(r) => log(&format!("owner {owner_pid} ended: restored {r}")),
+            Err(e) => log(&format!("owner {owner_pid} ended: restore FAILED {e}")),
+        }
+    } else {
+        log(&format!("owner {owner_pid} ended: nothing to restore"));
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// owner: keeps the taskbar hidden while it runs
+
+const WM_GUARD_DIED: u32 = WM_APP + 1;
+const T_POLL: usize = 1;
+const T_REHIDE: usize = 2;
+const T_WORKAREA: usize = 3;
+
+static OWNER_TARGET: Mutex<Option<Target>> = Mutex::new(None);
+static MSG_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+static QUITTING: AtomicBool = AtomicBool::new(false);
+static GUARD_ON: AtomicBool = AtomicBool::new(true);
+static OWNER_HWND: AtomicIsize = AtomicIsize::new(0);
+static REHIDES: AtomicU32 = AtomicU32::new(0);
+static WORKAREA_FIXES: Mutex<Vec<Instant>> = Mutex::new(vec![]);
+
+fn owner_target() -> Option<Target> {
+    OWNER_TARGET.lock().ok()?.clone()
+}
+
+fn start_guard_watch(t: &Target) {
+    if !GUARD_ON.load(Ordering::SeqCst) {
+        return;
+    }
+    match spawn_guard(t, std::process::id()) {
+        Ok(pid) => {
+            set_guard_pid(t, pid);
+            log(&format!("owner: guard {pid} running"));
+            std::thread::spawn(move || {
+                use windows::Win32::System::Threading::*;
+                unsafe {
+                    if let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+                        WaitForSingleObject(h, INFINITE);
+                        let _ = CloseHandle(h);
+                    }
+                    let hw = HWND(OWNER_HWND.load(Ordering::SeqCst) as *mut _);
+                    let _ = PostMessageW(Some(hw), WM_GUARD_DIED, WPARAM(pid as usize), LPARAM(0));
+                }
+            });
+        }
+        Err(e) => log(&format!("owner: guard failed to start: {e}")),
+    }
+}
+
+fn rehide(t: &Target) {
+    let ws = tray_windows(t);
+    if ws.iter().any(|&h| visible(h)) {
+        REHIDES.fetch_add(1, Ordering::SeqCst);
+        show_all(&ws, false, Duration::from_millis(100));
+    }
+}
+
+/// Explorer may put its work area back (display change, Explorer restart). Put ours back, at most 10 times a
+/// minute, so a fight with Explorer can never become a busy loop.
+fn fix_work_area(t: &Target) {
+    let Ok(mut v) = WORKAREA_FIXES.lock() else { return };
+    v.retain(|t0| t0.elapsed() < Duration::from_secs(60));
+    if v.len() >= 10 {
+        return;
+    }
+    let mut st = State::load(t);
+    if !st.hidden {
+        return;
+    }
+    if !apply_full_work_area(t, &mut st).is_empty() {
+        v.push(Instant::now());
+        let _ = st.save(t);
+    }
+}
+
+fn restore_now(why: &str) {
+    if let Some(t) = owner_target() {
+        match restore(&t, false) {
+            Ok(_) => log(&format!("owner: restored ({why})")),
+            Err(e) => log(&format!("owner: restore failed ({why}): {e}")),
+        }
+    }
+}
+
+unsafe extern "system" fn owner_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        let tc = MSG_TASKBAR_CREATED.load(Ordering::SeqCst);
+        if m != 0 && m == tc {
+            // Explorer (re)started and made a new taskbar: hide it now and once more a moment later
+            if let Some(t) = owner_target() {
+                log("owner: TaskbarCreated");
+                let _ = hide(&t, std::process::id());
+                SetTimer(Some(h), T_REHIDE, 400, None);
+            }
+            return LRESULT(0);
+        }
+        match m {
+            WM_TIMER => {
+                if let Some(t) = owner_target() {
+                    match wp.0 {
+                        T_POLL => rehide(&t),
+                        T_REHIDE => {
+                            let _ = KillTimer(Some(h), T_REHIDE);
+                            rehide(&t);
+                            fix_work_area(&t);
+                        }
+                        T_WORKAREA => {
+                            let _ = KillTimer(Some(h), T_WORKAREA);
+                            fix_work_area(&t);
+                        }
+                        _ => {}
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_SETTINGCHANGE if wp.0 == SPI_SETWORKAREA.0 as usize => {
+                SetTimer(Some(h), T_WORKAREA, 150, None);
+                LRESULT(0)
+            }
+            WM_DISPLAYCHANGE => {
+                SetTimer(Some(h), T_WORKAREA, 500, None);
+                DefWindowProcW(h, m, wp, lp)
+            }
+            WM_GUARD_DIED => {
+                if !QUITTING.load(Ordering::SeqCst) {
+                    log(&format!("owner: guard {} ended, starting a new one", wp.0));
+                    if let Some(t) = owner_target() {
+                        start_guard_watch(&t);
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_QUERYENDSESSION => LRESULT(1),
+            WM_ENDSESSION => {
+                if wp.0 != 0 {
+                    QUITTING.store(true, Ordering::SeqCst);
+                    restore_now("session end");
+                }
+                LRESULT(0)
+            }
+            WM_CLOSE => {
+                QUITTING.store(true, Ordering::SeqCst);
+                restore_now("quit");
+                let _ = DestroyWindow(h);
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                PostQuitMessage(0);
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(h, m, wp, lp),
+        }
+    }
+}
+
+unsafe extern "system" fn ctrl_handler(_ev: u32) -> windows::core::BOOL {
+    QUITTING.store(true, Ordering::SeqCst);
+    restore_now("console close");
+    let hw = HWND(OWNER_HWND.load(Ordering::SeqCst) as *mut _);
+    unsafe {
+        let _ = PostMessageW(Some(hw), WM_CLOSE, WPARAM(0), LPARAM(0));
+    }
+    windows::core::BOOL(1)
+}
+
+pub struct HoldOpts {
+    pub target: Target,
+    /// run the guard process (tests turn it off only for the "guard gone" case)
+    pub guard: bool,
+    /// how often to check that the taskbar is still hidden
+    pub poll_ms: u32,
+}
+
+/// Hide the taskbar and keep it hidden until WM_CLOSE / session end, then restore. Blocks (runs a message loop).
+/// The owner window is top-level (message-only windows do not get the TaskbarCreated broadcast), never shown,
+/// class `RustTaskbarOwner`, title = the target id.
+pub fn hold(o: HoldOpts) -> Res<()> {
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    *OWNER_TARGET.lock().map_err(|_| "lock")? = Some(o.target.clone());
+    GUARD_ON.store(o.guard, Ordering::SeqCst);
+    QUITTING.store(false, Ordering::SeqCst);
+    unsafe {
+        MSG_TASKBAR_CREATED.store(RegisterWindowMessageW(windows::core::w!("TaskbarCreated")), Ordering::SeqCst);
+        let inst = GetModuleHandleW(None).map_err(|e| e.message())?;
+        let cls = wide(OWNER_CLASS);
+        let wc = WNDCLASSW { lpfnWndProc: Some(owner_proc), hInstance: inst.into(), lpszClassName: PCWSTR(cls.as_ptr()), ..Default::default() };
+        RegisterClassW(&wc);
+        let title = wide(&o.target.id());
+        let h = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, PCWSTR(cls.as_ptr()), PCWSTR(title.as_ptr()), WS_POPUP, 0, 0, 0, 0, None, None, Some(inst.into()), None)
+            .map_err(|e| e.message())?;
+        OWNER_HWND.store(h.0 as isize, Ordering::SeqCst);
+        // panics and console close restore too (the guard is the last line)
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |p| {
+            restore_now("panic");
+            prev(p);
+        }));
+        let _ = windows::Win32::System::Console::SetConsoleCtrlHandler(Some(ctrl_handler), true);
+        if let Err(e) = hide(&o.target, std::process::id()) {
+            let _ = DestroyWindow(h);
+            return Err(e);
+        }
+        start_guard_watch(&o.target);
+        SetTimer(Some(h), T_POLL, o.poll_ms.max(100), None);
+        log(&format!("owner: holding {}", o.target.id()));
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    Ok(())
+}
+
+pub fn rehide_count() -> u32 {
+    REHIDES.load(Ordering::SeqCst)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn r(l: i32, t: i32, rr: i32, b: i32) -> RECT {
+        RECT { left: l, top: t, right: rr, bottom: b }
+    }
+    #[test]
+    fn target_names() {
+        assert!(Target::parse("real").unwrap().is_real());
+        assert_eq!(Target::parse("fake:RtbFakeTray1").unwrap(), Target::Fake("RtbFakeTray1".into()));
+        assert!(Target::parse("fake:Shell_TrayWnd").is_err());
+        assert!(Target::fake("RtbFake x").is_err());
+        assert_eq!(Target::Fake("RtbFakeA".into()).classes()[1], "RtbFakeA2");
+    }
+    #[test]
+    fn real_hide_needs_opt_in() {
+        allow_real(false);
+        assert!(hide(&Target::Real, 1).is_err());
+    }
+    #[test]
+    fn work_area_from_tray_edges() {
+        let m = r(0, 0, 1920, 1080);
+        assert_eq!(rect_json(&work_from_tray(&m, &r(0, 1032, 1920, 1080))), rect_json(&r(0, 0, 1920, 1032)));
+        assert_eq!(rect_json(&work_from_tray(&m, &r(0, 0, 1920, 48))), rect_json(&r(0, 48, 1920, 1080)));
+        assert_eq!(rect_json(&work_from_tray(&m, &r(0, 0, 62, 1080))), rect_json(&r(62, 0, 1920, 1080)));
+        assert_eq!(rect_json(&work_from_tray(&m, &r(1858, 0, 1920, 1080))), rect_json(&r(0, 0, 1858, 1080)));
+        // tray on another monitor: unchanged
+        assert_eq!(rect_json(&work_from_tray(&m, &r(1920, 1032, 3840, 1080))), rect_json(&m));
+    }
+    #[test]
+    fn restore_plan_prefers_saved_and_skips_equal() {
+        let m1 = r(0, 0, 1920, 1080);
+        let m2 = r(1920, 0, 3840, 1080);
+        let saved = vec![(m1, r(0, 0, 1920, 1040))];
+        let mons = vec![(m1, m1), (m2, m2)];
+        let trays = vec![r(0, 1032, 1920, 1080), r(1920, 1032, 3840, 1080)];
+        let p = restore_plan(&saved, &mons, &trays);
+        assert_eq!(p.len(), 2);
+        assert_eq!(rect_json(&p[0].1), rect_json(&r(0, 0, 1920, 1040))); // saved value wins
+        assert_eq!(rect_json(&p[1].1), rect_json(&r(1920, 0, 3840, 1032))); // from its tray
+        // already right: nothing to do
+        let mons = vec![(m1, r(0, 0, 1920, 1040))];
+        assert!(restore_plan(&saved, &mons, &trays).is_empty());
+    }
+}

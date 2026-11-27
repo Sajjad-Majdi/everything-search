@@ -1,0 +1,37 @@
+[package]
+name = "rtbcore"
+version = "0.1.0"
+edition = "2024"
+description = "Rust Taskbar: core backend (taskbar control, window list, apps, search, settings, media, progress) and the rtb CLI"
+
+[lib]
+name = "rtbcore"
+path = "src/lib.rs"
+
+# rtb.exe: console CLI and probes for agents and scripts (JSON out)
+[[bin]]
+name = "rtb"
+path = "src/bin/rtb.rs"
+
+# rtb-guard.exe: tiny watchdog; brings the Windows taskbar back when the bar process ends in any way
+[[bin]]
+name = "rtb-guard"
+path = "src/bin/rtb-guard.rs"
+
+[dependencies]
+serde_json = "1.0.151"
+windows-core = "0.61"
+windows-future = "0.2"
+windows = { version = "0.61", features = [
+  "Win32_Foundation", "Win32_Security", "Win32_System_Threading", "Win32_System_StationsAndDesktops",
+  "Win32_System_LibraryLoader", "Win32_System_Console", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel",
+  "Win32_System_Registry", "Win32_System_Pipes", "Win32_System_IO", "Win32_Storage_FileSystem",
+  "Win32_System_DataExchange", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant",
+  "Win32_System_Ole", "Win32_System_Wmi", "Win32_System_Power", "Win32_System_SystemInformation", "Win32_System_WinRT",
+  "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_Shell_PropertiesSystem",
+  "Win32_UI_Accessibility", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_TextServices",
+  "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_Graphics_Imaging",
+  "Win32_Storage_EnhancedStorage", "Win32_Storage_Packaging_Appx","Win32_Devices_FunctionDiscovery", "Win32_Devices_Display",
+  "Win32_Media_Audio", "Win32_Media_Audio_Endpoints", "Win32_NetworkManagement_WiFi", "Win32_Globalization",
+  "Foundation", "Foundation_Collections", "Media_Control", "Devices_Radios", "Storage_Streams", "UI_ViewManagement",
+] }
