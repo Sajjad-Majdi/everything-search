@@ -1638,6 +1638,10 @@ pub fn run(target: Option<taskbar::Target>, quit_after: Option<u64>, win_key: bo
     // shut down: windows hidden by workspaces come back, then the taskbar
     with_app(|a| a.show_all_workspaces());
     stop.store(true, Ordering::SeqCst);
+    // our tray host (class Shell_TrayWnd, on THIS thread) goes first: the restore below asks "Shell_TrayWnd" to
+    // put auto-hide back (SHAppBarMessage), and while this thread waits in join() it could never answer
+    // (real run 2: `rtb quit` hung until the bar was killed and the guard restored)
+    tray::stop();
     if let Some(h) = holder {
         taskbar::release();
         let _ = h.join();

@@ -203,7 +203,7 @@ pub fn status(t: &Target) -> Value {
         .map(|h| json!({"hwnd": h.0 as isize, "class": class_name(h), "visible": visible(h), "rect": rect_json(&win_rect(h))}))
         .collect();
     let mons: Vec<Value> = monitors::list().iter().map(|m| json!({"rect": rect_json(&m.rect), "work": rect_json(&m.work)})).collect();
-    json!({"target": t.id(), "state_file": t.state_path().display().to_string(), "state": State::load(t).json(), "windows": ws, "monitors": mons, "work_area_changes_real": t.is_real()})
+    json!({"target": t.id(), "state_file": t.state_path().display().to_string(), "state": State::load(t).json(), "windows": ws, "monitors": mons, "work_area_changes_real": t.is_real(), "autohide_state": appbar_state(t)})
 }
 
 // ---------------------------------------------------------------------------------------------------------------
