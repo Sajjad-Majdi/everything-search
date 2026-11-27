@@ -22,6 +22,26 @@ Search helpers
   layout-fix TEXT                               the text as typed on the other layout (FA <-> EN)
   calc EXPR                                     calculator answer
   clock                                         12-hour time, Persian and Gregorian dates
+Search
+  apps                                          installed apps (shell:AppsFolder)
+  search TEXT [--no-files]                      the bar's search: apps, windows, settings, calculator, files
+  files TEXT [--max N]                          files through Everything
+  launch APP_ID [--apply]                       start an app (dry run unless --apply)
+Settings (read; every change is a dry run unless --apply)
+  settings                                      everything the status island and quick panel show
+  set dark on|off | volume N | mute on|off | output NAME | brightness N | wifi on|off | bluetooth on|off
+      proxy on|off | vpn v2rayn|windscribe on|off | plan NAME | resolution WxH | wallpaper FILE
+      keyboard next | power lock|sleep|restart|shutdown|signout | open ms-settings:PAGE      [--apply]
+  wifi-networks                                 visible Wi-Fi networks
+Media
+  media                                         the track playing now and all sessions
+  media play_pause|play|pause|next|previous [--apply]
+Live activities (other programs report progress to the bar)
+  progress NAME VALUE [--detail TEXT]           VALUE: 0.3, 30%, 3/10
+  done NAME [--detail TEXT]  |  fail NAME [--error TEXT] [--log FILE]  |  dismiss NAME  |  activities
+  progress-server [--seconds N]                 serve the pipe without the bar (tests)
+Meter
+  meter [--gpu] [--seconds N]                   net down/up, CPU, RAM, GPU
 "#;
 
 fn print(v: &Value) {
@@ -126,6 +146,132 @@ fn main() {
         }
         ["clock"] => print(&datetime::now().json()),
         ["fullscreen"] => print(&fullscreen::probe()),
+        ["apps"] => {
+            let _c = util::Com::init();
+            let t0 = std::time::Instant::now();
+            match apps::list() {
+                Ok(v) => print(&json!({"ms": t0.elapsed().as_secs_f64() * 1000.0, "count": v.len(), "apps": v.iter().map(|a| a.json()).collect::<Vec<_>>()})),
+                Err(e) => fail(e),
+            }
+        }
+        ["search", rest @ ..] => {
+            let _c = util::Com::init();
+            let q = rest.join(" ");
+            let t0 = std::time::Instant::now();
+            let apps = apps::list().unwrap_or_default();
+            let t1 = std::time::Instant::now();
+            let wins = winlist::snapshot();
+            let r = search::run(&q, &apps, &wins, !a.flag("--no-files"));
+            let mut v = r.json();
+            v["ms"] = json!({"load_apps": (t1 - t0).as_secs_f64() * 1000.0, "search": t1.elapsed().as_secs_f64() * 1000.0});
+            print(&v);
+        }
+        ["files", rest @ ..] => {
+            let q = rest.join(" ");
+            let max = a.val("--max").and_then(|s| s.parse().ok()).unwrap_or(20);
+            let t0 = std::time::Instant::now();
+            match search::search_files(&q, max) {
+                Ok((total, hits)) => print(&json!({"ms": t0.elapsed().as_secs_f64() * 1000.0, "total": total, "files": hits.iter().map(|h| h.json()).collect::<Vec<_>>()})),
+                Err(e) => fail(e),
+            }
+        }
+        ["ev-raw", q, max, req, sort, mp] => {
+            // relay for a caller on another desktop: hex UTF-16 query in, raw reply bytes out
+            use std::io::Write;
+            let units: Vec<u16> = (0..q.len() / 4).filter_map(|i| u16::from_str_radix(&q[i * 4..i * 4 + 4], 16).ok()).collect();
+            let qs = String::from_utf16_lossy(&units);
+            let n = |s: &str| s.parse::<u32>().unwrap_or(0);
+            if let Ok(b) = evipc::query_raw(&qs, n(max), n(req), n(sort), *mp == "1", std::time::Duration::from_secs(3)) {
+                let _ = std::io::stdout().write_all(&b);
+            }
+        }
+        ["launch", id] => match apps::launch(id, !a.flag("--apply")) {
+            Ok(s) => print(&json!({"result": s})),
+            Err(e) => fail(e),
+        },
+        ["settings"] => {
+            let _c = util::Com::init();
+            print(&settings::probe());
+        }
+        ["wifi-networks"] => print(&json!(settings::wifi_networks().iter().map(|(s, q, sec, c)| json!({"ssid": s, "signal": q, "secured": sec, "connected": c})).collect::<Vec<_>>())),
+        ["set", what, rest @ ..] => {
+            let _c = util::Com::init();
+            let mode = settings::Mode::from_flag(a.flag("--apply"));
+            let arg = rest.first().copied().unwrap_or("");
+            let on = matches!(arg, "on" | "1" | "true" | "yes");
+            let num = || arg.trim_end_matches('%').parse::<u32>().unwrap_or_else(|_| fail("a number is needed"));
+            let r = match *what {
+                "dark" => settings::set_dark_mode(on, mode),
+                "volume" => audio::set_volume(num(), mode),
+                "mute" => audio::set_mute(on, mode),
+                "output" => audio::set_default_output(&rest.join(" "), mode),
+                "brightness" => settings::set_brightness(num(), mode),
+                "wifi" | "bluetooth" => settings::set_radio(what, on, mode),
+                "proxy" => settings::set_proxy(on, rest.get(1).copied(), mode),
+                "vpn" => settings::set_vpn(arg, matches!(rest.get(1).copied(), Some("on")), mode),
+                "plan" => settings::set_power_plan(&rest.join(" "), mode),
+                "resolution" => {
+                    let (w, h) = arg.split_once(['x', 'X', '*']).unwrap_or_else(|| fail("WxH"));
+                    let dev = monitors::list().into_iter().next().map(|m| m.device).unwrap_or_default();
+                    settings::set_resolution(&dev, w.parse().unwrap_or(0), h.parse().unwrap_or(0), mode)
+                }
+                "wallpaper" => settings::set_wallpaper(&rest.join(" "), mode),
+                "keyboard" => settings::next_keyboard_language(mode),
+                "power" => settings::power_action(arg, mode),
+                "open" => settings::open_uri(arg, mode),
+                _ => Err(format!("unknown setting {what}")),
+            };
+            match r {
+                Ok(v) => print(&v),
+                Err(e) => fail(e),
+            }
+        }
+        ["media"] => {
+            let _c = util::Com::init();
+            let cur = media::current();
+            let all = media::all();
+            print(&json!({
+                "current": cur.as_ref().map(|t| t.as_ref().map(|t| t.json())).unwrap_or_else(|e| Some(json!({"error": e}))),
+                "sessions": all.map(|v| v.iter().map(|t| t.json()).collect::<Vec<_>>()).unwrap_or_default(),
+            }));
+        }
+        ["media", cmd] => {
+            let _c = util::Com::init();
+            match media::command(cmd, settings::Mode::from_flag(a.flag("--apply"))) {
+                Ok(v) => print(&v),
+                Err(e) => fail(e),
+            }
+        }
+        ["progress", name, value] => send_activity(json!({"cmd": "progress", "name": name, "value": value, "detail": a.val("--detail")})),
+        ["done", name] => send_activity(json!({"cmd": "done", "name": name, "detail": a.val("--detail")})),
+        ["fail", name] => send_activity(json!({"cmd": "fail", "name": name, "error": a.val("--error").unwrap_or_default(), "log": a.val("--log").unwrap_or_default()})),
+        ["dismiss", name] => send_activity(json!({"cmd": "dismiss", "name": name})),
+        ["activities"] => send_activity(json!({"cmd": "list"})),
+        ["progress-server"] => {
+            use std::sync::{Arc, Mutex, atomic::AtomicBool};
+            let secs: u64 = a.val("--seconds").and_then(|s| s.parse().ok()).unwrap_or(30);
+            let store = Arc::new(Mutex::new(progress::Activities::default()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let (s2, st2) = (store.clone(), stop.clone());
+            let th = std::thread::spawn(move || progress::serve(s2, st2, || {}));
+            std::thread::sleep(std::time::Duration::from_secs(secs));
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            progress::wake();
+            let _ = th.join();
+            let s = store.lock().unwrap();
+            print(&json!({"activities": s.sorted().iter().map(|a| a.json()).collect::<Vec<_>>()}));
+        }
+        ["meter"] => {
+            let secs: u64 = a.val("--seconds").and_then(|s| s.parse().ok()).unwrap_or(1);
+            let mut m = meter::Meter::new();
+            m.refresh(a.flag("--gpu"));
+            std::thread::sleep(std::time::Duration::from_secs(secs.max(1)));
+            let t0 = std::time::Instant::now();
+            let s = m.refresh(a.flag("--gpu")).clone();
+            let mut v = s.json();
+            v["sample_ms"] = json!(t0.elapsed().as_secs_f64() * 1000.0);
+            print(&v);
+        }
         ["monitors"] => print(&json!(monitors::list().iter().map(|m| m.json()).collect::<Vec<_>>())),
         [] | ["help"] => print!("{HELP}"),
         _ => {
@@ -170,6 +316,13 @@ fn cmd_icon(a: &Args) {
     let Some(img) = img else { fail("no icon") };
     match icons::save_png(&img, &out) {
         Ok(()) => print(&json!({"out": out, "w": img.w, "h": img.h, "opaque_pixels": img.opaque_pixels()})),
+        Err(e) => fail(e),
+    }
+}
+
+fn send_activity(msg: Value) {
+    match progress::send(&msg) {
+        Ok(v) => print(&v),
         Err(e) => fail(e),
     }
 }

@@ -1,0 +1,395 @@
+//! Tray icon host: other apps' notification-area icons (Shell_NotifyIcon), shown behind the status island's
+//! chevron.
+//!
+//! How it works (the way Cairo / ManagedShell do it): Shell_NotifyIcon finds the top-most window of class
+//! `Shell_TrayWnd` on its desktop and sends it WM_COPYDATA (dwData 1) holding a TRAYNOTIFYDATA with a 32-bit-safe
+//! NOTIFYICONDATA. Our host window takes that class and stays above Explorer's, keeps the icons, and (in the
+//! real bar) forwards every message to Explorer's own tray so Explorer stays in sync and keeps the icons if the
+//! bar dies. Clicks go back to the app through its callback message.
+//!
+//! SAFETY: tests run the host only on a hidden desktop (there is no Explorer tray there and nothing is shown).
+//! The real bar starts it with `forward_to_explorer = true`; `announce()` (TaskbarCreated broadcast, so running
+//! apps add their icons again) is only for the real bar, never for tests.
+use crate::settings::Mode;
+use crate::util::*;
+use serde_json::{Value, json};
+use std::cell::RefCell;
+use windows::Win32::Foundation::*;
+use windows::Win32::System::DataExchange::COPYDATASTRUCT;
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{GUID, PCWSTR};
+
+pub const TRAY_CLASS: &str = "Shell_TrayWnd";
+const SIGNATURE: u32 = 0x3475_3423;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NotifyIconData32 {
+    pub cb_size: u32,
+    pub hwnd: u32,
+    pub uid: u32,
+    pub flags: u32,
+    pub callback_message: u32,
+    pub hicon: u32,
+    pub tip: [u16; 128],
+    pub state: u32,
+    pub state_mask: u32,
+    pub info: [u16; 256],
+    pub version_or_timeout: u32,
+    pub info_title: [u16; 64],
+    pub info_flags: u32,
+    pub guid: GUID,
+    pub balloon_icon: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct TrayNotifyData {
+    pub signature: u32,
+    pub message: u32,
+    pub nid: NotifyIconData32,
+}
+
+// NIM_* and NIF_* values
+const NIM_ADD: u32 = 0;
+const NIM_MODIFY: u32 = 1;
+const NIM_DELETE: u32 = 2;
+const NIM_SETFOCUS: u32 = 3;
+const NIM_SETVERSION: u32 = 4;
+const NIF_MESSAGE: u32 = 1;
+const NIF_ICON: u32 = 2;
+const NIF_TIP: u32 = 4;
+const NIF_STATE: u32 = 8;
+const NIF_GUID: u32 = 0x20;
+const NIS_HIDDEN: u32 = 1;
+
+#[derive(Clone, Debug)]
+pub struct TrayIcon {
+    pub owner: isize,
+    pub uid: u32,
+    pub guid: Option<GUID>,
+    pub callback: u32,
+    /// our own copy (CopyIcon), destroyed when the icon goes
+    pub icon: isize,
+    pub tip: String,
+    pub hidden: bool,
+    pub version: u32,
+    pub pid: u32,
+    pub exe: String,
+}
+
+impl TrayIcon {
+    pub fn json(&self) -> Value {
+        json!({"owner": self.owner, "uid": self.uid, "guid": self.guid.map(|g| format!("{g:?}")), "callback": self.callback,
+               "has_icon": self.icon != 0, "tip": self.tip, "hidden": self.hidden, "version": self.version, "exe": self.exe})
+    }
+    fn same(&self, owner: isize, uid: u32, guid: Option<GUID>) -> bool {
+        match (guid, self.guid) {
+            (Some(a), Some(b)) => a == b,
+            _ => self.owner == owner && self.uid == uid,
+        }
+    }
+}
+
+struct Host {
+    icons: Vec<TrayIcon>,
+    forward: bool,
+    hwnd: HWND,
+    on_change: Box<dyn Fn()>,
+}
+
+thread_local! {
+    static HOST: RefCell<Option<Host>> = const { RefCell::new(None) };
+}
+
+/// Parse a WM_COPYDATA payload (dwData 1). None when it is not a tray message.
+pub fn parse(bytes: &[u8]) -> Option<TrayNotifyData> {
+    if bytes.len() < 8 + 24 {
+        return None;
+    }
+    let mut d: TrayNotifyData = unsafe { std::mem::zeroed() };
+    let n = bytes.len().min(size_of::<TrayNotifyData>());
+    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), &mut d as *mut _ as *mut u8, n) };
+    (d.signature == SIGNATURE).then_some(d)
+}
+
+/// Apply one tray message to the list. Returns whether it was accepted.
+fn apply(icons: &mut Vec<TrayIcon>, d: &TrayNotifyData) -> bool {
+    let nid = &d.nid;
+    let owner = nid.hwnd as i32 as isize;
+    let guid = (nid.flags & NIF_GUID != 0).then_some(nid.guid);
+    let idx = icons.iter().position(|i| i.same(owner, nid.uid, guid));
+    let fill = |t: &mut TrayIcon| {
+        if nid.flags & NIF_MESSAGE != 0 {
+            t.callback = nid.callback_message;
+        }
+        if nid.flags & NIF_ICON != 0 {
+            if t.icon != 0 {
+                unsafe {
+                    let _ = DestroyIcon(HICON(t.icon as *mut _));
+                }
+            }
+            t.icon = if nid.hicon != 0 { unsafe { CopyIcon(HICON(nid.hicon as i32 as isize as *mut _)).map(|h| h.0 as isize).unwrap_or(0) } } else { 0 };
+        }
+        if nid.flags & NIF_TIP != 0 {
+            t.tip = from_wide(&nid.tip);
+        }
+        if nid.flags & NIF_STATE != 0 && nid.state_mask & NIS_HIDDEN != 0 {
+            t.hidden = nid.state & NIS_HIDDEN != 0;
+        }
+    };
+    match d.message {
+        NIM_ADD => {
+            if idx.is_some() {
+                return false; // Windows answers FALSE for a second add
+            }
+            let mut pid = 0u32;
+            unsafe { GetWindowThreadProcessId(HWND(owner as *mut _), Some(&mut pid)) };
+            let mut t = TrayIcon { owner, uid: nid.uid, guid, callback: 0, icon: 0, tip: String::new(), hidden: false, version: 0, pid, exe: process_path(pid) };
+            fill(&mut t);
+            icons.push(t);
+            true
+        }
+        NIM_MODIFY => match idx {
+            Some(i) => {
+                fill(&mut icons[i]);
+                true
+            }
+            None => false,
+        },
+        NIM_DELETE => match idx {
+            Some(i) => {
+                let t = icons.remove(i);
+                if t.icon != 0 {
+                    unsafe {
+                        let _ = DestroyIcon(HICON(t.icon as *mut _));
+                    }
+                }
+                true
+            }
+            None => false,
+        },
+        NIM_SETVERSION => match idx {
+            Some(i) => {
+                icons[i].version = nid.version_or_timeout;
+                true
+            }
+            None => false,
+        },
+        NIM_SETFOCUS => idx.is_some(),
+        _ => false,
+    }
+}
+
+/// Explorer's own tray window (not ours).
+fn explorer_tray(me: HWND) -> Option<HWND> {
+    let cls = wide(TRAY_CLASS);
+    let mut after: Option<HWND> = None;
+    for _ in 0..16 {
+        let h = unsafe { FindWindowExW(None, after, PCWSTR(cls.as_ptr()), PCWSTR::null()) }.ok()?;
+        if h != me {
+            let mut pid = 0u32;
+            unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
+            if pid != std::process::id() {
+                return Some(h);
+            }
+        }
+        after = Some(h);
+    }
+    None
+}
+
+unsafe extern "system" fn host_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        if m == WM_COPYDATA && lp.0 != 0 {
+            let cds = &*(lp.0 as *const COPYDATASTRUCT);
+            let forward = HOST.with(|x| x.borrow().as_ref().is_some_and(|x| x.forward));
+            let mut fwd_result = None;
+            if forward {
+                // Explorer keeps its own copy (so nothing is lost if the bar quits or crashes)
+                if let Some(ex) = explorer_tray(h) {
+                    let mut r = 0usize;
+                    if SendMessageTimeoutW(ex, WM_COPYDATA, wp, lp, SMTO_ABORTIFHUNG, 500, Some(&mut r)).0 != 0 {
+                        fwd_result = Some(r);
+                    }
+                }
+            }
+            if cds.dwData == 1 && !cds.lpData.is_null() {
+                let bytes = std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize);
+                if let Some(d) = parse(bytes) {
+                    let ok = HOST.with(|x| x.borrow_mut().as_mut().map(|x| apply(&mut x.icons, &d)).unwrap_or(false));
+                    if ok {
+                        let cb = HOST.with(|x| x.borrow_mut().as_mut().map(|x| std::mem::replace(&mut x.on_change, Box::new(|| {}))));
+                        if let Some(cb) = cb {
+                            cb();
+                            HOST.with(|x| {
+                                if let Some(x) = x.borrow_mut().as_mut() {
+                                    x.on_change = cb;
+                                }
+                            });
+                        }
+                    }
+                    return LRESULT(ok as isize);
+                }
+            }
+            // app bar (0) and icon-rect (3) queries: Explorer's answer when forwarding, else "no"
+            return LRESULT(fwd_result.unwrap_or(0) as isize);
+        }
+        DefWindowProcW(h, m, wp, lp)
+    }
+}
+
+/// Start the host on this thread (the thread pumps messages). The window is never visible.
+pub fn start(forward_to_explorer: bool, on_change: impl Fn() + 'static) -> Res<isize> {
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    if HOST.with(|x| x.borrow().is_some()) {
+        return Err("the tray host already runs on this thread".into());
+    }
+    unsafe {
+        let inst = GetModuleHandleW(None).map_err(|e| e.message())?;
+        let cls = wide(TRAY_CLASS);
+        let wc = WNDCLASSW { lpfnWndProc: Some(host_proc), hInstance: inst.into(), lpszClassName: PCWSTR(cls.as_ptr()), ..Default::default() };
+        RegisterClassW(&wc);
+        let h = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, PCWSTR(cls.as_ptr()), PCWSTR::null(), WS_POPUP, 0, 0, 0, 0, None, None, Some(inst.into()), None).map_err(|e| e.message())?;
+        // above Explorer's tray in Z order, so FindWindow("Shell_TrayWnd") finds this one first
+        let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        HOST.with(|x| *x.borrow_mut() = Some(Host { icons: vec![], forward: forward_to_explorer, hwnd: h, on_change: Box::new(on_change) }));
+        Ok(h.0 as isize)
+    }
+}
+
+/// Keep our window first (call now and then from the bar; Explorer may raise its own).
+pub fn keep_on_top() {
+    if let Some(h) = HOST.with(|x| x.borrow().as_ref().map(|x| x.hwnd)) {
+        unsafe {
+            let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+    }
+}
+
+/// Ask every running app to add its icons again (TaskbarCreated broadcast). Real bar only.
+pub fn announce(mode: Mode) -> Res<Value> {
+    if mode == Mode::DryRun {
+        return Ok(json!({"dry_run": true, "would": "broadcast TaskbarCreated"}));
+    }
+    unsafe {
+        let m = RegisterWindowMessageW(windows::core::w!("TaskbarCreated"));
+        let _ = PostMessageW(Some(HWND_BROADCAST), m, WPARAM(0), LPARAM(0));
+    }
+    Ok(json!({"announced": true}))
+}
+
+pub fn stop() {
+    if let Some(h) = HOST.with(|x| x.borrow_mut().take()) {
+        unsafe {
+            for t in h.icons {
+                if t.icon != 0 {
+                    let _ = DestroyIcon(HICON(t.icon as *mut _));
+                }
+            }
+            let _ = DestroyWindow(h.hwnd);
+        }
+    }
+}
+
+/// Icons now (visible ones, in the order they came; dead owners dropped).
+pub fn icons() -> Vec<TrayIcon> {
+    HOST.with(|x| {
+        let mut b = x.borrow_mut();
+        let Some(h) = b.as_mut() else { return vec![] };
+        h.icons.retain(|t| unsafe { IsWindow(Some(HWND(t.owner as *mut _))).as_bool() });
+        h.icons.iter().filter(|t| !t.hidden).cloned().collect()
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Click {
+    Left,
+    Right,
+    Double,
+}
+
+/// Tell the app its icon was clicked at screen point (x, y), the way Explorer does for its version.
+pub fn click(owner: isize, uid: u32, how: Click, x: i32, y: i32) -> Res<()> {
+    let t = HOST.with(|h| h.borrow().as_ref().and_then(|h| h.icons.iter().find(|t| t.owner == owner && t.uid == uid).cloned())).ok_or("no such tray icon")?;
+    if t.callback == 0 {
+        return Err("the icon has no callback".into());
+    }
+    let hw = HWND(t.owner as *mut _);
+    const NIN_SELECT: u32 = WM_USER;
+    let msgs: &[u32] = match how {
+        Click::Left => &[WM_LBUTTONDOWN, WM_LBUTTONUP, NIN_SELECT],
+        Click::Double => &[WM_LBUTTONDBLCLK],
+        Click::Right => &[WM_RBUTTONDOWN, WM_RBUTTONUP, WM_CONTEXTMENU],
+    };
+    unsafe {
+        let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(t.pid);
+        for &m in msgs {
+            let (wp, lp) = if t.version >= 4 {
+                // v4: wParam = anchor point, lParam = LOWORD event, HIWORD icon id
+                (((y as u32 & 0xFFFF) << 16 | (x as u32 & 0xFFFF)) as usize, ((t.uid & 0xFFFF) << 16 | (m & 0xFFFF)) as isize)
+            } else {
+                if m == NIN_SELECT || m == WM_CONTEXTMENU {
+                    continue; // old apps know only mouse messages
+                }
+                (t.uid as usize, m as isize)
+            };
+            PostMessageW(Some(hw), t.callback, WPARAM(wp), LPARAM(lp)).map_err(|e| e.message())?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn msg(message: u32, hwnd: u32, uid: u32, flags: u32, tip: &str) -> TrayNotifyData {
+        let mut nid: NotifyIconData32 = unsafe { std::mem::zeroed() };
+        nid.cb_size = size_of::<NotifyIconData32>() as u32;
+        nid.hwnd = hwnd;
+        nid.uid = uid;
+        nid.flags = flags;
+        nid.callback_message = WM_APP + 5;
+        for (i, c) in tip.encode_utf16().take(127).enumerate() {
+            nid.tip[i] = c;
+        }
+        TrayNotifyData { signature: SIGNATURE, message, nid }
+    }
+    #[test]
+    fn layout_matches_shell() {
+        // the shell's 32-bit-safe NOTIFYICONDATAW is 956 bytes
+        assert_eq!(size_of::<NotifyIconData32>(), 956);
+        assert_eq!(size_of::<TrayNotifyData>(), 964);
+    }
+    #[test]
+    fn add_modify_hide_delete() {
+        let mut v = vec![];
+        assert!(apply(&mut v, &msg(NIM_ADD, 100, 1, NIF_MESSAGE | NIF_TIP, "Hello")));
+        assert!(!apply(&mut v, &msg(NIM_ADD, 100, 1, NIF_TIP, "again")));
+        assert!(apply(&mut v, &msg(NIM_MODIFY, 100, 1, NIF_TIP, "Bye")));
+        assert_eq!(v[0].tip, "Bye");
+        assert_eq!(v[0].callback, WM_APP + 5);
+        let mut h = msg(NIM_MODIFY, 100, 1, NIF_STATE, "");
+        h.nid.state = NIS_HIDDEN;
+        h.nid.state_mask = NIS_HIDDEN;
+        assert!(apply(&mut v, &h));
+        assert!(v[0].hidden);
+        let mut sv = msg(NIM_SETVERSION, 100, 1, 0, "");
+        sv.nid.version_or_timeout = 4;
+        assert!(apply(&mut v, &sv));
+        assert_eq!(v[0].version, 4);
+        assert!(!apply(&mut v, &msg(NIM_DELETE, 100, 2, 0, "")));
+        assert!(apply(&mut v, &msg(NIM_DELETE, 100, 1, 0, "")));
+        assert!(v.is_empty());
+    }
+    #[test]
+    fn parse_rejects_other_data() {
+        let d = msg(NIM_ADD, 1, 1, 0, "x");
+        let bytes = unsafe { std::slice::from_raw_parts(&d as *const _ as *const u8, size_of::<TrayNotifyData>()) };
+        assert!(parse(bytes).is_some());
+        let mut bad = bytes.to_vec();
+        bad[0] = 0;
+        assert!(parse(&bad).is_none());
+        assert!(parse(&bytes[..10]).is_none());
+    }
+}

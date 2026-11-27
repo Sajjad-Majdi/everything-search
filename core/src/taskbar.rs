@@ -149,7 +149,12 @@ pub fn tray_windows(t: &Target) -> Vec<HWND> {
         for _ in 0..64 {
             match unsafe { FindWindowExW(None, after, PCWSTR(cw.as_ptr()), PCWSTR::null()) } {
                 Ok(h) if !h.is_invalid() => {
-                    out.push(h);
+                    // our own tray host also has the class Shell_TrayWnd: never hide or count it
+                    let mut pid = 0u32;
+                    unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
+                    if pid != std::process::id() {
+                        out.push(h);
+                    }
                     after = Some(h);
                 }
                 _ => break,

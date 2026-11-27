@@ -44,6 +44,10 @@ impl HiddenDesktop {
     }
 }
 
+// a desktop handle may be used from any thread of the process
+unsafe impl Send for HiddenDesktop {}
+unsafe impl Sync for HiddenDesktop {}
+
 impl Drop for HiddenDesktop {
     fn drop(&mut self) {
         unsafe {

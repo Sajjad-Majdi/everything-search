@@ -32,6 +32,8 @@ windows = { version = "0.61", features = [
   "Win32_UI_Accessibility", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_TextServices",
   "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_Graphics_Imaging",
   "Win32_Storage_EnhancedStorage", "Win32_Storage_Packaging_Appx","Win32_Devices_FunctionDiscovery", "Win32_Devices_Display",
-  "Win32_Media_Audio", "Win32_Media_Audio_Endpoints", "Win32_NetworkManagement_WiFi", "Win32_Globalization",
+  "Win32_System_Shutdown", "Win32_System_Performance", "Win32_Networking_WinInet", "Win32_System_Diagnostics_ToolHelp",
+  "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock",
+  "Win32_Media_Audio","Win32_Media_Audio_Endpoints", "Win32_NetworkManagement_WiFi", "Win32_Globalization",
   "Foundation", "Foundation_Collections", "Media_Control", "Devices_Radios", "Storage_Streams", "UI_ViewManagement",
 ] }
