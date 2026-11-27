@@ -228,6 +228,8 @@ pub struct Model {
     pub undo: Option<String>,
     pub results: search::Results,
     pub sel: usize,
+    /// first visible row of the Start page's All apps list
+    pub start_scroll: usize,
 }
 
 impl Model {
@@ -249,6 +251,7 @@ impl Model {
             undo: None,
             results: search::Results::default(),
             sel: 0,
+            start_scroll: 0,
         }
     }
 

@@ -19,17 +19,13 @@ shot() {
   echo "$name: $(cat "$OUT/$name.png.txt" 2>/dev/null)"
   mv -f "$OUT/$name.png.txt" "$OUT/$name.png.log" "$SIDE/" 2>/dev/null
 }
-shot 01-bar-dark --dark
-shot 02-bar-light --light
-shot 03-start-page-dark --dark --panel launcher
-shot 04-start-page-light --light --panel launcher
-shot 05-search-chrome-dark --dark --panel launcher --query chrome
-shot 06-search-wrong-layout-light --light --panel launcher --query "قعسف"
-shot 07-search-calculator-dark --dark --panel launcher --query "۱۲×۷+۳"
-shot 08-search-setting-light --light --panel launcher --query "dark"
-shot 09-quick-panel-dark --dark --panel quick
-shot 10-quick-panel-light --light --panel quick
-shot 11-bar-activity-sample-dark --dark --activity "AIVA=0.3"
-shot 12-bar-dark-150pct --dark --scale 1.5
-shot 13-start-page-light-150pct --light --scale 1.5 --panel launcher
-shot 14-quick-panel-dark-150pct --dark --scale 1.5 --panel quick
+shot v2-01-bar-dark --dark
+shot v2-02-bar-light --light
+shot v2-03-start-page-dark --dark --panel start
+shot v2-04-start-page-light --light --panel start
+shot v2-05-search-page-dark --dark --panel search
+shot v2-06-search-chrome-light --light --panel search --query chrome
+shot v2-07-search-wrong-layout-dark --dark --panel search --query "قعسف"
+shot v2-08-quick-panel-light --light --panel quick
+shot v2-09-bar-dark-150pct --dark --scale 1.5
+shot v2-10-start-page-light-150pct --light --scale 1.5 --panel start

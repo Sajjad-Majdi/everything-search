@@ -126,13 +126,22 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
         cv.dc.BeginDraw();
         cv.bitmap(&back_bmp, R::new(0.0, 0.0, w as f32, h as f32), 1.0);
         // a dim veil behind open panels (the launcher dims the desktop)
-        if o.panel == "launcher" {
+        if o.panel == "launcher" || o.panel == "search" {
             cv.fill(R::new(0.0, 0.0, w as f32, h as f32), C(0.0, 0.0, 0.0, if t.dark { 0.28 } else { 0.12 }));
         }
-        draw_bar(&cv, &t, &mut m, &mut icons, &dock, &lay, s, Some(&blurred), if o.panel == "quick" { Some(Hit::Quick) } else { None });
+        let hover = match o.panel.as_str() {
+            "quick" => Some(Hit::Quick),
+            "start" => Some(Hit::Start),
+            "search" | "launcher" => Some(Hit::Search),
+            _ => None,
+        };
+        draw_bar(&cv, &t, &mut m, &mut icons, &dock, &lay, s, Some(&blurred), hover);
         match o.panel.as_str() {
-            "launcher" => {
+            "launcher" | "search" => {
                 let _ = draw_launcher(&cv, &t, &mut m, &mut icons, w as f32, h as f32, s, lay.apps_isl.y, Some(&blurred));
+            }
+            "start" => {
+                let _ = draw_start(&cv, &t, &mut m, &mut icons, w as f32, s, lay.apps_isl, Some(&blurred));
             }
             "quick" => {
                 let _ = draw_quick(&cv, &t, &mut m, &mut icons, lay.status_isl, s, Some(&blurred));

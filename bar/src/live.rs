@@ -36,6 +36,7 @@ static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum PanelKind {
+    Start,
     Launcher,
     Quick,
     Tray,
@@ -229,6 +230,10 @@ impl App {
         let Some(hwnd) = create_window(PANEL_CLASS, WS_EX_TOOLWINDOW | WS_EX_TOPMOST, x, y, w, h) else { return };
         set_acrylic(hwnd, self.m.cfg.blur);
         let Some(surf) = surface(self.dev, hwnd, w, h) else { return };
+        if kind == PanelKind::Start {
+            self.m.sel = 0;
+            self.m.start_scroll = 0;
+        }
         if kind == PanelKind::Launcher {
             self.m.query.clear();
             self.m.results = search::Results::default();
@@ -270,6 +275,10 @@ impl App {
         let (panel_r, hits, sliders) = match p.kind {
             PanelKind::Launcher => {
                 let l = draw_launcher(cv, &t, &mut self.m, &mut p.surf.icons, w, h, s, shift(b.lay.apps_isl).y, None);
+                (l.panel, l.hits, vec![])
+            }
+            PanelKind::Start => {
+                let l = draw_start(cv, &t, &mut self.m, &mut p.surf.icons, w, s, shift(b.lay.apps_isl), None);
                 (l.panel, l.hits, vec![])
             }
             PanelKind::Quick => {
@@ -442,6 +451,9 @@ impl App {
             return;
         }
         if self.m.query.trim().is_empty() {
+            if self.panel.as_ref().map(|p| p.kind) != Some(PanelKind::Start) {
+                return;
+            }
             let pins: Vec<String> = self.m.cfg.pins.clone();
             if let Some(id) = pins.get(self.m.sel) {
                 let _ = apps::launch(id, false);
@@ -486,6 +498,12 @@ impl App {
             Hit::Result(i) => {
                 self.m.sel = i;
                 self.launcher_enter(false);
+            }
+            Hit::AllApp(i) => {
+                if let Some(id) = self.m.apps.get(i).map(|a| a.id.clone()) {
+                    let _ = apps::launch(&id, false);
+                }
+                self.close_panel();
             }
             Hit::StartApp(i) => {
                 if let Some(id) = self.m.cfg.pins.get(i).cloned() {
@@ -545,8 +563,9 @@ impl App {
                 self.refresh_status_now();
             }
             Hit::QPower => {
+                let bar = self.panel.as_ref().map(|p| p.bar).unwrap_or(0);
                 self.close_panel();
-                self.open_panel(PanelKind::Launcher, 0);
+                self.open_panel(PanelKind::Start, bar);
             }
             Hit::QSettings => shell_open(&util::data_dir().join("bar.json").to_string_lossy()),
             Hit::Dock(i) if kind == Some(PanelKind::Tray) => {
@@ -693,7 +712,14 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             let Some(hit) = a.bars[i].lay.hit(x, y) else { return };
             let open = a.panel.as_ref().map(|p| (p.kind, p.bar));
             match hit {
-                Hit::Start | Hit::Search => {
+                Hit::Start => {
+                    if open == Some((PanelKind::Start, i)) {
+                        a.close_panel();
+                    } else {
+                        a.open_panel(PanelKind::Start, i);
+                    }
+                }
+                Hit::Search => {
                     if open == Some((PanelKind::Launcher, i)) {
                         a.close_panel();
                     } else {
@@ -809,10 +835,11 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             let fg = unsafe { GetForegroundWindow() };
             let mon = monitors::of_window(fg).map(|m| m.handle);
             let bar = a.bars.iter().position(|b| Some(b.mon.handle) == mon).unwrap_or(0);
-            if a.panel.as_ref().is_some_and(|p| p.kind == PanelKind::Launcher) {
+            // Win alone = the Start page (like Windows); typing there moves to the search page
+            if a.panel.as_ref().is_some_and(|p| p.kind == PanelKind::Start || p.kind == PanelKind::Launcher) {
                 a.close_panel();
             } else {
-                a.open_panel(PanelKind::Launcher, bar);
+                a.open_panel(PanelKind::Start, bar);
             }
         })
         .is_some(),
@@ -885,6 +912,16 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             }
         })
         .is_some(),
+        WM_MOUSEWHEEL => with_app(|a| {
+            // the Start page's All apps list scrolls by rows
+            let delta = ((wp.0 >> 16) & 0xFFFF) as i16 as i32;
+            if a.panel.as_ref().map(|p| p.kind) == Some(PanelKind::Start) {
+                let total = a.m.apps.len().div_ceil(2).saturating_sub(ALL_ROWS);
+                a.m.start_scroll = if delta > 0 { a.m.start_scroll.saturating_sub(3) } else { (a.m.start_scroll + 3).min(total) };
+                a.paint_panel();
+            }
+        })
+        .is_some(),
         WM_LBUTTONUP => with_app(|a| {
             if let Some(p) = a.panel.as_mut() {
                 p.drag = None;
@@ -895,10 +932,15 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
         })
         .is_some(),
         WM_CHAR => with_app(|a| {
+            let c = char::from_u32(wp.0 as u32).unwrap_or('\0');
+            // typing on the Start page opens the search page with that letter
+            if a.panel.as_ref().map(|p| p.kind) == Some(PanelKind::Start) && !c.is_control() {
+                let bar = a.panel.as_ref().map(|p| p.bar).unwrap_or(0);
+                a.open_panel(PanelKind::Launcher, bar);
+            }
             if a.panel.as_ref().map(|p| p.kind) != Some(PanelKind::Launcher) {
                 return;
             }
-            let c = char::from_u32(wp.0 as u32).unwrap_or('\0');
             match c {
                 '\u{8}' => {
                     a.m.query.pop();

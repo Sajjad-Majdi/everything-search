@@ -67,6 +67,7 @@ pub enum Hit {
     StartApp(usize),
     Recent(usize),
     Power(usize),
+    AllApp(usize),
     LayoutUndo,
     // quick panel
     QTile(usize),
@@ -86,12 +87,15 @@ pub struct BarLayout {
     pub tile: f32,
     pub hits: Vec<(R, Hit)>,
     pub divider_x: Option<f32>,
+    /// the line after Start and Search
+    pub lead_divider_x: Option<f32>,
 }
 
 impl BarLayout {
     pub fn islands(&self) -> Vec<R> {
-        let mut v = vec![self.start_isl, self.apps_isl, self.status_isl];
+        let mut v = vec![self.apps_isl, self.status_isl];
         v.extend(self.acts.iter().copied());
+        v.retain(|r| r.w > 0.0);
         v
     }
     pub fn hit(&self, x: f32, y: f32) -> Option<Hit> {
@@ -154,16 +158,17 @@ pub fn layout_bar(cv: &Canvas, m: &Model, dock: &[DockItem], w: f32, h: f32, s: 
     }
     let right_limit = if m.cfg.status_top { ax } else { ax.min(lay.status_isl.x - 8.0 * s) };
 
-    // apps island exactly centred; Start + search right before it; tiles shrink (never fold) to fit
-    let n = dock.len().max(1) as f32;
+    // ONE centre island (Sajjad): [Start][Search icon] | pinned apps | open apps, exactly centred;
+    // tiles shrink (never fold) to fit
+    let n = dock.len() as f32;
     let pinned = dock.iter().filter(|d| d.pinned).count();
     let has_div = pinned > 0 && pinned < dock.len();
-    let start_w = pad * 2.0 + TILE * s + 6.0 * s + 150.0 * s;
+    let lead = 2.0 * TILE * s + if dock.is_empty() { 0.0 } else { 13.0 * s };
     let mut tile = TILE * s;
     loop {
-        let aw = pad * 2.0 + n * tile + if has_div { 13.0 * s } else { 0.0 };
+        let aw = pad * 2.0 + lead * (tile / (TILE * s)) + n * tile + if has_div { 13.0 * s } else { 0.0 };
         let ax0 = (w - aw) / 2.0;
-        let fits = ax0 - 8.0 * s - start_w >= EDGE * s && ax0 + aw <= right_limit;
+        let fits = ax0 >= EDGE * s && ax0 + aw <= right_limit;
         if fits || tile <= 30.0 * s {
             lay.apps_isl = R::new(ax0, y, aw, ih);
             break;
@@ -171,17 +176,22 @@ pub fn layout_bar(cv: &Canvas, m: &Model, dock: &[DockItem], w: f32, h: f32, s: 
         tile -= 1.0 * s;
     }
     lay.tile = tile;
-    lay.start_isl = R::new(lay.apps_isl.x - 8.0 * s - start_w, y, start_w, ih);
-    lay.hits.push((R::new(lay.start_isl.x + pad, y + (ih - TILE * s) / 2.0, TILE * s, TILE * s), Hit::Start));
-    lay.hits.push((R::new(lay.start_isl.x + pad + TILE * s + 6.0 * s, y + 8.0 * s, 150.0 * s, ih - 16.0 * s), Hit::Search));
+    let ty = y + (ih - tile) / 2.0;
     let mut tx = lay.apps_isl.x + pad;
-    for (i, d) in dock.iter().enumerate() {
+    lay.hits.push((R::new(tx, ty, tile, tile), Hit::Start));
+    tx += tile;
+    lay.hits.push((R::new(tx, ty, tile, tile), Hit::Search));
+    tx += tile;
+    if !dock.is_empty() {
+        lay.lead_divider_x = Some(tx + 6.5 * s);
+        tx += 13.0 * s;
+    }
+    for (i, _) in dock.iter().enumerate() {
         if has_div && i == pinned {
             lay.divider_x = Some(tx + 6.5 * s);
             tx += 13.0 * s;
         }
-        let _ = d;
-        lay.hits.push((R::new(tx, y + (ih - tile) / 2.0, tile, tile), Hit::Dock(i)));
+        lay.hits.push((R::new(tx, ty, tile, tile), Hit::Dock(i)));
         tx += tile;
     }
     lay
@@ -256,8 +266,8 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
     let blur = m.cfg.blur;
     let rad = RAD * s;
     let hov = |h: Hit| hover == Some(h);
-    // Start + search
-    glass(cv, t, lay.start_isl, rad, s, backdrop, false, blur);
+    // the centre island: Start, the search icon, then the apps
+    glass(cv, t, lay.apps_isl, rad, s, backdrop, false, blur);
     for (r, h) in &lay.hits {
         match h {
             Hit::Start => {
@@ -267,16 +277,17 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
                 start_logo(cv, t, *r, s);
             }
             Hit::Search => {
-                cv.fill_round(*r, r.h / 2.0, if hov(*h) { t.field.mix(t.hover, 0.5) } else { t.field });
-                cv.stroke_round(*r, r.h / 2.0, t.field_border, 1.0);
-                cv.glyph(g::SEARCH, R::new(r.x + 8.0 * s, r.y, 22.0 * s, r.h), 14.0 * s, t.text2);
-                cv.text("Search", R::new(r.x + 34.0 * s, r.y, r.w - 40.0 * s, r.h), 13.0 * s, 400, Align::Left, t.text3);
+                if hov(*h) {
+                    cv.fill_round(*r, 13.0 * s, t.hover);
+                }
+                cv.glyph(g::SEARCH, *r, 17.0 * s * (lay.tile / (TILE * s)), t.text);
             }
             _ => {}
         }
     }
-    // apps
-    glass(cv, t, lay.apps_isl, rad, s, backdrop, false, blur);
+    if let Some(dx) = lay.lead_divider_x {
+        cv.line(dx, lay.apps_isl.y + 14.0 * s, dx, lay.apps_isl.b() - 14.0 * s, t.line, 1.0);
+    }
     if let Some(dx) = lay.divider_x {
         cv.line(dx, lay.apps_isl.y + 14.0 * s, dx, lay.apps_isl.b() - 14.0 * s, t.line, 1.0);
     }
@@ -472,12 +483,9 @@ pub fn draw_launcher(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCach
     let top = if empty { None } else { m.results.top().cloned() };
     let calc = if empty { None } else { m.results.calc.clone() };
     if empty {
-        let pins = m.cfg.pins.len().max(1).min(16);
-        ch += 26.0 * s + ((pins + 7) / 8) as f32 * 86.0 * s;
         if !m.recent.is_empty() {
             ch += 26.0 * s + m.recent.len().min(5) as f32 * row_h;
         }
-        ch += 12.0 * s + 52.0 * s;
     } else {
         if calc.is_some() || top.is_some() {
             ch += 72.0 * s + 8.0 * s;
@@ -526,24 +534,7 @@ pub fn draw_launcher(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCach
     let mut y = field.b() + 10.0 * s;
     let heading = |y: f32, text: &str| cv.text(text, R::new(inner_x + 6.0 * s, y, inner_w, 22.0 * s), 11.5 * s, 600, Align::Left, t.text3);
     if empty {
-        // Start page: pinned apps, recent files, power
-        heading(y, "Pinned");
-        y += 26.0 * s;
-        let pins: Vec<(String, String)> = m.cfg.pins.iter().filter_map(|p| m.apps.iter().find(|a| &a.id == p).map(|a| (a.id.clone(), a.name.clone()))).take(16).collect();
-        let cell_w = inner_w / 8.0;
-        for (i, (id, name)) in pins.iter().enumerate() {
-            let r = R::new(inner_x + (i % 8) as f32 * cell_w, y + (i / 8) as f32 * 86.0 * s, cell_w, 82.0 * s);
-            if m.sel == i {
-                cv.fill_round(r.inset(3.0 * s, 0.0), 12.0 * s, t.hover);
-            }
-            let ir = R::new(r.cx() - 16.0 * s, r.y + 12.0 * s, 32.0 * s, 32.0 * s);
-            if let Some(b) = icons.get(cv, m, &format!("app:{id}"), (32.0 * s) as u32) {
-                cv.bitmap(&b, ir, 1.0);
-            }
-            cv.text(name, R::new(r.x + 4.0 * s, r.y + 50.0 * s, r.w - 8.0 * s, 22.0 * s), 12.0 * s, 400, Align::Center, t.text);
-            hits.push((r, Hit::StartApp(i)));
-        }
-        y += ((pins.len().max(1) + 7) / 8) as f32 * 86.0 * s;
+        // the search page before typing: recent files only (the Start page has its own panel)
         if !m.recent.is_empty() {
             heading(y, "Recent");
             y += 26.0 * s;
@@ -560,22 +551,6 @@ pub fn draw_launcher(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCach
             hits.push((r, Hit::Recent(i)));
             y += row_h;
         }
-        // power row (the Start page holds the power buttons)
-        y += 12.0 * s;
-        cv.line(inner_x + 6.0 * s, y - 6.0 * s, inner_x + inner_w - 6.0 * s, y - 6.0 * s, t.line, 1.0);
-        let bw = 104.0 * s;
-        let mut bx = inner_x + inner_w - bw * POWER.len() as f32;
-        for (i, (label, gl, _)) in POWER.iter().enumerate() {
-            let r = R::new(bx, y + 4.0 * s, bw - 6.0 * s, 40.0 * s);
-            cv.fill_round(r, 12.0 * s, t.tile);
-            cv.stroke_round(r, 12.0 * s, t.tile_border, 1.0);
-            cv.glyph(*gl, R::new(r.x + 8.0 * s, r.y, 20.0 * s, r.h), 13.0 * s, if i == 3 { t.danger } else { t.text2 });
-            cv.text(label, R::new(r.x + 32.0 * s, r.y, r.w - 36.0 * s, r.h), 12.5 * s, 500, Align::Left, t.text);
-            hits.push((r, Hit::Power(i)));
-            bx += bw;
-        }
-        cv.glyph(g::ALL_APPS, R::new(inner_x + 6.0 * s, y + 4.0 * s, 24.0 * s, 40.0 * s), 14.0 * s, t.text2);
-        cv.text(&format!("All apps · {}", m.apps.len()), R::new(inner_x + 34.0 * s, y + 4.0 * s, 160.0 * s, 40.0 * s), 12.5 * s, 500, Align::Left, t.text2);
         return LauncherLayout { panel, field, hits };
     }
     // top card: calculator answer, or the best hit with its actions
@@ -651,6 +626,92 @@ pub fn draw_launcher(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCach
         cv.text(&note, R::new(inner_x + 12.0 * s, panel.b() - pad - row_h, inner_w, row_h), 12.5 * s, 400, Align::Left, t.text3);
     }
     LauncherLayout { panel, field, hits }
+}
+
+/// Rows of the Start page's "All apps" list shown at once (two columns).
+pub const ALL_ROWS: usize = 7;
+
+/// The Start page (Start button / Win key): bottom centre, just above the bar. Pinned apps, all apps (A to Z,
+/// two columns, wheel scrolls), power buttons. Typing opens the search page.
+pub fn draw_start(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, w: f32, s: f32, island: R, backdrop: Option<&ID2D1Image>) -> LauncherLayout {
+    let pw = (680.0 * s).min(w - 32.0 * s);
+    let pad = 14.0 * s;
+    let row_h = 36.0 * s;
+    let pins: Vec<(String, String)> = m.cfg.pins.iter().filter_map(|p| m.apps.iter().find(|a| &a.id == p).map(|a| (a.id.clone(), a.name.clone()))).take(12).collect();
+    let cols = 6usize;
+    let pin_rows = pins.len().max(1).div_ceil(cols);
+    let ch = pad + 24.0 * s + pin_rows as f32 * 84.0 * s + 8.0 * s + 24.0 * s + ALL_ROWS as f32 * row_h + 14.0 * s + 48.0 * s + pad;
+    let px = (island.cx() - pw / 2.0).clamp(8.0 * s, w - pw - 8.0 * s);
+    let py = island.y - 10.0 * s - ch;
+    let panel = R::new(px, py, pw, ch);
+    let mut hits = vec![];
+    glass(cv, t, panel, 24.0 * s, s, backdrop, true, m.cfg.blur);
+    let ix = px + pad;
+    let iw = pw - 2.0 * pad;
+    let heading = |y: f32, text: &str| cv.text(text, R::new(ix + 6.0 * s, y, iw, 22.0 * s), 11.5 * s, 600, Align::Left, t.text3);
+    let mut y = py + pad;
+    heading(y, "Pinned");
+    y += 24.0 * s;
+    let cell_w = iw / cols as f32;
+    for (i, (id, name)) in pins.iter().enumerate() {
+        let r = R::new(ix + (i % cols) as f32 * cell_w, y + (i / cols) as f32 * 84.0 * s, cell_w, 80.0 * s);
+        if m.sel == i {
+            cv.fill_round(r.inset(3.0 * s, 0.0), 12.0 * s, t.hover);
+        }
+        let ir = R::new(r.cx() - 16.0 * s, r.y + 12.0 * s, 32.0 * s, 32.0 * s);
+        if let Some(b) = icons.get(cv, m, &format!("app:{id}"), (32.0 * s) as u32) {
+            cv.bitmap(&b, ir, 1.0);
+        }
+        cv.text(name, R::new(r.x + 4.0 * s, r.y + 50.0 * s, r.w - 8.0 * s, 22.0 * s), 12.0 * s, 400, Align::Center, t.text);
+        hits.push((r, Hit::StartApp(i)));
+    }
+    y += pin_rows as f32 * 84.0 * s + 8.0 * s;
+    heading(y, &format!("All apps · {}", m.apps.len()));
+    y += 24.0 * s;
+    // A to Z in two columns, row by row; the wheel moves by rows
+    let total_rows = m.apps.len().div_ceil(2);
+    let first = m.start_scroll.min(total_rows.saturating_sub(ALL_ROWS));
+    let col_w = iw / 2.0;
+    let list = R::new(ix, y, iw, ALL_ROWS as f32 * row_h);
+    cv.clip(list);
+    let apps: Vec<(String, String)> = m.apps.iter().map(|a| (a.id.clone(), a.name.clone())).collect();
+    for row in 0..ALL_ROWS {
+        for col in 0..2 {
+            let i = (first + row) * 2 + col;
+            let Some((id, name)) = apps.get(i) else { continue };
+            let r = R::new(ix + col as f32 * col_w, y + row as f32 * row_h, col_w - 4.0 * s, row_h);
+            let ir = R::new(r.x + 10.0 * s, r.cy() - 10.0 * s, 20.0 * s, 20.0 * s);
+            if let Some(b) = icons.get(cv, m, &format!("app:{id}"), (20.0 * s) as u32) {
+                cv.bitmap(&b, ir, 1.0);
+            }
+            cv.text(name, R::new(r.x + 40.0 * s, r.y, r.w - 46.0 * s, r.h), 13.0 * s, 400, Align::Left, t.text);
+            hits.push((r, Hit::AllApp(i)));
+        }
+    }
+    cv.unclip();
+    // a thin scroll mark
+    if total_rows > ALL_ROWS {
+        let track = R::new(px + pw - 7.0 * s, list.y, 3.0 * s, list.h);
+        let k = ALL_ROWS as f32 / total_rows as f32;
+        let pos = first as f32 / (total_rows - ALL_ROWS) as f32;
+        let th = (track.h * k).max(18.0 * s);
+        cv.fill_round(R::new(track.x, track.y + (track.h - th) * pos, track.w, th), 1.5 * s, t.text3.a(0.6));
+    }
+    y += list.h + 14.0 * s;
+    cv.line(ix + 6.0 * s, y - 7.0 * s, ix + iw - 6.0 * s, y - 7.0 * s, t.line, 1.0);
+    // power buttons, right aligned
+    let bw = 106.0 * s;
+    let mut bx = ix + iw - bw * POWER.len() as f32;
+    for (i, (label, gl, _)) in POWER.iter().enumerate() {
+        let r = R::new(bx + 6.0 * s, y + 4.0 * s, bw - 6.0 * s, 40.0 * s);
+        cv.fill_round(r, 12.0 * s, t.tile);
+        cv.stroke_round(r, 12.0 * s, t.tile_border, 1.0);
+        cv.glyph(*gl, R::new(r.x + 8.0 * s, r.y, 20.0 * s, r.h), 13.0 * s, if i == 3 { t.danger } else { t.text2 });
+        cv.text(label, R::new(r.x + 32.0 * s, r.y, r.w - 36.0 * s, r.h), 12.5 * s, 500, Align::Left, t.text);
+        hits.push((r, Hit::Power(i)));
+        bx += bw;
+    }
+    LauncherLayout { panel, field: R::default(), hits }
 }
 
 fn action_button(cv: &Canvas, t: &Theme, r: R, label: &str, primary: bool, s: f32) {
