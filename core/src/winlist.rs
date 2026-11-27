@@ -52,8 +52,12 @@ pub fn cloaked(h: HWND) -> bool {
 
 /// Does this window get a taskbar button?
 pub fn is_app_window(h: HWND) -> bool {
+    app_window_rule(h, true)
+}
+
+fn app_window_rule(h: HWND, check_cloak: bool) -> bool {
     unsafe {
-        if !IsWindowVisible(h).as_bool() || cloaked(h) {
+        if !IsWindowVisible(h).as_bool() || (check_cloak && cloaked(h)) {
             return false;
         }
         let cls = class_name(h);
@@ -170,6 +174,67 @@ pub fn snapshot() -> Vec<WinInfo> {
         let _ = EnumWindows(Some(cb), LPARAM(&mut hs as *mut _ as isize));
     }
     hs.into_iter().filter(|&h| is_app_window(h)).enumerate().map(|(i, h)| info(h, i as u64)).collect()
+}
+
+/// The app windows of the Default desktop, asked from another desktop (a hidden test desktop): window details
+/// cannot be read across desktops, so a windowless `rtb windows` (next to this exe) runs on WinSta0\Default and
+/// prints them. Read-only.
+pub fn snapshot_default_relay() -> Vec<WinInfo> {
+    use windows::Win32::Security::SECURITY_ATTRIBUTES;
+    use windows::Win32::Storage::FileSystem::ReadFile;
+    use windows::Win32::System::Pipes::CreatePipe;
+    use windows::Win32::System::Threading::*;
+    let Some(exe) = std::env::current_exe().ok().map(|p| p.with_file_name("rtb.exe")).filter(|p| p.is_file()) else { return vec![] };
+    let mut out = vec![];
+    unsafe {
+        let sa = SECURITY_ATTRIBUTES { nLength: size_of::<SECURITY_ATTRIBUTES>() as u32, bInheritHandle: true.into(), ..Default::default() };
+        let (mut rd, mut wr) = (HANDLE::default(), HANDLE::default());
+        if CreatePipe(&mut rd, &mut wr, Some(&sa), 1 << 20).is_err() {
+            return vec![];
+        }
+        let _ = SetHandleInformation(rd, HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0));
+        let mut cmd = wide(&format!("\"{}\" windows", exe.display()));
+        let mut desk = wide(r"WinSta0\Default");
+        let si = STARTUPINFOW { cb: size_of::<STARTUPINFOW>() as u32, lpDesktop: windows::core::PWSTR(desk.as_mut_ptr()), dwFlags: STARTF_USESTDHANDLES, hStdOutput: wr, hStdError: wr, ..Default::default() };
+        let mut pi = PROCESS_INFORMATION::default();
+        let ok = CreateProcessW(None, Some(windows::core::PWSTR(cmd.as_mut_ptr())), None, None, true, CREATE_NO_WINDOW, None, windows::core::PCWSTR::null(), &si, &mut pi);
+        let _ = CloseHandle(wr);
+        if ok.is_ok() {
+            let _ = CloseHandle(pi.hThread);
+            let mut buf = vec![0u8; 1 << 16];
+            loop {
+                let mut got = 0u32;
+                if ReadFile(rd, Some(&mut buf), Some(&mut got), None).is_err() || got == 0 {
+                    break;
+                }
+                out.extend_from_slice(&buf[..got as usize]);
+            }
+            let _ = WaitForSingleObject(pi.hProcess, 3000);
+            let _ = CloseHandle(pi.hProcess);
+        }
+        let _ = CloseHandle(rd);
+    }
+    let Ok(v) = serde_json::from_slice::<Value>(&out) else { return vec![] };
+    v["windows"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .map(|w| WinInfo {
+                    hwnd: w["hwnd"].as_i64().unwrap_or(0) as isize,
+                    pid: w["pid"].as_u64().unwrap_or(0) as u32,
+                    title: w["title"].as_str().unwrap_or("").into(),
+                    class: w["class"].as_str().unwrap_or("").into(),
+                    aumid: w["aumid"].as_str().unwrap_or("").into(),
+                    exe: w["exe"].as_str().unwrap_or("").into(),
+                    group: w["group"].as_str().unwrap_or("").into(),
+                    monitor: w["monitor"].as_i64().unwrap_or(0) as isize,
+                    minimized: w["minimized"].as_bool().unwrap_or(false),
+                    attention: w["attention"].as_bool().unwrap_or(false),
+                    seq: w["seq"].as_u64().unwrap_or(0),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Windows grouped by app, groups in order of their first window.

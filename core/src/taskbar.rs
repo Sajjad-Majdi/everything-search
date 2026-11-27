@@ -635,6 +635,16 @@ pub fn hold(o: HoldOpts) -> Res<()> {
     Ok(())
 }
 
+/// Ask a `hold` running on another thread of this process to restore and return.
+pub fn release() {
+    let hw = HWND(OWNER_HWND.load(Ordering::SeqCst) as *mut _);
+    if !hw.is_invalid() {
+        unsafe {
+            let _ = PostMessageW(Some(hw), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
 pub fn rehide_count() -> u32 {
     REHIDES.load(Ordering::SeqCst)
 }

@@ -143,7 +143,8 @@ pub fn search_windows(q: &str, wins: &[WinInfo], max: usize) -> Vec<Hit> {
         .filter_map(|w| {
             let exe = std::path::Path::new(&w.exe).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
             let (s, m, i) = best_of(q, &[&w.title, &exe])?;
-            Some(Hit { kind: "window", title: w.title.clone(), detail: exe, target: w.hwnd.to_string(), score: s - 20, matched: if i == 0 { m } else { vec![] } })
+            // a match on the exe name alone ("chrome") ranks below the app itself
+            Some(Hit { kind: "window", title: w.title.clone(), detail: exe, target: w.hwnd.to_string(), score: if i == 0 { s - 20 } else { s - 300 }, matched: if i == 0 { m } else { vec![] } })
         })
         .collect();
     v.sort_by(|a, b| b.score.cmp(&a.score));
@@ -199,7 +200,7 @@ pub fn junk(path: &str) -> bool {
     let p = path.to_lowercase();
     const PARTS: &[&str] = &[
         r"c:\windows\",
-        r"\appdata\local\temp\",
+        r"\appdata\",
         r"\$recycle.bin\",
         r"\node_modules\",
         r"\.git\",
@@ -252,9 +253,14 @@ fn local(q: &str, apps: &[App], wins: &[WinInfo]) -> Results {
 
 /// The full search. `files`: also ask Everything (the bar does it on its search thread).
 pub fn run(q: &str, apps: &[App], wins: &[WinInfo], files: bool) -> Results {
+    run_opts(q, apps, wins, files, true)
+}
+
+/// `fix_layout`: false after the user pressed undo on a layout fix (the typed text stays as it is).
+pub fn run_opts(q: &str, apps: &[App], wins: &[WinInfo], files: bool, fix_layout: bool) -> Results {
     let mut r = local(q, apps, wins);
     r.calc = crate::calc::eval(q);
-    if r.local_count() == 0 && r.calc.is_none() {
+    if fix_layout && r.local_count() == 0 && r.calc.is_none() {
         let other = crate::layout::convert(q);
         if other != q {
             let r2 = local(&other, apps, wins);

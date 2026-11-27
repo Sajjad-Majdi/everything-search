@@ -146,6 +146,28 @@ fn main() {
         }
         ["clock"] => print(&datetime::now().json()),
         ["fullscreen"] => print(&fullscreen::probe()),
+        ["run-hidden", secs, ..] => {
+            // everything after SECS, options included, is the command line
+            let i = a.all.iter().position(|x| x == "run-hidden").unwrap_or(0);
+            let cmd: Vec<&str> = a.all[(i + 2).min(a.all.len())..].iter().map(|s| s.as_str()).collect();
+            // start a program on a new hidden desktop (nothing shows on the screen), wait up to SECS, report
+            use windows::Win32::System::Threading::*;
+            let secs: u32 = secs.parse().unwrap_or(30);
+            let desk = testdesk::HiddenDesktop::create(&format!("rtb_run_{}", std::process::id())).unwrap_or_else(|e| fail(e));
+            let line = cmd.iter().map(|x| if x.contains(' ') { format!("\"{x}\"") } else { x.to_string() }).collect::<Vec<_>>().join(" ");
+            let (h, pid) = desk.spawn(&line).unwrap_or_else(|e| fail(e));
+            let t0 = std::time::Instant::now();
+            let done = unsafe { WaitForSingleObject(h, secs * 1000) } == windows::Win32::Foundation::WAIT_OBJECT_0;
+            let mut code = 0u32;
+            unsafe {
+                if !done {
+                    let _ = TerminateProcess(h, 1);
+                }
+                let _ = GetExitCodeProcess(h, &mut code);
+                let _ = windows::Win32::Foundation::CloseHandle(h);
+            }
+            print(&json!({"desktop": desk.name, "pid": pid, "exit_code": code, "finished": done, "ms": t0.elapsed().as_millis() as u64}));
+        }
         ["apps"] => {
             let _c = util::Com::init();
             let t0 = std::time::Instant::now();

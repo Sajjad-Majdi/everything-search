@@ -66,13 +66,25 @@ pub fn list() -> Res<Vec<App>> {
                 if name.is_empty() || id.is_empty() {
                     continue;
                 }
-                let path = if id.starts_with('{') {
+                let mut path = if id.starts_with('{') {
                     resolve_known_folder(&id).unwrap_or_default()
                 } else if id.len() > 2 && id.as_bytes()[1] == b':' {
                     id.clone()
                 } else {
                     String::new()
                 };
+                // a shortcut with its own AUMID ("WinTools.RustFileExplorer"): its exe, so its windows match it
+                if path.is_empty() && !is_packaged_id(&id) {
+                    use windows::core::Interface;
+                    if let Ok(i2) = it.cast::<IShellItem2>() {
+                        if let Ok(p) = i2.GetString(&windows::Win32::Storage::EnhancedStorage::PKEY_Link_TargetParsingPath) {
+                            let t = take_pwstr(p);
+                            if t.to_lowercase().ends_with(".exe") {
+                                path = t;
+                            }
+                        }
+                    }
+                }
                 out.push(App { packaged: is_packaged_id(&id), name, id, path });
             }
             if hr.is_err() || got == 0 {
