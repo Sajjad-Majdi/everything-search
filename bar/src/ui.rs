@@ -49,6 +49,13 @@ pub mod g {
     pub const ALL_APPS: u32 = 0xE8FD;
     pub const UNDO: u32 = 0xE7A7;
     pub const QUIT: u32 = 0xE8BB;
+    pub const ADD: u32 = 0xE710;
+    pub const PIN: u32 = 0xE718;
+    pub const UNPIN: u32 = 0xE77A;
+    pub const ADMIN: u32 = 0xE7EF;
+    pub const NEW_WINDOW: u32 = 0xE78B;
+    pub const CLOSE: u32 = 0xE8BB;
+    pub const DELETE: u32 = 0xE74D;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -77,12 +84,22 @@ pub enum Hit {
     QPower,
     QSettings,
     QQuit,
+    Workspace(usize),
+    WsAdd,
+    /// right-click menu row
+    Menu(usize),
+    /// settings page: (option, value)
+    SetOpt(u8, u8),
+    /// preview thumbnail k: open / close
+    Thumb(usize),
+    ThumbClose(usize),
 }
 
 /// Where everything on one monitor's bar is.
 #[derive(Clone, Debug, Default)]
 pub struct BarLayout {
-    pub start_isl: R,
+    /// the workspace switcher (far left)
+    pub ws_isl: R,
     pub apps_isl: R,
     pub status_isl: R,
     pub acts: Vec<R>,
@@ -95,7 +112,7 @@ pub struct BarLayout {
 
 impl BarLayout {
     pub fn islands(&self) -> Vec<R> {
-        let mut v = vec![self.apps_isl, self.status_isl];
+        let mut v = vec![self.ws_isl, self.apps_isl, self.status_isl];
         v.extend(self.acts.iter().copied());
         v.retain(|r| r.w > 0.0);
         v
@@ -160,6 +177,17 @@ pub fn layout_bar(cv: &Canvas, m: &Model, dock: &[DockItem], w: f32, h: f32, s: 
     }
     let right_limit = if m.cfg.status_top { ax } else { ax.min(lay.status_isl.x - 8.0 * s) };
 
+    // workspaces, far left: names as text, the current one on a plate, "+" at the end
+    let mut wx = EDGE * s + pad;
+    for (i, wsp) in m.ws.list.iter().enumerate() {
+        let ww = cv.measure(&wsp.name, 13.0 * s, 600) + 24.0 * s;
+        lay.hits.push((R::new(wx, y + 9.0 * s, ww, ih - 18.0 * s), Hit::Workspace(i)));
+        wx += ww + 2.0 * s;
+    }
+    lay.hits.push((R::new(wx, y + 9.0 * s, 32.0 * s, ih - 18.0 * s), Hit::WsAdd));
+    wx += 32.0 * s + pad;
+    lay.ws_isl = R::new(EDGE * s, y, wx - EDGE * s, ih);
+
     // ONE centre island (Sajjad): [Start][Search icon] | pinned apps | open apps, exactly centred;
     // tiles shrink (never fold) to fit
     let n = dock.len() as f32;
@@ -170,7 +198,7 @@ pub fn layout_bar(cv: &Canvas, m: &Model, dock: &[DockItem], w: f32, h: f32, s: 
     loop {
         let aw = pad * 2.0 + lead * (tile / (TILE * s)) + n * tile + if has_div { 13.0 * s } else { 0.0 };
         let ax0 = (w - aw) / 2.0;
-        let fits = ax0 >= EDGE * s && ax0 + aw <= right_limit;
+        let fits = ax0 >= lay.ws_isl.r() + 8.0 * s && ax0 + aw <= right_limit;
         if fits || tile <= 30.0 * s {
             lay.apps_isl = R::new(ax0, y, aw, ih);
             break;
@@ -268,8 +296,36 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
     let blur = m.cfg.blur;
     let rad = RAD * s;
     let hov = |h: Hit| hover == Some(h);
+    // workspaces
+    glass(cv, t, lay.ws_isl, rad, s, backdrop, false, blur);
+    for (r, h) in &lay.hits {
+        match *h {
+            Hit::Workspace(i) => {
+                let cur = i == m.ws.cur;
+                if cur {
+                    cv.fill_round(*r, 11.0 * s, t.tile.mix(t.hover, 0.5));
+                    cv.stroke_round(*r, 11.0 * s, t.tile_border, 1.0);
+                } else if hov(*h) {
+                    cv.fill_round(*r, 11.0 * s, t.hover);
+                }
+                let name = m.ws.list.get(i).map(|w| w.name.clone()).unwrap_or_default();
+                cv.text(&name, *r, 13.0 * s, if cur { 600 } else { 500 }, Align::Center, if cur { t.text } else { t.text2 });
+            }
+            Hit::WsAdd => {
+                if hov(*h) {
+                    cv.fill_round(*r, 11.0 * s, t.hover);
+                }
+                cv.glyph(g::ADD, *r, 12.0 * s, t.text2);
+            }
+            _ => {}
+        }
+    }
     // the centre island: Start, the search icon, then the apps
     glass(cv, t, lay.apps_isl, rad, s, backdrop, false, blur);
+    // motion: the hover plate glides from tile to tile
+    if let Some(gr) = m.hover_glide {
+        cv.fill_round(gr, 13.0 * s, t.hover);
+    }
     for (r, h) in &lay.hits {
         match h {
             Hit::Start => {
@@ -299,7 +355,7 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
         let d = &dock[i];
         if d.active {
             cv.fill_round(*r, 13.0 * s, t.accent_soft.a(t.accent_soft.3 * 0.8));
-        } else if hov(*h) {
+        } else if hov(*h) && m.hover_glide.is_none() {
             cv.fill_round(*r, 13.0 * s, t.hover);
         }
         if d.attention {
@@ -955,6 +1011,214 @@ pub fn draw_quick(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, 
         }
     }
     QuickLayout { panel, hits, sliders: srs }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// right-click menu, settings page, window previews
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MenuAct {
+    NewWindow,
+    Pin,
+    Unpin,
+    RunAdmin,
+    CloseAll,
+    NewWorkspace,
+    DeleteWorkspace,
+}
+
+/// The rows of a dock item's menu.
+pub fn dock_menu(d: &DockItem) -> Vec<(String, u32, MenuAct)> {
+    let mut v = vec![];
+    if d.app_id.is_some() {
+        v.push(("New window".to_string(), g::NEW_WINDOW, MenuAct::NewWindow));
+        if d.pinned {
+            v.push(("Unpin from the bar".to_string(), g::UNPIN, MenuAct::Unpin));
+        } else {
+            v.push(("Pin to the bar".to_string(), g::PIN, MenuAct::Pin));
+        }
+        v.push(("Run as administrator".to_string(), g::ADMIN, MenuAct::RunAdmin));
+    }
+    match d.windows.len() {
+        0 => {}
+        1 => v.push(("Close window".to_string(), g::CLOSE, MenuAct::CloseAll)),
+        n => v.push((format!("Close all {n} windows"), g::CLOSE, MenuAct::CloseAll)),
+    }
+    v
+}
+
+/// The rows of a workspace's menu.
+pub fn ws_menu(m: &Model) -> Vec<(String, u32, MenuAct)> {
+    let mut v = vec![("New workspace".to_string(), g::ADD, MenuAct::NewWorkspace)];
+    if m.ws.list.len() > 1 {
+        v.push(("Delete (windows stay)".to_string(), g::DELETE, MenuAct::DeleteWorkspace));
+    }
+    v
+}
+
+/// A small glass menu rising from `anchor`.
+pub fn draw_menu(cv: &Canvas, t: &Theme, m: &Model, rows: &[(String, u32, MenuAct)], anchor: R, w: f32, s: f32, hover: Option<Hit>) -> (R, Vec<(R, Hit)>) {
+    let pw = 236.0 * s;
+    let rh = 36.0 * s;
+    let pad = 6.0 * s;
+    let ph = pad * 2.0 + rows.len().max(1) as f32 * rh;
+    let px = (anchor.cx() - pw / 2.0).clamp(8.0 * s, w - pw - 8.0 * s);
+    let py = anchor.y - 12.0 * s - ph;
+    let panel = R::new(px, py, pw, ph);
+    glass(cv, t, panel, 14.0 * s, s, None, true, m.cfg.blur);
+    let mut hits = vec![];
+    for (i, (label, gl, act)) in rows.iter().enumerate() {
+        let r = R::new(px + pad, py + pad + i as f32 * rh, pw - 2.0 * pad, rh);
+        if hover == Some(Hit::Menu(i)) {
+            cv.fill_round(r, 9.0 * s, t.hover);
+        }
+        let c = if matches!(act, MenuAct::CloseAll | MenuAct::DeleteWorkspace) { t.danger } else { t.text };
+        cv.glyph(*gl, R::new(r.x + 8.0 * s, r.y, 20.0 * s, r.h), 13.0 * s, c);
+        cv.text(label, R::new(r.x + 36.0 * s, r.y, r.w - 40.0 * s, r.h), 13.0 * s, 500, Align::Left, c);
+        hits.push((r, Hit::Menu(i)));
+    }
+    (panel, hits)
+}
+
+pub const ACCENTS: [u32; 6] = [0x4CC2FF, 0x8C9BFF, 0x5ED0A0, 0xF2B84B, 0xFF7A90, 0xC48BFF];
+
+/// The bar's own settings page (centre of the screen).
+pub fn draw_settings(cv: &Canvas, t: &Theme, m: &Model, w: f32, h: f32, s: f32, hover: Option<Hit>) -> (R, Vec<(R, Hit)>) {
+    let pw = 560.0 * s;
+    let rh = 52.0 * s;
+    let pad = 18.0 * s;
+    let rows = 7.0;
+    let ph = pad + 34.0 * s + rows * rh + 14.0 * s + 44.0 * s + pad;
+    let panel = R::new((w - pw) / 2.0, (h - ph) / 2.0 - 40.0 * s, pw, ph);
+    glass(cv, t, panel, 24.0 * s, s, None, true, m.cfg.blur);
+    let mut hits = vec![];
+    let ix = panel.x + pad;
+    let iw = pw - 2.0 * pad;
+    cv.text("Rust Taskbar settings", R::new(ix, panel.y + pad, iw, 26.0 * s), 16.0 * s, 600, Align::Left, t.text);
+    let mut y = panel.y + pad + 34.0 * s;
+    let label = |y: f32, text: &str| cv.text(text, R::new(ix, y, 200.0 * s, rh), 13.5 * s, 500, Align::Left, t.text);
+    // segmented control
+    let seg = |hits: &mut Vec<(R, Hit)>, y: f32, opt: u8, items: &[&str], cur: usize| {
+        let sw = 104.0 * s;
+        let total = sw * items.len() as f32;
+        let r0 = R::new(ix + iw - total, y + 10.0 * s, total, rh - 20.0 * s);
+        cv.fill_round(r0, 10.0 * s, t.tile);
+        cv.stroke_round(r0, 10.0 * s, t.tile_border, 1.0);
+        for (k, it) in items.iter().enumerate() {
+            let r = R::new(r0.x + k as f32 * sw, r0.y, sw, r0.h).inset(2.0 * s, 2.0 * s);
+            if k == cur {
+                cv.fill_round(r, 8.0 * s, t.accent);
+            } else if hover == Some(Hit::SetOpt(opt, k as u8)) {
+                cv.fill_round(r, 8.0 * s, t.hover);
+            }
+            cv.text(it, r, 12.5 * s, 500, Align::Center, if k == cur { t.on_accent } else { t.text });
+            hits.push((r, Hit::SetOpt(opt, k as u8)));
+        }
+    };
+    let switch = |hits: &mut Vec<(R, Hit)>, y: f32, opt: u8, on: bool| {
+        let r = R::new(ix + iw - 46.0 * s, y + (rh - 24.0 * s) / 2.0, 46.0 * s, 24.0 * s);
+        cv.fill_round(r, 12.0 * s, if on { t.accent } else { t.track });
+        cv.circle(if on { r.r() - 12.0 * s } else { r.x + 12.0 * s }, r.cy(), 8.0 * s, if on { t.on_accent } else { t.text }, true, 0.0);
+        hits.push((R::new(ix, y, iw, rh), Hit::SetOpt(opt, 0)));
+    };
+    let theme_i = match m.cfg.theme {
+        ThemeMode::Auto => 0,
+        ThemeMode::Dark => 1,
+        ThemeMode::Light => 2,
+    };
+    label(y, "Theme");
+    seg(&mut hits, y, 0, &["Windows", "Dark", "Light"], theme_i);
+    y += rh;
+    label(y, "Accent colour");
+    {
+        let d = 26.0 * s;
+        let mut x = ix + iw - (ACCENTS.len() + 1) as f32 * (d + 10.0 * s);
+        // Windows' own accent first
+        let win = m.status.accent.unwrap_or(0x4CC2FF);
+        for (k, col) in std::iter::once(win).chain(ACCENTS.iter().copied()).enumerate() {
+            let r = R::new(x, y + (rh - d) / 2.0, d, d);
+            let cur = if k == 0 { m.cfg.accent.is_none() } else { m.cfg.accent == Some(col) };
+            cv.circle(r.cx(), r.cy(), d / 2.0, crate::gfx::C::hex(col), true, 0.0);
+            if k == 0 {
+                cv.glyph(0xE770, r, 11.0 * s, crate::gfx::C::hex(0xFFFFFF).a(0.9));
+            }
+            if cur {
+                cv.circle(r.cx(), r.cy(), d / 2.0 + 3.0 * s, t.text, false, 2.0 * s);
+            }
+            hits.push((r, Hit::SetOpt(1, k as u8)));
+            x += d + 10.0 * s;
+        }
+    }
+    y += rh;
+    label(y, "Live meter (net, CPU, RAM)");
+    switch(&mut hits, y, 2, m.cfg.meter);
+    y += rh;
+    label(y, "GPU in the meter");
+    switch(&mut hits, y, 3, m.cfg.meter_gpu);
+    y += rh;
+    label(y, "Search page");
+    seg(&mut hits, y, 4, &["Centre", "Bottom"], if m.cfg.launcher_center { 0 } else { 1 });
+    y += rh;
+    label(y, "Status area");
+    seg(&mut hits, y, 5, &["Bottom right", "Top right"], if m.cfg.status_top { 1 } else { 0 });
+    y += rh;
+    label(y, "Glass blur");
+    switch(&mut hits, y, 6, m.cfg.blur);
+    y += rh + 14.0 * s;
+    cv.line(ix, y - 7.0 * s, ix + iw, y - 7.0 * s, t.line, 1.0);
+    let q = R::new(ix + iw - 190.0 * s, y, 190.0 * s, 40.0 * s);
+    cv.fill_round(q, 12.0 * s, if hover == Some(Hit::QQuit) { t.danger.a(0.25) } else { t.tile });
+    cv.stroke_round(q, 12.0 * s, t.tile_border, 1.0);
+    cv.glyph(g::QUIT, R::new(q.x + 10.0 * s, q.y, 20.0 * s, q.h), 12.0 * s, t.danger);
+    cv.text("Quit Rust Taskbar", R::new(q.x + 36.0 * s, q.y, q.w - 40.0 * s, q.h), 13.0 * s, 500, Align::Left, t.text);
+    hits.push((q, Hit::QQuit));
+    (panel, hits)
+}
+
+pub const THUMB_W: f32 = 220.0;
+pub const THUMB_H: f32 = 132.0;
+
+/// Window previews above a dock item: one frame per window (up to 4) with its title. The live bar puts DWM's
+/// live thumbnail into each frame; a screenshot shows the app icon there instead.
+pub fn draw_preview(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, d: &DockItem, anchor: R, w: f32, s: f32, hover: Option<Hit>) -> (R, Vec<(R, Hit)>, Vec<R>) {
+    let n = d.windows.len().clamp(1, 4);
+    let pad = 10.0 * s;
+    let (tw, th) = (THUMB_W * s, THUMB_H * s);
+    let title_h = 26.0 * s;
+    let pw = pad + n as f32 * (tw + pad);
+    let ph = pad + title_h + th + pad;
+    let px = (anchor.cx() - pw / 2.0).clamp(8.0 * s, w - pw - 8.0 * s);
+    let py = anchor.y - 12.0 * s - ph;
+    let panel = R::new(px, py, pw, ph);
+    glass(cv, t, panel, 16.0 * s, s, None, true, m.cfg.blur);
+    let mut hits = vec![];
+    let mut frames = vec![];
+    for k in 0..n {
+        let x = px + pad + k as f32 * (tw + pad);
+        let hwnd = d.windows.get(k).copied().unwrap_or(0);
+        let title = m.windows.iter().find(|x| x.hwnd == hwnd).map(|x| x.title.clone()).unwrap_or_else(|| d.name.clone());
+        let ir = R::new(x, py + pad + 3.0 * s, 18.0 * s, 18.0 * s);
+        if let Some(b) = icons.get(cv, m, &d.icon, (18.0 * s) as u32) {
+            cv.bitmap(&b, ir, 1.0);
+        }
+        cv.text(&title, R::new(x + 24.0 * s, py + pad, tw - 52.0 * s, title_h - 2.0 * s), 12.0 * s, 500, Align::Left, t.text);
+        let close = R::new(x + tw - 24.0 * s, py + pad + 1.0 * s, 22.0 * s, 22.0 * s);
+        if hover == Some(Hit::ThumbClose(k)) {
+            cv.fill_round(close, 6.0 * s, t.danger.a(0.85));
+        }
+        cv.glyph(g::CLOSE, close, 9.0 * s, t.text2);
+        let fr = R::new(x, py + pad + title_h, tw, th);
+        cv.fill_round(fr, 8.0 * s, t.tile);
+        cv.stroke_round(fr, 8.0 * s, if hover == Some(Hit::Thumb(k)) { t.accent } else { t.tile_border }, 1.0_f32.max(s));
+        // stand-in under the live thumbnail
+        if let Some(b) = icons.get(cv, m, &d.icon, (40.0 * s) as u32) {
+            cv.bitmap(&b, R::new(fr.cx() - 20.0 * s, fr.cy() - 20.0 * s, 40.0 * s, 40.0 * s), 0.55);
+        }
+        hits.push((close, Hit::ThumbClose(k)));
+        hits.push((R::new(x, py + pad, tw, title_h + th), Hit::Thumb(k)));
+        frames.push(fr.inset(1.0 * s, 1.0 * s));
+    }
+    (panel, hits, frames)
 }
 
 #[cfg(test)]

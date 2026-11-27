@@ -31,6 +31,40 @@ pub const WM_RTB_QUIT: u32 = WM_APP + 20;
 const MAIN_CLASS: &str = "RustTaskbarMain";
 const T_TICK: usize = 1;
 const T_QUIT: usize = 2;
+const T_ANIM: usize = 3;
+const T_PREVIEW: usize = 4;
+const T_PREVIEW_CLOSE: usize = 5;
+
+/// Run the 60 fps animation timer (stops itself when nothing moves).
+fn start_anim() {
+    let main = HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _);
+    unsafe {
+        SetTimer(Some(main), T_ANIM, 15, None);
+    }
+}
+
+/// A DWM live thumbnail of `src` drawn into `dst` at `r` (window coordinates), keeping its shape.
+fn thumbnail(dst: HWND, src: HWND, r: R) -> Option<isize> {
+    use windows::Win32::Graphics::Dwm::*;
+    unsafe {
+        let th = DwmRegisterThumbnail(dst, src).ok()?;
+        let sz = DwmQueryThumbnailSourceSize(th).unwrap_or_default();
+        let (sw, sh) = (sz.cx.max(1) as f32, sz.cy.max(1) as f32);
+        let k = (r.w / sw).min(r.h / sh);
+        let (w, h) = (sw * k, sh * k);
+        let (x, y) = (r.x + (r.w - w) / 2.0, r.y + (r.h - h) / 2.0);
+        let props = DWM_THUMBNAIL_PROPERTIES {
+            dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY | DWM_TNP_SOURCECLIENTAREAONLY,
+            rcDestination: RECT { left: x as i32, top: y as i32, right: (x + w) as i32, bottom: (y + h) as i32 },
+            opacity: 255,
+            fVisible: true.into(),
+            fSourceClientAreaOnly: false.into(),
+            ..Default::default()
+        };
+        let _ = DwmUpdateThumbnailProperties(th, &props);
+        Some(th)
+    }
+}
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const BAR_CLASS: &str = "RustTaskbarBar";
 const PANEL_CLASS: &str = "RustTaskbarPanel";
@@ -43,6 +77,13 @@ enum PanelKind {
     Launcher,
     Quick,
     Tray,
+    /// right-click menu of dock item i
+    Menu(usize),
+    /// right-click menu of workspace i
+    WsMenu(usize),
+    Settings,
+    /// window previews of dock item i (never takes the focus)
+    Preview(usize),
 }
 
 struct Surface {
@@ -69,6 +110,10 @@ struct Bar {
     dock: Vec<DockItem>,
     hover: Option<Hit>,
     hidden_for_fullscreen: bool,
+    /// hover plate gliding: from, to, start
+    glide: Option<(R, R, std::time::Instant)>,
+    /// a dock item waiting for its preview (hover delay)
+    preview_wait: Option<usize>,
 }
 
 struct Panel {
@@ -83,6 +128,12 @@ struct Panel {
     power_armed: Option<usize>,
     sliders: Vec<R>,
     drag: Option<usize>,
+    /// opening time (motion)
+    born: std::time::Instant,
+    rise: i32,
+    /// DWM thumbnails in a preview, and the frames they were made for
+    thumbs: Vec<isize>,
+    thumbs_for: Vec<(R, isize)>,
 }
 
 struct App {
@@ -191,7 +242,7 @@ impl App {
             let (x, w) = (mon.rect.left, mon.rect.right - mon.rect.left);
             // the status island at the top (option) needs the whole height
             let (y, h) = if self.m.cfg.status_top { (mon.rect.top, mon.rect.bottom - mon.rect.top) } else { (mon.rect.bottom - strip, strip) };
-            self.bars.push(Bar { isl: vec![], mon, origin: (x, y), size: (w, h), lay: BarLayout::default(), dock: vec![], hover: None, hidden_for_fullscreen: false });
+            self.bars.push(Bar { isl: vec![], mon, origin: (x, y), size: (w, h), lay: BarLayout::default(), dock: vec![], hover: None, hidden_for_fullscreen: false, glide: None, preview_wait: None });
         }
     }
 
@@ -203,6 +254,20 @@ impl App {
         b.dock = dock(&self.m.cfg.pins, &self.m.apps, &self.m.windows, self.m.fg, monitor);
         let (w, h) = (b.size.0 as f32, b.size.1 as f32);
         let lay = layout_bar(&self.meas, &self.m, &b.dock, w, h, s);
+        // motion: the hover plate glides between tiles in 120 ms
+        self.m.hover_glide = match b.glide {
+            Some((from, to, t0)) => {
+                let k = (t0.elapsed().as_secs_f32() / 0.12).min(1.0);
+                let e = 1.0 - (1.0 - k).powi(3);
+                if k >= 1.0 {
+                    b.glide = None;
+                    None
+                } else {
+                    Some(R::new(from.x + (to.x - from.x) * e, from.y + (to.y - from.y) * e, from.w + (to.w - from.w) * e, from.h + (to.h - from.h) * e))
+                }
+            }
+            None => None,
+        };
         let rects: Vec<R> = lay.islands().iter().map(|r| R::new(r.x.floor(), r.y.floor(), r.w.ceil(), r.h.ceil())).collect();
         // one window per island: add, remove, move and resize to match the layout
         while b.isl.len() > rects.len() {
@@ -265,7 +330,8 @@ impl App {
         // the window is made tiny and hidden; the first paint measures the panel and sizes the window to it,
         // so the blur behind covers the panel only (Sajjad: nothing else on the screen may blur)
         let _ = (w, h);
-        let Some(hwnd) = create_window(PANEL_CLASS, WS_EX_TOOLWINDOW | WS_EX_TOPMOST, x, y, 1, 1) else { return };
+        let ex = if matches!(kind, PanelKind::Preview(_)) { WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE } else { WS_EX_TOOLWINDOW | WS_EX_TOPMOST };
+        let Some(hwnd) = create_window(PANEL_CLASS, ex, x, y, 1, 1) else { return };
         set_acrylic(hwnd, self.m.cfg.blur);
         round_corners(hwnd);
         let Some(surf) = surface(self.dev, hwnd, 1, 1) else { return };
@@ -280,18 +346,27 @@ impl App {
             self.m.recent = recent_files(5);
             self.no_layout_fix = false;
         }
-        self.panel = Some(Panel { kind, surf, bar, origin: (x, y), rect: R::default(), hits: vec![], hover: None, power_armed: None, sliders: vec![], drag: None });
+        self.panel = Some(Panel { kind, surf, bar, origin: (x, y), rect: R::default(), hits: vec![], hover: None, power_armed: None, sliders: vec![], drag: None, born: std::time::Instant::now(), rise: 0, thumbs: vec![], thumbs_for: vec![] });
         self.paint_panel();
         unsafe {
-            let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
-            let _ = SetForegroundWindow(hwnd);
-            let _ = SetFocus(Some(hwnd));
+            if matches!(kind, PanelKind::Preview(_)) {
+                let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE);
+                let main = HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _);
+                SetTimer(Some(main), T_PREVIEW_CLOSE, 250, None);
+            } else {
+                let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+                let _ = SetForegroundWindow(hwnd);
+                let _ = SetFocus(Some(hwnd));
+            }
         }
     }
 
     fn close_panel(&mut self) {
         if let Some(p) = self.panel.take() {
             unsafe {
+                for th in p.thumbs {
+                    let _ = windows::Win32::Graphics::Dwm::DwmUnregisterThumbnail(th);
+                }
                 let _ = DestroyWindow(p.surf.hwnd);
             }
         }
@@ -306,6 +381,10 @@ impl App {
         // islands in panel (monitor) coordinates
         let off_y = (b.origin.1 - p.origin.1) as f32;
         let shift = |r: R| R::new(r.x, r.y + off_y, r.w, r.h);
+        let hit_rect = |want: Hit| b.lay.hits.iter().find(|(_, x)| *x == want).map(|(r, _)| shift(*r));
+        // motion: a panel rises 10 px and fades in over 170 ms
+        let k = (p.born.elapsed().as_secs_f32() / 0.17).min(1.0);
+        let ease = 1.0 - (1.0 - k).powi(3);
         let cv = &p.surf.cv;
         let (ox, oy) = (p.rect.x, p.rect.y);
         unsafe {
@@ -313,7 +392,9 @@ impl App {
             cv.offset(0.0, 0.0);
             cv.clear(C(0.0, 0.0, 0.0, 0.0));
         }
+        let layer = p.rect.w > 0.0 && ease < 1.0 && cv.push_opacity(R::new(0.0, 0.0, p.rect.w, p.rect.h), ease);
         cv.offset(-ox, -oy);
+        let mut frames = vec![];
         let (panel_r, hits, sliders) = match p.kind {
             PanelKind::Launcher => {
                 let l = draw_launcher(cv, &t, &mut self.m, &mut p.surf.icons, w, h, s, shift(b.lay.apps_isl).y, None);
@@ -328,8 +409,31 @@ impl App {
                 (q.panel, q.hits, q.sliders)
             }
             PanelKind::Tray => {
-                let anchor = shift(b.lay.hits.iter().find(|(_, h)| *h == Hit::Tray).map(|(r, _)| *r).unwrap_or(b.lay.status_isl));
+                let anchor = hit_rect(Hit::Tray).unwrap_or(shift(b.lay.status_isl));
                 draw_tray(cv, &t, &mut self.m, &mut p.surf.icons, anchor, s)
+            }
+            PanelKind::Menu(i) => {
+                let rows = b.dock.get(i).map(dock_menu).unwrap_or_default();
+                let anchor = hit_rect(Hit::Dock(i)).unwrap_or(shift(b.lay.apps_isl));
+                let (r, hs) = draw_menu(cv, &t, &self.m, &rows, anchor, w, s, p.hover);
+                (r, hs, vec![])
+            }
+            PanelKind::WsMenu(i) => {
+                let rows = ws_menu(&self.m);
+                let anchor = hit_rect(Hit::Workspace(i)).unwrap_or(shift(b.lay.ws_isl));
+                let (r, hs) = draw_menu(cv, &t, &self.m, &rows, anchor, w, s, p.hover);
+                (r, hs, vec![])
+            }
+            PanelKind::Settings => {
+                let (r, hs) = draw_settings(cv, &t, &self.m, w, h, s, p.hover);
+                (r, hs, vec![])
+            }
+            PanelKind::Preview(i) => {
+                let d = b.dock.get(i).cloned().unwrap_or_default();
+                let anchor = hit_rect(Hit::Dock(i)).unwrap_or(shift(b.lay.apps_isl));
+                let (r, hs, fr) = draw_preview(cv, &t, &mut self.m, &mut p.surf.icons, &d, anchor, w, s, p.hover);
+                frames = fr.into_iter().zip(d.windows.iter().copied()).collect::<Vec<(R, isize)>>();
+                (r, hs, vec![])
             }
         };
         if let Some(i) = p.power_armed {
@@ -339,6 +443,9 @@ impl App {
             }
         }
         cv.offset(0.0, 0.0);
+        if layer {
+            cv.pop_layer();
+        }
         unsafe {
             let _ = cv.dc.EndDraw(None, None);
         }
@@ -346,27 +453,53 @@ impl App {
         p.sliders = sliders;
         // the window follows the panel: same place, same size, rounded like it
         let want = R::new(panel_r.x.floor(), panel_r.y.floor(), panel_r.w.ceil(), panel_r.h.ceil());
+        let (mx, my) = (b.mon.rect.left, b.mon.rect.top);
+        let rise = ((1.0 - ease) * 10.0 * s).round() as i32;
         if want != p.rect {
             p.rect = want;
             let rad = match p.kind {
                 PanelKind::Launcher => 26.0,
-                PanelKind::Start => 24.0,
+                PanelKind::Start | PanelKind::Settings => 24.0,
                 PanelKind::Quick => 20.0,
-                PanelKind::Tray => 14.0,
+                PanelKind::Preview(_) => 16.0,
+                PanelKind::Tray | PanelKind::Menu(_) | PanelKind::WsMenu(_) => 14.0,
             } * s;
-            let (mx, my) = (b.mon.rect.left, b.mon.rect.top);
             unsafe {
-                let _ = SetWindowPos(p.surf.hwnd, None, mx + want.x as i32, my + want.y as i32, want.w as i32, want.h as i32, SWP_NOZORDER | SWP_NOACTIVATE);
+                let _ = SetWindowPos(p.surf.hwnd, None, mx + want.x as i32, my + want.y as i32 + rise, want.w as i32, want.h as i32, SWP_NOZORDER | SWP_NOACTIVATE);
             }
             if let Some(sw) = p.surf.swap.as_mut() {
                 let _ = sw.resize(&p.surf.cv, want.w as u32, want.h as u32);
             }
             set_region(p.surf.hwnd, &[(0, 0, want.w as i32, want.h as i32)], (rad * 2.0) as i32);
+            p.thumbs_for = vec![];
             self.paint_panel();
             return;
         }
+        if rise != p.rise {
+            p.rise = rise;
+            unsafe {
+                let _ = SetWindowPos(p.surf.hwnd, None, mx + want.x as i32, my + want.y as i32 + rise, 0, 0, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSIZE);
+            }
+        }
+        // live window previews: DWM draws each window's thumbnail into its frame
+        if !frames.is_empty() && p.thumbs_for != frames {
+            for th in p.thumbs.drain(..) {
+                unsafe {
+                    let _ = windows::Win32::Graphics::Dwm::DwmUnregisterThumbnail(th);
+                }
+            }
+            for (fr, hw) in &frames {
+                if let Some(th) = thumbnail(p.surf.hwnd, HWND(*hw as *mut _), R::new(fr.x - want.x, fr.y - want.y, fr.w, fr.h)) {
+                    p.thumbs.push(th);
+                }
+            }
+            p.thumbs_for = frames;
+        }
         if let Some(sw) = &p.surf.swap {
             sw.present();
+        }
+        if ease < 1.0 {
+            start_anim();
         }
     }
 
@@ -633,7 +766,48 @@ impl App {
                 self.close_panel();
                 self.open_panel(PanelKind::Start, bar);
             }
-            Hit::QSettings => shell_open(&util::data_dir().join("bar.json").to_string_lossy()),
+            Hit::QSettings => {
+                let bar = self.panel.as_ref().map(|p| p.bar).unwrap_or(0);
+                self.close_panel();
+                self.open_panel(PanelKind::Settings, bar);
+                return;
+            }
+            Hit::Menu(k) => {
+                self.menu_act(k);
+                return;
+            }
+            Hit::SetOpt(o, v) => {
+                self.set_option(o, v);
+                return;
+            }
+            Hit::Thumb(k) => {
+                if let Some(PanelKind::Preview(i)) = kind {
+                    let bar = self.panel.as_ref().map(|p| p.bar).unwrap_or(0);
+                    if let Some(hw) = self.bars.get(bar).and_then(|b| b.dock.get(i)).and_then(|d| d.windows.get(k).copied()) {
+                        let h = HWND(hw as *mut _);
+                        unsafe {
+                            if IsIconic(h).as_bool() {
+                                let _ = ShowWindow(h, SW_RESTORE);
+                            }
+                            SwitchToThisWindow(h, true);
+                        }
+                    }
+                }
+                self.close_panel();
+                return;
+            }
+            Hit::ThumbClose(k) => {
+                if let Some(PanelKind::Preview(i)) = kind {
+                    let bar = self.panel.as_ref().map(|p| p.bar).unwrap_or(0);
+                    if let Some(hw) = self.bars.get(bar).and_then(|b| b.dock.get(i)).and_then(|d| d.windows.get(k).copied()) {
+                        unsafe {
+                            let _ = PostMessageW(Some(HWND(hw as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0));
+                        }
+                    }
+                }
+                self.close_panel();
+                return;
+            }
             Hit::QQuit => {
                 self.close_panel();
                 unsafe { PostQuitMessage(0) };
@@ -652,6 +826,160 @@ impl App {
             _ => {}
         }
         self.paint_panel();
+    }
+
+    /// A row of a right-click menu.
+    fn menu_act(&mut self, k: usize) {
+        let Some(p) = self.panel.as_ref() else { return };
+        let (kind, bar) = (p.kind, p.bar);
+        let rows = match kind {
+            PanelKind::Menu(i) => self.bars.get(bar).and_then(|b| b.dock.get(i)).map(dock_menu).unwrap_or_default(),
+            PanelKind::WsMenu(_) => ws_menu(&self.m),
+            _ => vec![],
+        };
+        let Some((_, _, act)) = rows.get(k).cloned() else { return };
+        let item = match kind {
+            PanelKind::Menu(i) => self.bars.get(bar).and_then(|b| b.dock.get(i)).cloned(),
+            _ => None,
+        };
+        self.close_panel();
+        match act {
+            MenuAct::NewWindow => {
+                if let Some(id) = item.as_ref().and_then(|d| d.app_id.clone()) {
+                    let _ = apps::launch(&id, false);
+                }
+            }
+            MenuAct::Pin => {
+                if let Some(id) = item.as_ref().and_then(|d| d.app_id.clone()) {
+                    if !self.m.cfg.pins.contains(&id) {
+                        self.m.cfg.pins.push(id);
+                        self.m.cfg.save();
+                    }
+                }
+            }
+            MenuAct::Unpin => {
+                if let Some(id) = item.as_ref().and_then(|d| d.app_id.clone()) {
+                    self.m.cfg.pins.retain(|p| *p != id);
+                    self.m.cfg.save();
+                }
+            }
+            MenuAct::RunAdmin => {
+                if let Some(d) = &item {
+                    let target = self.m.apps.iter().find(|a| Some(&a.id) == d.app_id.as_ref()).map(|a| if a.path.is_empty() { a.launch_target() } else { a.path.clone() });
+                    if let Some(tg) = target {
+                        let w = util::wide(&tg);
+                        unsafe {
+                            windows::Win32::UI::Shell::ShellExecuteW(None, windows::core::w!("runas"), PCWSTR(w.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+                        }
+                    }
+                }
+            }
+            MenuAct::CloseAll => {
+                for hw in item.map(|d| d.windows).unwrap_or_default() {
+                    unsafe {
+                        let _ = PostMessageW(Some(HWND(hw as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0));
+                    }
+                }
+            }
+            MenuAct::NewWorkspace => {
+                let i = self.m.ws.add();
+                self.m.cfg.workspaces = self.m.ws.names();
+                self.m.cfg.save();
+                self.switch_ws(i);
+            }
+            MenuAct::DeleteWorkspace => {
+                if let PanelKind::WsMenu(i) = kind {
+                    let show = self.m.ws.remove(i);
+                    for hw in show {
+                        unsafe {
+                            let _ = ShowWindowAsync(HWND(hw as *mut _), SW_SHOWNA);
+                        }
+                    }
+                    taskbar::save_hidden_windows(&self.m.ws.hidden());
+                    self.m.cfg.workspaces = self.m.ws.names();
+                    self.m.cfg.save();
+                }
+            }
+        }
+        self.paint_all();
+    }
+
+    /// Switch workspace: hide the old one's windows, show the new one's (crash-safe list on disk).
+    fn switch_ws(&mut self, to: usize) {
+        let (hide, show) = self.m.ws.switch(to);
+        // the list is written first, so a crash between the two steps still shows everything again
+        taskbar::save_hidden_windows(&self.m.ws.hidden());
+        unsafe {
+            for hw in hide {
+                let _ = ShowWindowAsync(HWND(hw as *mut _), SW_HIDE);
+            }
+            for hw in &show {
+                let _ = ShowWindowAsync(HWND(*hw as *mut _), SW_SHOWNA);
+            }
+            if let Some(first) = show.first() {
+                SwitchToThisWindow(HWND(*first as *mut _), true);
+            }
+        }
+        self.paint_all();
+    }
+
+    /// Show every window hidden by workspaces (quit).
+    fn show_all_workspaces(&mut self) {
+        for hw in self.m.ws.hidden() {
+            unsafe {
+                let _ = ShowWindowAsync(HWND(hw as *mut _), SW_SHOWNA);
+            }
+        }
+        taskbar::save_hidden_windows(&[]);
+    }
+
+    /// The settings page: option `o` set to `v`.
+    fn set_option(&mut self, o: u8, v: u8) {
+        let c = &mut self.m.cfg;
+        let mut rebuild = false;
+        match o {
+            0 => c.theme = [ThemeMode::Auto, ThemeMode::Dark, ThemeMode::Light][v.min(2) as usize].clone(),
+            1 => c.accent = if v == 0 { None } else { ACCENTS.get(v as usize - 1).copied() },
+            2 => c.meter = !c.meter,
+            3 => c.meter_gpu = !c.meter_gpu,
+            4 => c.launcher_center = v == 0,
+            5 => {
+                c.status_top = v == 1;
+                rebuild = true;
+            }
+            6 => {
+                c.blur = !c.blur;
+                rebuild = true;
+            }
+            _ => {}
+        }
+        c.save();
+        // icons are drawn per theme only once: a new theme or glass keeps them; a rebuild makes new windows
+        if rebuild {
+            let bar = self.panel.as_ref().map(|p| p.bar).unwrap_or(0);
+            self.close_panel();
+            self.build_bars();
+            self.paint_all();
+            self.open_panel(PanelKind::Settings, bar);
+        } else {
+            self.paint_all();
+        }
+    }
+
+    /// Motion frame: hover plates gliding, panels opening.
+    fn anim_frame(&mut self) -> bool {
+        let mut moving = false;
+        for i in 0..self.bars.len() {
+            if self.bars[i].glide.is_some() {
+                self.paint_bar(i);
+                moving |= self.bars[i].glide.is_some();
+            }
+        }
+        if self.panel.as_ref().is_some_and(|p| p.born.elapsed().as_secs_f32() < 0.2) {
+            self.paint_panel();
+            moving = true;
+        }
+        moving
     }
 
     fn slider_to(&mut self, i: usize, x: f32) {
@@ -776,8 +1104,34 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                 let (x, y) = (x + ox, y + oy);
                 let hit = a.bars[i].lay.hit(x, y);
                 if hit != a.bars[i].hover {
+                    let old = a.bars[i].hover;
+                    let rect_of = |b: &Bar, h: Option<Hit>| h.and_then(|h| b.lay.hits.iter().find(|(_, x)| *x == h).map(|(r, _)| *r));
+                    // the plate glides from one app tile to the next
+                    if let (Some(Hit::Dock(_)), Some(Hit::Dock(_))) = (old, hit) {
+                        let from = a.m.hover_glide.or_else(|| rect_of(&a.bars[i], old));
+                        if let (Some(f), Some(t)) = (from, rect_of(&a.bars[i], hit)) {
+                            a.bars[i].glide = Some((f, t, std::time::Instant::now()));
+                            start_anim();
+                        }
+                    }
                     a.bars[i].hover = hit;
                     a.paint_bar(i);
+                    // window previews: after 350 ms on an app with windows; at once while a preview is open
+                    match hit {
+                        Some(Hit::Dock(d)) if a.bars[i].dock.get(d).is_some_and(|x| !x.windows.is_empty()) => {
+                            let showing = a.panel.as_ref().is_some_and(|p| matches!(p.kind, PanelKind::Preview(_)));
+                            if showing {
+                                a.open_panel(PanelKind::Preview(d), i);
+                            } else if a.panel.is_none() {
+                                a.bars[i].preview_wait = Some(d);
+                                let main = HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _);
+                                unsafe {
+                                    SetTimer(Some(main), T_PREVIEW, 350, None);
+                                }
+                            }
+                        }
+                        _ => a.bars[i].preview_wait = None,
+                    }
                 }
                 let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
                 unsafe {
@@ -846,6 +1200,13 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                         let _ = apps::launch(&app.id, false);
                     }
                 }
+                Hit::Workspace(w) => a.switch_ws(w),
+                Hit::WsAdd => {
+                    let w = a.m.ws.add();
+                    a.m.cfg.workspaces = a.m.ws.names();
+                    a.m.cfg.save();
+                    a.switch_ws(w);
+                }
                 Hit::Activity(k) => {
                     let name = a.m.activities.get(k).map(|x| x.name.clone());
                     if let (Some(n), Ok(mut acts)) = (name, a.acts.lock()) {
@@ -891,6 +1252,69 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
         })
         .is_some(),
         WM_TIMER if wp.0 == T_TICK => with_app(|a| a.tick()).is_some(),
+        WM_TIMER if wp.0 == T_ANIM => with_app(|a| {
+            if !a.anim_frame() {
+                unsafe {
+                    let _ = KillTimer(Some(h), T_ANIM);
+                }
+            }
+        })
+        .is_some(),
+        WM_TIMER if wp.0 == T_PREVIEW => with_app(|a| {
+            unsafe {
+                let _ = KillTimer(Some(h), T_PREVIEW);
+            }
+            for i in 0..a.bars.len() {
+                if let Some(d) = a.bars[i].preview_wait.take() {
+                    if a.bars[i].hover == Some(Hit::Dock(d)) && a.panel.is_none() {
+                        a.open_panel(PanelKind::Preview(d), i);
+                    }
+                }
+            }
+        })
+        .is_some(),
+        WM_TIMER if wp.0 == T_PREVIEW_CLOSE => with_app(|a| {
+            // a preview stays while the pointer is on it or on an app tile
+            let Some(p) = a.panel.as_ref() else {
+                unsafe {
+                    let _ = KillTimer(Some(h), T_PREVIEW_CLOSE);
+                }
+                return;
+            };
+            if !matches!(p.kind, PanelKind::Preview(_)) {
+                unsafe {
+                    let _ = KillTimer(Some(h), T_PREVIEW_CLOSE);
+                }
+                return;
+            }
+            let mut pt = POINT::default();
+            unsafe {
+                let _ = GetCursorPos(&mut pt);
+            }
+            let mut wr = RECT::default();
+            unsafe {
+                let _ = GetWindowRect(p.surf.hwnd, &mut wr);
+            }
+            let on_panel = pt.x >= wr.left && pt.x < wr.right && pt.y >= wr.top && pt.y < wr.bottom;
+            let on_tile = a.bars.iter().any(|b| matches!(b.hover, Some(Hit::Dock(_))));
+            if !on_panel && !on_tile {
+                a.close_panel();
+                unsafe {
+                    let _ = KillTimer(Some(h), T_PREVIEW_CLOSE);
+                }
+            }
+        })
+        .is_some(),
+        WM_RBUTTONUP => with_app(|a| {
+            let (x, y) = lparam_xy(lp);
+            let Some((i, ox, oy)) = a.bar_of(h) else { return };
+            match a.bars[i].lay.hit(x + ox, y + oy) {
+                Some(Hit::Dock(d)) => a.open_panel(PanelKind::Menu(d), i),
+                Some(Hit::Workspace(w)) => a.open_panel(PanelKind::WsMenu(w), i),
+                _ => {}
+            }
+        })
+        .is_some(),
         WM_TIMER if wp.0 == T_QUIT => {
             unsafe { PostQuitMessage(0) };
             true
@@ -937,6 +1361,8 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
         .is_some(),
         WM_WINS => with_app(|a| {
             a.m.windows = winlist::windows();
+            let visible: Vec<isize> = a.m.windows.iter().map(|w| w.hwnd).collect();
+            a.m.ws.sync(&visible, |h| unsafe { IsWindow(Some(HWND(h as *mut _))).as_bool() });
             a.m.fg = unsafe { GetForegroundWindow().0 as isize };
             a.check_fullscreen();
             for i in 0..a.bars.len() {
@@ -954,6 +1380,13 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
 
 unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let handled = match m {
+        WM_MOUSEACTIVATE => {
+            let preview = with_app(|a| a.panel.as_ref().is_some_and(|p| matches!(p.kind, PanelKind::Preview(_)))).unwrap_or(false);
+            if preview {
+                return LRESULT(MA_NOACTIVATE as isize);
+            }
+            false
+        }
         WM_ACTIVATE if (wp.0 & 0xFFFF) as u32 == WA_INACTIVE => with_app(|a| {
             if a.panel.as_ref().is_some_and(|p| p.surf.hwnd == h) {
                 // closing later: destroying inside WM_ACTIVATE is unsafe
@@ -980,8 +1413,11 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             let hit = p.hits.iter().find(|(r, _)| r.has(x, y)).map(|(_, h)| *h);
             if hit != p.hover {
                 p.hover = hit;
+                let repaint = matches!(p.kind, PanelKind::Menu(_) | PanelKind::WsMenu(_) | PanelKind::Settings | PanelKind::Preview(_));
                 if let Some(Hit::Result(i)) = hit {
                     a.m.sel = i;
+                    a.paint_panel();
+                } else if repaint {
                     a.paint_panel();
                 }
             }
@@ -1199,7 +1635,8 @@ pub fn run(target: Option<taskbar::Target>, quit_after: Option<u64>, win_key: bo
             DispatchMessageW(&msg);
         }
     }
-    // shut down: restore the taskbar first
+    // shut down: windows hidden by workspaces come back, then the taskbar
+    with_app(|a| a.show_all_workspaces());
     stop.store(true, Ordering::SeqCst);
     if let Some(h) = holder {
         taskbar::release();

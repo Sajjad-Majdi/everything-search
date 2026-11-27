@@ -167,3 +167,4 @@ fn fake_taskbar_hide_restore_and_watchdog() {
     }
     let _ = std::fs::remove_dir_all(&env.data);
 }
+

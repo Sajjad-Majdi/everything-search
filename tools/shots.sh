@@ -19,13 +19,13 @@ shot() {
   echo "$name: $(cat "$OUT/$name.png.txt" 2>/dev/null)"
   mv -f "$OUT/$name.png.txt" "$OUT/$name.png.log" "$SIDE/" 2>/dev/null
 }
-shot v2-01-bar-dark --dark
-shot v2-02-bar-light --light
-shot v2-03-start-page-dark --dark --panel start
-shot v2-04-start-page-light --light --panel start
-shot v2-05-search-page-dark --dark --panel search
-shot v2-06-search-chrome-light --light --panel search --query chrome
-shot v2-07-search-wrong-layout-dark --dark --panel search --query "قعسف"
-shot v2-08-quick-panel-light --light --panel quick
-shot v2-09-bar-dark-150pct --dark --scale 1.5
-shot v2-10-start-page-light-150pct --light --scale 1.5 --panel start
+shot v3-01-bar-workspaces-dark --dark --workspaces "Main,AIVA,Thesis"
+shot v3-02-bar-workspaces-light --light --workspaces "Main,AIVA,Thesis" --ws-cur 1
+shot v3-03-right-click-menu-dark --dark --panel menu
+shot v3-04-right-click-menu-light --light --panel menu
+shot v3-05-window-preview-dark --dark --panel preview
+shot v3-06-settings-dark --dark --panel settings
+shot v3-07-settings-light --light --panel settings
+shot v3-08-workspace-menu-dark --dark --panel wsmenu --workspaces "Main,AIVA,Thesis"
+shot v3-09-start-page-dark --dark --panel start --workspaces "Main,AIVA"
+shot v3-10-quick-panel-light-150pct --light --scale 1.5 --panel quick

@@ -28,11 +28,13 @@ pub struct Config {
     pub pins: Vec<String>,
     /// backdrop blur behind the glass (off = thicker tint)
     pub blur: bool,
+    /// workspace names, in order
+    pub workspaces: Vec<String>,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { theme: ThemeMode::Auto, accent: None, meter: true, meter_gpu: false, launcher_center: true, status_top: false, pins: vec![], blur: true }
+        Config { theme: ThemeMode::Auto, accent: None, meter: true, meter_gpu: false, launcher_center: true, status_top: false, pins: vec![], blur: true, workspaces: vec!["Main".into()] }
     }
 }
 
@@ -58,6 +60,7 @@ impl Config {
             status_top: v["status"].as_str() == Some("top-right"),
             pins: v["pins"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default(),
             blur: v["blur"].as_bool().unwrap_or(true),
+            workspaces: v["workspaces"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_else(|| vec!["Main".into()]),
         };
         (c, true)
     }
@@ -69,7 +72,7 @@ impl Config {
             "meter": self.meter, "meter_gpu": self.meter_gpu,
             "launcher": if self.launcher_center { "center" } else { "bottom" },
             "status": if self.status_top { "top-right" } else { "bottom-right" },
-            "pins": self.pins, "blur": self.blur,
+            "pins": self.pins, "blur": self.blur, "workspaces": self.workspaces,
         });
         let _ = util::write_atomic(&cfg_path(), serde_json::to_string_pretty(&v).unwrap_or_default().as_bytes());
     }
@@ -228,12 +231,16 @@ pub struct Model {
     pub undo: Option<String>,
     pub results: search::Results,
     pub sel: usize,
+    pub ws: crate::workspaces::Workspaces,
+    /// the hover plate while it glides between two tiles (motion)
+    pub hover_glide: Option<crate::gfx::R>,
     /// first visible row of the Start page's All apps list
     pub start_scroll: usize,
 }
 
 impl Model {
     pub fn new(cfg: Config) -> Model {
+        let ws = crate::workspaces::Workspaces::new(&cfg.workspaces);
         Model {
             cfg,
             apps: vec![],
@@ -251,6 +258,8 @@ impl Model {
             undo: None,
             results: search::Results::default(),
             sel: 0,
+            ws,
+            hover_glide: None,
             start_scroll: 0,
         }
     }

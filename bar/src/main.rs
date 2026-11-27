@@ -12,6 +12,7 @@ mod model;
 mod shot;
 mod theme;
 mod ui;
+mod workspaces;
 
 fn main() {
     if std::env::var("RTB_TRACE_START").is_ok() {
@@ -37,6 +38,8 @@ fn main() {
             h,
             panel: val("--panel").unwrap_or_default(),
             query: val("--query").unwrap_or_default(),
+            workspaces: val("--workspaces").map(|s| s.split(',').map(|x| x.trim().to_string()).collect()).unwrap_or_default(),
+            ws_cur: val("--ws-cur").and_then(|s| s.parse().ok()).unwrap_or(0),
             activity: val("--activity").and_then(|s| s.split_once('=').map(|(n, v)| (n.to_string(), v.parse().unwrap_or(0.3)))),
         };
         let r = shot::run(&o);

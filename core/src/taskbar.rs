@@ -353,6 +353,7 @@ pub fn restore(t: &Target, dry: bool) -> Res<Value> {
     if dry {
         return Ok(report);
     }
+    let shown_hidden = show_hidden_windows();
     if st.hidden {
         if let Some(orig) = st.orig_abstate {
             set_appbar_state(t, orig);
@@ -371,8 +372,39 @@ pub fn restore(t: &Target, dry: bool) -> Res<Value> {
     st.save(t)?;
     let mut r = report;
     r["shown_now"] = json!(to_show.iter().filter(|&&h| visible(h)).count());
+    r["workspace_windows_shown"] = json!(shown_hidden);
     r["errors"] = json!(errs);
     Ok(r)
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// windows hidden by workspaces: written down, so the guard / restore-taskbar / a clean quit show them again
+
+fn hidden_path() -> PathBuf {
+    data_dir().join("hidden-windows.json")
+}
+
+/// Remember the windows the bar hid (other workspaces). An empty list removes the file's content.
+pub fn save_hidden_windows(hs: &[isize]) {
+    let _ = write_atomic(&hidden_path(), json!(hs).to_string().as_bytes());
+}
+
+/// Show every window the bar hid, then forget them. Returns how many were shown.
+pub fn show_hidden_windows() -> usize {
+    let Ok(s) = std::fs::read_to_string(hidden_path()) else { return 0 };
+    let hs: Vec<isize> = serde_json::from_str::<Value>(&s).ok().and_then(|v| v.as_array().map(|a| a.iter().filter_map(|x| x.as_i64().map(|n| n as isize)).collect())).unwrap_or_default();
+    let mut n = 0;
+    for h in hs {
+        let hw = HWND(h as *mut _);
+        unsafe {
+            if IsWindow(Some(hw)).as_bool() && !IsWindowVisible(hw).as_bool() {
+                let _ = ShowWindowAsync(hw, SW_SHOWNA);
+                n += 1;
+            }
+        }
+    }
+    save_hidden_windows(&[]);
+    n
 }
 
 pub fn process_alive(pid: u32) -> bool {
@@ -459,6 +491,10 @@ pub fn guard_main(t: &Target, owner_pid: u32) {
         }
     }
     let st = State::load(t);
+    let shown = show_hidden_windows();
+    if shown > 0 {
+        log(&format!("owner {owner_pid} ended: showed {shown} windows hidden by workspaces"));
+    }
     if st.hidden && (st.owner_pid == owner_pid || !process_alive(st.owner_pid)) {
         match restore(t, false) {
             Ok(r) => log(&format!("owner {owner_pid} ended: restored {r}")),

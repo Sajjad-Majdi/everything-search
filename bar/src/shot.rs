@@ -23,6 +23,10 @@ pub struct ShotOpts {
     pub panel: String,
     pub query: String,
     pub activity: Option<(String, f64)>,
+    /// workspace names to show (shots only; the live bar reads bar.json)
+    pub workspaces: Vec<String>,
+    /// which workspace is current
+    pub ws_cur: usize,
 }
 
 fn load_picture(cv: &Canvas, path: &str, max_w: u32) -> Option<ID2D1Bitmap> {
@@ -87,6 +91,10 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
         let now = std::time::Instant::now();
         m.activities.push(progress::Activity { name: name.clone(), value: Some(*v), detail: String::new(), state: progress::State::Running, error: String::new(), log: String::new(), started: now, updated: now, hovered: false });
     }
+    if !o.workspaces.is_empty() {
+        m.ws = crate::workspaces::Workspaces::new(&o.workspaces);
+        m.ws.cur = o.ws_cur.min(m.ws.list.len() - 1);
+    }
     if let Some(d) = o.dark {
         m.cfg.theme = if d { ThemeMode::Dark } else { ThemeMode::Light };
     }
@@ -132,6 +140,7 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
         let hover = match o.panel.as_str() {
             "quick" => Some(Hit::Quick),
             "start" => Some(Hit::Start),
+            "menu" | "preview" => dock.iter().position(|d| !d.windows.is_empty()).map(Hit::Dock),
             "search" | "launcher" => Some(Hit::Search),
             _ => None,
         };
@@ -142,6 +151,27 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
             }
             "start" => {
                 let _ = draw_start(&cv, &t, &mut m, &mut icons, w as f32, s, lay.apps_isl, Some(&blurred));
+            }
+            "menu" | "preview" => {
+                // the first app with an open window (else the first app)
+                let i = dock.iter().position(|d| !d.windows.is_empty()).unwrap_or(0);
+                let anchor = lay.hits.iter().find(|(_, x)| *x == Hit::Dock(i)).map(|(r, _)| *r).unwrap_or(lay.apps_isl);
+                if let Some(d) = dock.get(i) {
+                    if o.panel == "menu" {
+                        let rows = dock_menu(d);
+                        let _ = draw_menu(&cv, &t, &m, &rows, anchor, w as f32, s, Some(Hit::Menu(0)));
+                    } else {
+                        let _ = draw_preview(&cv, &t, &mut m, &mut icons, d, anchor, w as f32, s, Some(Hit::Thumb(0)));
+                    }
+                }
+            }
+            "wsmenu" => {
+                let anchor = lay.hits.iter().find(|(_, x)| *x == Hit::Workspace(m.ws.cur)).map(|(r, _)| *r).unwrap_or(lay.ws_isl);
+                let rows = ws_menu(&m);
+                let _ = draw_menu(&cv, &t, &m, &rows, anchor, w as f32, s, None);
+            }
+            "settings" => {
+                let _ = draw_settings(&cv, &t, &m, w as f32, h as f32, s, None);
             }
             "quick" => {
                 let _ = draw_quick(&cv, &t, &mut m, &mut icons, lay.status_isl, s, Some(&blurred));

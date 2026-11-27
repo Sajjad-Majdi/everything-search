@@ -325,6 +325,24 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    /// Draw what follows at `opacity` (fade in); undo with pop_layer.
+    pub fn push_opacity(&self, r: R, opacity: f32) -> bool {
+        unsafe {
+            let params = D2D1_LAYER_PARAMETERS {
+                contentBounds: r.d2(),
+                geometricMask: std::mem::ManuallyDrop::new(None),
+                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                maskTransform: Matrix3x2::identity(),
+                opacity: opacity.clamp(0.0, 1.0),
+                opacityBrush: std::mem::ManuallyDrop::new(None),
+                layerOptions: D2D1_LAYER_OPTIONS_NONE,
+            };
+            let rt: &ID2D1RenderTarget = &self.dc;
+            rt.PushLayer(&params, None);
+        }
+        true
+    }
+
     pub fn pop_layer(&self) {
         unsafe { self.dc.PopLayer() };
     }
