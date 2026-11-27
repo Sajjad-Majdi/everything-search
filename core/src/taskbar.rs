@@ -94,6 +94,8 @@ pub struct State {
     pub saved: Vec<(RECT, RECT)>,
     /// fake target only: the work areas we would have set (nothing is applied for a fake target)
     pub simulated: Vec<RECT>,
+    /// the taskbar's auto-hide state (ABM_GETSTATE) before the first hide; put back on restore
+    pub orig_abstate: Option<u32>,
 }
 
 impl State {
@@ -111,6 +113,7 @@ impl State {
             guard_pid: v["guard_pid"].as_u64().unwrap_or(0) as u32,
             saved,
             simulated: rects("simulated"),
+            orig_abstate: v["orig_abstate"].as_u64().map(|x| x as u32),
         }
     }
     pub fn json(&self) -> Value {
@@ -118,6 +121,7 @@ impl State {
             "hidden": self.hidden, "owner_pid": self.owner_pid, "guard_pid": self.guard_pid,
             "saved": self.saved.iter().map(|(m, w)| json!({"monitor": rect_json(m), "work": rect_json(w)})).collect::<Vec<_>>(),
             "simulated": self.simulated.iter().map(rect_json).collect::<Vec<_>>(),
+            "orig_abstate": self.orig_abstate,
         })
     }
     pub fn save(&self, t: &Target) -> Res<()> {
@@ -248,6 +252,34 @@ pub fn restore_plan(saved: &[(RECT, RECT)], mons: &[(RECT, RECT)], trays: &[RECT
     out
 }
 
+pub const ABS_AUTOHIDE: u32 = 1;
+pub const ABS_ALWAYSONTOP: u32 = 2;
+static FAKE_ABSTATE: AtomicU32 = AtomicU32::new(0);
+
+/// The Windows taskbar's auto-hide state (a fake target keeps its own in memory: nothing real is read).
+pub fn appbar_state(t: &Target) -> u32 {
+    if !t.is_real() {
+        return FAKE_ABSTATE.load(Ordering::SeqCst);
+    }
+    use windows::Win32::UI::Shell::*;
+    let mut d = APPBARDATA { cbSize: size_of::<APPBARDATA>() as u32, ..Default::default() };
+    unsafe { SHAppBarMessage(ABM_GETSTATE, &mut d) as u32 }
+}
+
+/// Set it (a fake target only records it).
+pub fn set_appbar_state(t: &Target, state: u32) {
+    if !t.is_real() {
+        FAKE_ABSTATE.store(state, Ordering::SeqCst);
+        return;
+    }
+    use windows::Win32::UI::Shell::*;
+    let tray = tray_windows(t).into_iter().find(|&h| class_name(h) == "Shell_TrayWnd");
+    let mut d = APPBARDATA { cbSize: size_of::<APPBARDATA>() as u32, hWnd: tray.unwrap_or_default(), lParam: LPARAM(state as isize), ..Default::default() };
+    unsafe {
+        SHAppBarMessage(ABM_SETSTATE, &mut d);
+    }
+}
+
 fn set_work_area(r: &RECT) -> Res<()> {
     use windows::Win32::UI::WindowsAndMessaging::{SPI_SETWORKAREA, SPIF_SENDCHANGE, SystemParametersInfoW};
     let mut rr = *r;
@@ -285,12 +317,17 @@ pub fn hide(t: &Target, owner_pid: u32) -> Res<Value> {
     let mut st = State::load(t);
     if !st.hidden {
         st.saved = monitors::list().iter().map(|m| (m.rect, m.work)).collect();
+        st.orig_abstate = Some(appbar_state(t));
         st.simulated.clear();
     }
     st.hidden = true;
     st.owner_pid = owner_pid;
     st.save(t)?; // write-ahead: the guard can always undo what follows
     let ws = tray_windows(t);
+    show_all(&ws, false, Duration::from_millis(300));
+    // windows run under our bar: Explorer frees its strip only while its taskbar auto-hides (FEATURES.md);
+    // a plain SPI_SETWORKAREA is undone by Explorer at once (real run 2026-11-27)
+    set_appbar_state(t, ABS_AUTOHIDE | (st.orig_abstate.unwrap_or(0) & ABS_ALWAYSONTOP));
     show_all(&ws, false, Duration::from_millis(300));
     let changed = apply_full_work_area(t, &mut st);
     st.save(t)?;
@@ -316,6 +353,11 @@ pub fn restore(t: &Target, dry: bool) -> Res<Value> {
     if dry {
         return Ok(report);
     }
+    if st.hidden {
+        if let Some(orig) = st.orig_abstate {
+            set_appbar_state(t, orig);
+        }
+    }
     show_all(&to_show, true, Duration::from_millis(500));
     let mut errs = vec![];
     for (_, w) in &plan {
@@ -324,6 +366,7 @@ pub fn restore(t: &Target, dry: bool) -> Res<Value> {
         }
     }
     st.hidden = false;
+    st.orig_abstate = None;
     st.simulated.clear();
     st.save(t)?;
     let mut r = report;

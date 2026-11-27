@@ -88,6 +88,7 @@ fn fake_taskbar_hide_restore_and_watchdog() {
     assert!(pump_until(5000, || env.state().guard_pid != 0), "no guard pid");
     let st = env.state();
     assert!(st.hidden && st.owner_pid == owner_pid);
+    assert!(st.orig_abstate.is_some(), "the original auto-hide state is saved before hiding");
     let guard1 = st.guard_pid;
     assert!(rtbcore::taskbar::process_alive(guard1));
 
@@ -117,6 +118,7 @@ fn fake_taskbar_hide_restore_and_watchdog() {
     assert!(pump_until(8000, || vis(primary) && vis(secondary)), "guard did not restore after the owner was killed; log: {}", env.log());
     assert!(pump_until(3000, || !env.state().hidden));
     assert!(env.state().simulated.is_empty());
+    assert!(env.state().orig_abstate.is_none(), "restore puts the auto-hide state back and forgets it");
     assert!(pump_until(3000, || !rtbcore::taskbar::process_alive(guard2)), "guard should exit after restoring");
     assert!(env.log().contains(&format!("owner {owner_pid} ended: restored")), "log: {}", env.log());
 
