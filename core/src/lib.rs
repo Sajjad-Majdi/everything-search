@@ -17,4 +17,5 @@ pub mod taskbar;
 pub mod testdesk;
 pub mod tray;
 pub mod util;
+pub mod winkey;
 pub mod winlist;

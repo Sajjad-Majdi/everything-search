@@ -1,6 +1,6 @@
 //! RustTaskbar.exe: the bar (one per monitor), the launcher and the quick panel.
 //!
-//! Run:      RustTaskbar.exe [--real-taskbar | --fake-taskbar CLASS] [--data DIR]
+//! Run:      RustTaskbar.exe [--real-taskbar | --fake-taskbar CLASS] [--win-key] [--data DIR]
 //!           Without --real-taskbar the Windows taskbar is left alone (the bar then sits over it).
 //! Shots:    RustTaskbar.exe --shot out.png [--dark|--light] [--scale 1.5] [--size 1920x1080]
 //!           [--panel launcher|quick] [--query TEXT] [--activity NAME=0.3]
@@ -54,7 +54,9 @@ fn main() {
         val("--fake-taskbar").and_then(|c| rtbcore::taskbar::Target::fake(&c).ok())
     };
     let quit_after = val("--quit-after").and_then(|s| s.parse::<u64>().ok());
-    if let Err(e) = live::run(target, quit_after) {
+    // Win alone opens the launcher: a low-level keyboard hook, only when asked for
+    let win_key = flag("--win-key");
+    if let Err(e) = live::run(target, quit_after, win_key) {
         rtbcore::taskbar::log(&format!("bar failed: {e}"));
         std::process::exit(1);
     }

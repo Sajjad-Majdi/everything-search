@@ -25,6 +25,7 @@ const WM_STATUS: u32 = WM_APP + 10;
 const WM_APPS: u32 = WM_APP + 11;
 const WM_ACTS: u32 = WM_APP + 12;
 const WM_WINS: u32 = WM_APP + 13;
+const WM_WINKEY: u32 = WM_APP + 14;
 const T_TICK: usize = 1;
 const T_QUIT: usize = 2;
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -803,6 +804,18 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             }
         })
         .is_some(),
+        WM_WINKEY => with_app(|a| {
+            // the launcher opens on the monitor of the active window
+            let fg = unsafe { GetForegroundWindow() };
+            let mon = monitors::of_window(fg).map(|m| m.handle);
+            let bar = a.bars.iter().position(|b| Some(b.mon.handle) == mon).unwrap_or(0);
+            if a.panel.as_ref().is_some_and(|p| p.kind == PanelKind::Launcher) {
+                a.close_panel();
+            } else {
+                a.open_panel(PanelKind::Launcher, bar);
+            }
+        })
+        .is_some(),
         WM_WINS => with_app(|a| {
             a.m.windows = winlist::windows();
             a.m.fg = unsafe { GetForegroundWindow().0 as isize };
@@ -945,7 +958,7 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
 
 // ---------------------------------------------------------------------------------------------------------------
 
-pub fn run(target: Option<taskbar::Target>, quit_after: Option<u64>) -> Result<(), String> {
+pub fn run(target: Option<taskbar::Target>, quit_after: Option<u64>, win_key: bool) -> Result<(), String> {
     let _com = util::Com::init();
     // one bar per session (per pipe name, so test copies with RTB_PIPE never meet the real one)
     let mutex_name = util::wide(&format!("Local\\RustTaskbar-{}", progress::pipe_name()));
@@ -1033,6 +1046,7 @@ pub fn run(target: Option<taskbar::Target>, quit_after: Option<u64>) -> Result<(
         a.m.fg = unsafe { GetForegroundWindow().0 as isize };
         a.tick();
     });
+    let hook = if win_key { winkey::install(main, WM_WINKEY) } else { None };
     unsafe {
         SetTimer(Some(main), T_TICK, 1000, None);
         if let Some(sec) = quit_after {
@@ -1054,6 +1068,9 @@ pub fn run(target: Option<taskbar::Target>, quit_after: Option<u64>) -> Result<(
     pipe_stop.store(true, Ordering::SeqCst);
     progress::wake();
     let _ = pipe_thread.join();
+    if let Some(h) = hook {
+        winkey::uninstall(h);
+    }
     winlist::stop();
     tray::stop();
     with_app(|a| {
