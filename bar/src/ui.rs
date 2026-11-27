@@ -48,6 +48,7 @@ pub mod g {
     pub const ERROR: u32 = 0xE783;
     pub const ALL_APPS: u32 = 0xE8FD;
     pub const UNDO: u32 = 0xE7A7;
+    pub const QUIT: u32 = 0xE8BB;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -75,6 +76,7 @@ pub enum Hit {
     QMedia(usize),
     QPower,
     QSettings,
+    QQuit,
 }
 
 /// Where everything on one monitor's bar is.
@@ -876,8 +878,9 @@ pub fn draw_quick(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, 
         let left = b.seconds_left.map(rtbcore::settings::format_duration).map(|d| format!(" · {d}")).unwrap_or_else(|| if b.on_ac { " · Plugged in".into() } else { String::new() });
         cv.text(&format!("{}%{left}", b.percent), R::new(ix + 30.0 * s, y, iw - 120.0 * s, 26.0 * s), 12.5 * s, 500, Align::Left, t.text);
     }
-    for (i, (gl, hit)) in [(g::SETTINGS, Hit::QSettings), (g::POWER, Hit::QPower)].iter().enumerate() {
-        let r = R::new(ix + iw - (2 - i) as f32 * 34.0 * s, y - 2.0 * s, 30.0 * s, 30.0 * s);
+    // Quit Rust Taskbar (the Windows taskbar comes back), the bar's settings, power
+    for (i, (gl, hit)) in [(g::QUIT, Hit::QQuit), (g::SETTINGS, Hit::QSettings), (g::POWER, Hit::QPower)].iter().enumerate() {
+        let r = R::new(ix + iw - (3 - i) as f32 * 34.0 * s, y - 2.0 * s, 30.0 * s, 30.0 * s);
         cv.fill_round(r, 15.0 * s, t.tile);
         cv.stroke_round(r, 15.0 * s, t.tile_border, 1.0);
         cv.glyph(*gl, r, 13.0 * s, t.text2);

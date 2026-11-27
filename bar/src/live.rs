@@ -26,6 +26,9 @@ const WM_APPS: u32 = WM_APP + 11;
 const WM_ACTS: u32 = WM_APP + 12;
 const WM_WINS: u32 = WM_APP + 13;
 const WM_WINKEY: u32 = WM_APP + 14;
+/// quit cleanly (also sent by `rtb quit` to the window of class RustTaskbarMain)
+pub const WM_RTB_QUIT: u32 = WM_APP + 20;
+const MAIN_CLASS: &str = "RustTaskbarMain";
 const T_TICK: usize = 1;
 const T_QUIT: usize = 2;
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -49,8 +52,16 @@ struct Surface {
     icons: IconCache,
 }
 
-struct Bar {
+/// One island = one window of exactly its size (DWM's acrylic ignores window regions: a strip-wide window
+/// blurred the gaps between islands too).
+struct Island {
     surf: Surface,
+    /// in strip coordinates
+    rect: R,
+}
+
+struct Bar {
+    isl: Vec<Island>,
     mon: monitors::Monitor,
     origin: (i32, i32),
     size: (i32, i32),
@@ -58,7 +69,6 @@ struct Bar {
     dock: Vec<DockItem>,
     hover: Option<Hit>,
     hidden_for_fullscreen: bool,
-    region_key: Vec<(i32, i32, i32, i32)>,
 }
 
 struct Panel {
@@ -66,6 +76,8 @@ struct Panel {
     surf: Surface,
     bar: usize,
     origin: (i32, i32),
+    /// the panel itself, in monitor coordinates; the window is exactly this size (acrylic covers only it)
+    rect: R,
     hits: Vec<(R, Hit)>,
     hover: Option<Hit>,
     power_armed: Option<usize>,
@@ -75,6 +87,8 @@ struct Panel {
 
 struct App {
     dev: &'static Dev,
+    /// text measuring for layout (no target)
+    meas: Canvas<'static>,
     m: Model,
     bars: Vec<Bar>,
     panel: Option<Panel>,
@@ -159,25 +173,25 @@ fn bar_theme(m: &Model) -> Theme {
 // building
 
 impl App {
-    fn build_bars(&mut self) {
+    fn destroy_bars(&mut self) {
         for b in self.bars.drain(..) {
-            unsafe {
-                let _ = DestroyWindow(b.surf.hwnd);
+            for i in b.isl {
+                unsafe {
+                    let _ = DestroyWindow(i.surf.hwnd);
+                }
             }
         }
+    }
+
+    fn build_bars(&mut self) {
+        self.destroy_bars();
         for mon in monitors::list() {
             let s = mon.scale();
             let strip = ((ISL_H + EDGE * 2.0) * s).ceil() as i32;
             let (x, w) = (mon.rect.left, mon.rect.right - mon.rect.left);
             // the status island at the top (option) needs the whole height
             let (y, h) = if self.m.cfg.status_top { (mon.rect.top, mon.rect.bottom - mon.rect.top) } else { (mon.rect.bottom - strip, strip) };
-            let Some(hwnd) = create_window(BAR_CLASS, WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, x, y, w, h) else { continue };
-            set_acrylic(hwnd, self.m.cfg.blur);
-            let Some(surf) = surface(self.dev, hwnd, w, h) else { continue };
-            self.bars.push(Bar { surf, mon, origin: (x, y), size: (w, h), lay: BarLayout::default(), dock: vec![], hover: None, hidden_for_fullscreen: false, region_key: vec![] });
-            unsafe {
-                let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-            }
+            self.bars.push(Bar { isl: vec![], mon, origin: (x, y), size: (w, h), lay: BarLayout::default(), dock: vec![], hover: None, hidden_for_fullscreen: false });
         }
     }
 
@@ -188,28 +202,50 @@ impl App {
         let monitor = if monitors::list().len() > 1 { Some(b.mon.handle) } else { None };
         b.dock = dock(&self.m.cfg.pins, &self.m.apps, &self.m.windows, self.m.fg, monitor);
         let (w, h) = (b.size.0 as f32, b.size.1 as f32);
-        let mut lay = layout_bar(&b.surf.cv, &self.m, &b.dock, w, h, s);
-        if self.m.cfg.status_top {
-            // the window covers the monitor; the bottom row's islands sit at the bottom already
-            let _ = &mut lay;
+        let lay = layout_bar(&self.meas, &self.m, &b.dock, w, h, s);
+        let rects: Vec<R> = lay.islands().iter().map(|r| R::new(r.x.floor(), r.y.floor(), r.w.ceil(), r.h.ceil())).collect();
+        // one window per island: add, remove, move and resize to match the layout
+        while b.isl.len() > rects.len() {
+            if let Some(i) = b.isl.pop() {
+                unsafe {
+                    let _ = DestroyWindow(i.surf.hwnd);
+                }
+            }
         }
-        // shape the window to its islands
-        let key: Vec<(i32, i32, i32, i32)> = lay.islands().iter().map(|r| (r.x as i32, r.y as i32, r.r() as i32, r.b() as i32)).collect();
-        if key != b.region_key {
-            set_region(b.surf.hwnd, &key, (RAD * 2.0 * s) as i32);
-            b.region_key = key;
+        while b.isl.len() < rects.len() {
+            let Some(hwnd) = create_window(BAR_CLASS, WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, 0, 0, 1, 1) else { break };
+            set_acrylic(hwnd, self.m.cfg.blur);
+            let Some(surf) = surface(self.dev, hwnd, 1, 1) else { break };
+            b.isl.push(Island { surf, rect: R::default() });
         }
-        let cv = &b.surf.cv;
-        unsafe {
-            cv.dc.BeginDraw();
-            cv.clear(C(0.0, 0.0, 0.0, 0.0));
-        }
-        draw_bar(cv, &t, &mut self.m, &mut b.surf.icons, &b.dock, &lay, s, None, b.hover);
-        unsafe {
-            let _ = cv.dc.EndDraw(None, None);
-        }
-        if let Some(sw) = &b.surf.swap {
-            sw.present();
+        for (k, isl) in b.isl.iter_mut().enumerate() {
+            let r = rects[k];
+            if r != isl.rect {
+                isl.rect = r;
+                unsafe {
+                    let _ = SetWindowPos(isl.surf.hwnd, Some(HWND_TOPMOST), b.origin.0 + r.x as i32, b.origin.1 + r.y as i32, r.w as i32, r.h as i32, SWP_NOACTIVATE | if b.hidden_for_fullscreen { SWP_HIDEWINDOW } else { SWP_SHOWWINDOW });
+                }
+                if let Some(sw) = isl.surf.swap.as_mut() {
+                    let _ = sw.resize(&isl.surf.cv, r.w as u32, r.h as u32);
+                }
+                // pills are fully round
+                set_region(isl.surf.hwnd, &[(0, 0, r.w as i32, r.h as i32)], r.h.min(RAD * 2.0 * s) as i32);
+            }
+            let cv = &isl.surf.cv;
+            unsafe {
+                cv.dc.BeginDraw();
+                cv.offset(0.0, 0.0);
+                cv.clear(C(0.0, 0.0, 0.0, 0.0));
+            }
+            cv.offset(-r.x, -r.y);
+            draw_bar(cv, &t, &mut self.m, &mut isl.surf.icons, &b.dock, &lay, s, None, b.hover);
+            cv.offset(0.0, 0.0);
+            unsafe {
+                let _ = cv.dc.EndDraw(None, None);
+            }
+            if let Some(sw) = &isl.surf.swap {
+                sw.present();
+            }
         }
         b.lay = lay;
     }
@@ -226,10 +262,13 @@ impl App {
         let Some(b) = self.bars.get(bar) else { return };
         let mon = b.mon.clone();
         let (x, y, w, h) = (mon.rect.left, mon.rect.top, mon.rect.right - mon.rect.left, mon.rect.bottom - mon.rect.top);
-        // a panel window covers its monitor (transparent outside the panel; shaped by a region once drawn)
-        let Some(hwnd) = create_window(PANEL_CLASS, WS_EX_TOOLWINDOW | WS_EX_TOPMOST, x, y, w, h) else { return };
+        // the window is made tiny and hidden; the first paint measures the panel and sizes the window to it,
+        // so the blur behind covers the panel only (Sajjad: nothing else on the screen may blur)
+        let _ = (w, h);
+        let Some(hwnd) = create_window(PANEL_CLASS, WS_EX_TOOLWINDOW | WS_EX_TOPMOST, x, y, 1, 1) else { return };
         set_acrylic(hwnd, self.m.cfg.blur);
-        let Some(surf) = surface(self.dev, hwnd, w, h) else { return };
+        round_corners(hwnd);
+        let Some(surf) = surface(self.dev, hwnd, 1, 1) else { return };
         if kind == PanelKind::Start {
             self.m.sel = 0;
             self.m.start_scroll = 0;
@@ -241,7 +280,7 @@ impl App {
             self.m.recent = recent_files(5);
             self.no_layout_fix = false;
         }
-        self.panel = Some(Panel { kind, surf, bar, origin: (x, y), hits: vec![], hover: None, power_armed: None, sliders: vec![], drag: None });
+        self.panel = Some(Panel { kind, surf, bar, origin: (x, y), rect: R::default(), hits: vec![], hover: None, power_armed: None, sliders: vec![], drag: None });
         self.paint_panel();
         unsafe {
             let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
@@ -268,10 +307,13 @@ impl App {
         let off_y = (b.origin.1 - p.origin.1) as f32;
         let shift = |r: R| R::new(r.x, r.y + off_y, r.w, r.h);
         let cv = &p.surf.cv;
+        let (ox, oy) = (p.rect.x, p.rect.y);
         unsafe {
             cv.dc.BeginDraw();
+            cv.offset(0.0, 0.0);
             cv.clear(C(0.0, 0.0, 0.0, 0.0));
         }
+        cv.offset(-ox, -oy);
         let (panel_r, hits, sliders) = match p.kind {
             PanelKind::Launcher => {
                 let l = draw_launcher(cv, &t, &mut self.m, &mut p.surf.icons, w, h, s, shift(b.lay.apps_isl).y, None);
@@ -296,15 +338,36 @@ impl App {
                 cv.text(&format!("{}?", POWER[i].0), *r, 12.5 * s, 600, Align::Center, C::hex(0xFFF4F4));
             }
         }
+        cv.offset(0.0, 0.0);
         unsafe {
             let _ = cv.dc.EndDraw(None, None);
+        }
+        p.hits = hits;
+        p.sliders = sliders;
+        // the window follows the panel: same place, same size, rounded like it
+        let want = R::new(panel_r.x.floor(), panel_r.y.floor(), panel_r.w.ceil(), panel_r.h.ceil());
+        if want != p.rect {
+            p.rect = want;
+            let rad = match p.kind {
+                PanelKind::Launcher => 26.0,
+                PanelKind::Start => 24.0,
+                PanelKind::Quick => 20.0,
+                PanelKind::Tray => 14.0,
+            } * s;
+            let (mx, my) = (b.mon.rect.left, b.mon.rect.top);
+            unsafe {
+                let _ = SetWindowPos(p.surf.hwnd, None, mx + want.x as i32, my + want.y as i32, want.w as i32, want.h as i32, SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            if let Some(sw) = p.surf.swap.as_mut() {
+                let _ = sw.resize(&p.surf.cv, want.w as u32, want.h as u32);
+            }
+            set_region(p.surf.hwnd, &[(0, 0, want.w as i32, want.h as i32)], (rad * 2.0) as i32);
+            self.paint_panel();
+            return;
         }
         if let Some(sw) = &p.surf.swap {
             sw.present();
         }
-        set_region(p.surf.hwnd, &[(panel_r.x as i32, panel_r.y as i32, panel_r.r() as i32, panel_r.b() as i32)], (40.0 * s) as i32);
-        p.hits = hits;
-        p.sliders = sliders;
     }
 
     // -----------------------------------------------------------------------------------------------------------
@@ -335,15 +398,18 @@ impl App {
             let hide = full == Some(b.mon.handle);
             if hide != b.hidden_for_fullscreen {
                 b.hidden_for_fullscreen = hide;
-                unsafe {
-                    let _ = ShowWindow(b.surf.hwnd, if hide { SW_HIDE } else { SW_SHOWNA });
+                for i in &b.isl {
+                    unsafe {
+                        let _ = ShowWindow(i.surf.hwnd, if hide { SW_HIDE } else { SW_SHOWNA });
+                    }
                 }
             }
         }
     }
 
-    fn bar_of(&self, h: HWND) -> Option<usize> {
-        self.bars.iter().position(|b| b.surf.hwnd == h)
+    /// The bar an island window belongs to, and the island's offset (strip coordinates).
+    fn bar_of(&self, h: HWND) -> Option<(usize, f32, f32)> {
+        self.bars.iter().enumerate().find_map(|(i, b)| b.isl.iter().find(|x| x.surf.hwnd == h).map(|x| (i, x.rect.x, x.rect.y)))
     }
 
     // -----------------------------------------------------------------------------------------------------------
@@ -568,6 +634,10 @@ impl App {
                 self.open_panel(PanelKind::Start, bar);
             }
             Hit::QSettings => shell_open(&util::data_dir().join("bar.json").to_string_lossy()),
+            Hit::QQuit => {
+                self.close_panel();
+                unsafe { PostQuitMessage(0) };
+            }
             Hit::Dock(i) if kind == Some(PanelKind::Tray) => {
                 // tray icon i: left click goes to its app
                 if let Some(ic) = self.m.tray.get(i).cloned() {
@@ -678,6 +748,22 @@ fn with_app<T>(f: impl FnOnce(&mut App) -> T) -> Option<T> {
     APP.with(|a| a.try_borrow_mut().ok().and_then(|mut g| g.as_mut().map(f)))
 }
 
+/// Win11: ask DWM for rounded corners on a popup (the acrylic is clipped by the window's own shape).
+fn round_corners(h: HWND) {
+    use windows::Win32::Graphics::Dwm::*;
+    let pref = DWMWCP_ROUND;
+    unsafe {
+        let _ = DwmSetWindowAttribute(h, DWMWA_WINDOW_CORNER_PREFERENCE, &pref as *const _ as *const _, 4);
+    }
+}
+
+/// Mouse point in a panel window -> monitor coordinates (the panel draws in monitor coordinates).
+fn panel_xy(a: &App, lp: LPARAM) -> (f32, f32) {
+    let (x, y) = lparam_xy(lp);
+    let (ox, oy) = a.panel.as_ref().map(|p| (p.rect.x, p.rect.y)).unwrap_or((0.0, 0.0));
+    (x + ox, y + oy)
+}
+
 fn lparam_xy(lp: LPARAM) -> (f32, f32) {
     ((lp.0 & 0xFFFF) as i16 as f32, ((lp.0 >> 16) & 0xFFFF) as i16 as f32)
 }
@@ -686,7 +772,8 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
     let handled = match m {
         WM_MOUSEMOVE => with_app(|a| {
             let (x, y) = lparam_xy(lp);
-            if let Some(i) = a.bar_of(h) {
+            if let Some((i, ox, oy)) = a.bar_of(h) {
+                let (x, y) = (x + ox, y + oy);
                 let hit = a.bars[i].lay.hit(x, y);
                 if hit != a.bars[i].hover {
                     a.bars[i].hover = hit;
@@ -700,7 +787,7 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
         })
         .is_some(),
         WM_MOUSELEAVE => with_app(|a| {
-            if let Some(i) = a.bar_of(h) {
+            if let Some((i, _, _)) = a.bar_of(h) {
                 a.bars[i].hover = None;
                 a.paint_bar(i);
             }
@@ -708,8 +795,8 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
         .is_some(),
         WM_LBUTTONUP | WM_MBUTTONUP => with_app(|a| {
             let (x, y) = lparam_xy(lp);
-            let Some(i) = a.bar_of(h) else { return };
-            let Some(hit) = a.bars[i].lay.hit(x, y) else { return };
+            let Some((i, ox, oy)) = a.bar_of(h) else { return };
+            let Some(hit) = a.bars[i].lay.hit(x + ox, y + oy) else { return };
             let open = a.panel.as_ref().map(|p| (p.kind, p.bar));
             match hit {
                 Hit::Start => {
@@ -775,8 +862,8 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             unsafe {
                 let _ = ScreenToClient(h, &mut pt);
             }
-            if let Some(i) = a.bar_of(h) {
-                if a.bars[i].lay.hit(pt.x as f32, pt.y as f32) == Some(Hit::Quick) {
+            if let Some((i, ox, oy)) = a.bar_of(h) {
+                if a.bars[i].lay.hit(pt.x as f32 + ox, pt.y as f32 + oy) == Some(Hit::Quick) {
                     let v = (a.m.status.volume as i32 + delta.signum() * 2).clamp(0, 100) as u32;
                     a.m.status.volume = v;
                     let _ = audio::set_volume(v, Mode::Apply);
@@ -786,6 +873,11 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
         })
         .is_some(),
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+        // `rtb quit` / the Quit button: leave the message loop; run() restores the taskbar
+        WM_RTB_QUIT => {
+            unsafe { PostQuitMessage(0) };
+            true
+        }
         WM_DISPLAYCHANGE | WM_DPICHANGED => with_app(|a| {
             a.close_panel();
             a.build_bars();
@@ -878,7 +970,7 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
         })
         .is_some(),
         WM_MOUSEMOVE => with_app(|a| {
-            let (x, y) = lparam_xy(lp);
+            let (x, y) = panel_xy(a, lp);
             let drag = a.panel.as_ref().and_then(|p| p.drag);
             if let Some(i) = drag {
                 a.slider_to(i, x);
@@ -896,7 +988,7 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
         })
         .is_some(),
         WM_LBUTTONDOWN => with_app(|a| {
-            let (x, y) = lparam_xy(lp);
+            let (x, y) = panel_xy(a, lp);
             let Some(p) = a.panel.as_ref() else { return };
             let hit = p.hits.iter().find(|(r, _)| r.has(x, y)).map(|(_, h)| *h);
             match hit {
@@ -1010,7 +1102,7 @@ pub fn run(target: Option<taskbar::Target>, quit_after: Option<u64>, win_key: bo
     }
     unsafe {
         let inst = GetModuleHandleW(None).map_err(|e| e.message())?;
-        for (name, proc_) in [(BAR_CLASS, bar_proc as unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT), (PANEL_CLASS, panel_proc)] {
+        for (name, proc_) in [(BAR_CLASS, bar_proc as unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT), (PANEL_CLASS, panel_proc), (MAIN_CLASS, bar_proc)] {
             let cls = util::wide(name);
             let wc = WNDCLASSW { lpfnWndProc: Some(proc_), hInstance: inst.into(), lpszClassName: PCWSTR(cls.as_ptr()), hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(), ..Default::default() };
             RegisterClassW(&wc);
@@ -1024,13 +1116,19 @@ pub fn run(target: Option<taskbar::Target>, quit_after: Option<u64>, win_key: bo
     let acts = Arc::new(Mutex::new(progress::Activities::default()));
     let status_slot = Arc::new(Mutex::new(None));
     let apps_slot = Arc::new(Mutex::new(None));
-    let app = App { dev, m, bars: vec![], panel: None, acts: acts.clone(), status_slot: status_slot.clone(), apps_slot: apps_slot.clone(), meter: meter::Meter::new(), last_minute: String::new(), no_layout_fix: false, tray_on: target.is_some() };
+    let meas = Canvas::new(dev).map_err(|e| e.message())?;
+    let app = App { dev, meas, m, bars: vec![], panel: None, acts: acts.clone(), status_slot: status_slot.clone(), apps_slot: apps_slot.clone(), meter: meter::Meter::new(), last_minute: String::new(), no_layout_fix: false, tray_on: target.is_some() };
     APP.with(|a| *a.borrow_mut() = Some(app));
     with_app(|a| {
         a.build_bars();
         let _ = &a.last_minute;
     });
-    let main = with_app(|a| a.bars.first().map(|b| b.surf.hwnd)).flatten().ok_or("no monitor")?;
+    // a hidden top-level window owns the timers and gets broadcasts (display and setting changes)
+    let main = unsafe {
+        let inst = GetModuleHandleW(None).map_err(|e| e.message())?;
+        let cls = util::wide(MAIN_CLASS);
+        CreateWindowExW(WS_EX_TOOLWINDOW, PCWSTR(cls.as_ptr()), PCWSTR(cls.as_ptr()), WS_POPUP, 0, 0, 0, 0, None, None, Some(inst.into()), None).map_err(|e| e.message())?
+    };
     MAIN_HWND.store(main.0 as isize, Ordering::SeqCst);
     let post = |msg: u32| {
         let h = HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _);
@@ -1117,12 +1215,11 @@ pub fn run(target: Option<taskbar::Target>, quit_after: Option<u64>, win_key: bo
     tray::stop();
     with_app(|a| {
         a.close_panel();
-        for b in a.bars.drain(..) {
-            unsafe {
-                let _ = DestroyWindow(b.surf.hwnd);
-            }
-        }
+        a.destroy_bars();
     });
+    unsafe {
+        let _ = DestroyWindow(main);
+    }
     taskbar::log("bar stopped");
     Ok(())
 }

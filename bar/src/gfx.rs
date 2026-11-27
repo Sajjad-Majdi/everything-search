@@ -178,6 +178,11 @@ impl<'a> Canvas<'a> {
         &self.brush
     }
 
+    /// Draw everything shifted by (dx, dy): panels keep monitor coordinates in a window of their own size.
+    pub fn offset(&self, dx: f32, dy: f32) {
+        unsafe { self.dc.SetTransform(&Matrix3x2::translation(dx, dy)) };
+    }
+
     pub fn clear(&self, c: C) {
         unsafe { self.dc.Clear(Some(&c.d2())) };
     }

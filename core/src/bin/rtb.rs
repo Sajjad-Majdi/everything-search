@@ -7,6 +7,7 @@ const HELP: &str = r#"rtb - Rust Taskbar command line (JSON output)
 Global: --data DIR   use DIR as the data folder (tests use their own)
 
 Taskbar
+  quit                                          ask the running bar to quit cleanly (taskbar comes back)
   restore-taskbar [--fake CLASS] [--dry-run]   bring the Windows taskbar back (always safe; no-op when shown)
   taskbar status [--fake CLASS]                 taskbar windows, state file, work areas
   taskbar hold --fake CLASS [--no-guard] [--poll-ms N]
@@ -68,7 +69,7 @@ impl Args {
 }
 
 /// Options that take a value; their values are not positional arguments.
-const VALUED: &[&str] = &["--data", "--watch", "--file", "--fake", "--poll-ms", "--seconds", "--size", "--out", "--hwnd", "--app", "--max", "--pipe", "--detail", "--log", "--error"];
+const VALUED: &[&str] = &["--data", "--desktop", "--watch", "--file", "--fake", "--poll-ms", "--seconds", "--size", "--out", "--hwnd", "--app", "--max", "--pipe", "--detail", "--log", "--error"];
 
 fn parse() -> Args {
     let all: Vec<String> = std::env::args().skip(1).collect();
@@ -107,6 +108,52 @@ fn main() {
             match taskbar::restore(&t, a.flag("--dry-run")) {
                 Ok(v) => print(&v),
                 Err(e) => fail(e),
+            }
+        }
+        ["windows-of", name] => {
+            // top-level windows of processes named NAME on this desktop (tests of the bar's own windows)
+            use windows::Win32::Foundation::*;
+            use windows::Win32::UI::WindowsAndMessaging::*;
+            unsafe extern "system" fn cb(h: HWND, lp: LPARAM) -> windows::core::BOOL {
+                let v = unsafe { &mut *(lp.0 as *mut Vec<HWND>) };
+                v.push(h);
+                windows::core::BOOL(1)
+            }
+            let mut hs: Vec<HWND> = vec![];
+            unsafe {
+                let _ = EnumWindows(Some(cb), LPARAM(&mut hs as *mut _ as isize));
+            }
+            let mut out = vec![];
+            for h in hs {
+                let mut pid = 0u32;
+                unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
+                let exe = util::process_path(pid);
+                if !exe.to_lowercase().ends_with(&name.to_lowercase()) {
+                    continue;
+                }
+                let mut r = RECT::default();
+                unsafe {
+                    let _ = GetWindowRect(h, &mut r);
+                }
+                out.push(json!({"class": util::class_name(h), "visible": unsafe { IsWindowVisible(h).as_bool() }, "rect": [r.left, r.top, r.right, r.bottom]}));
+            }
+            match a.val("--out") {
+                Some(f) => {
+                    let _ = std::fs::write(f, serde_json::to_string_pretty(&json!(out)).unwrap_or_default());
+                }
+                None => print(&json!(out)),
+            }
+        }
+        ["quit"] => {
+            // ask a running bar to quit cleanly (it restores the Windows taskbar on the way out)
+            use windows::Win32::UI::WindowsAndMessaging::*;
+            let cls = util::wide("RustTaskbarMain");
+            match unsafe { FindWindowW(windows::core::PCWSTR(cls.as_ptr()), windows::core::PCWSTR::null()) } {
+                Ok(h) if !h.is_invalid() => {
+                    let _ = unsafe { PostMessageW(Some(h), WM_APP + 20, windows::Win32::Foundation::WPARAM(0), windows::Win32::Foundation::LPARAM(0)) };
+                    print(&json!({"quit": "sent"}));
+                }
+                _ => print(&json!({"quit": "no bar running"})),
             }
         }
         ["taskbar", "status"] => print(&taskbar::status(&target(&a))),
@@ -153,7 +200,9 @@ fn main() {
             // start a program on a new hidden desktop (nothing shows on the screen), wait up to SECS, report
             use windows::Win32::System::Threading::*;
             let secs: u32 = secs.parse().unwrap_or(30);
-            let desk = testdesk::HiddenDesktop::create(&format!("rtb_run_{}", std::process::id())).unwrap_or_else(|e| fail(e));
+            // --desktop NAME (given before run-hidden) reuses one hidden desktop for several runs
+            let dname = a.all[..i].iter().position(|x| x == "--desktop").and_then(|k| a.all.get(k + 1).cloned()).unwrap_or_else(|| format!("rtb_run_{}", std::process::id()));
+            let desk = testdesk::HiddenDesktop::create(&dname).unwrap_or_else(|e| fail(e));
             let line = cmd.iter().map(|x| if x.contains(' ') { format!("\"{x}\"") } else { x.to_string() }).collect::<Vec<_>>().join(" ");
             let (h, pid) = desk.spawn(&line).unwrap_or_else(|e| fail(e));
             let t0 = std::time::Instant::now();
