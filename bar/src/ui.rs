@@ -682,7 +682,8 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
         }
     }
     // the carried app: lifted under the pointer; above the bar it fades and shows a minus (dropped there it unpins)
-    if let Some((id, px, off)) = carried {
+    // (not while a real drag carries it outside the bar: dnd.rs marks that with a pointer x that is no number)
+    if let Some((id, px, off)) = carried.filter(|c| c.1.is_finite()) {
         let found = lay.hits.iter().find_map(|(r, h)| match h {
             Hit::Dock(i) => dock.get(*i).filter(|d| d.app_id.as_deref() == Some(id.as_str())).map(|d| (*r, d.clone())),
             _ => None,
