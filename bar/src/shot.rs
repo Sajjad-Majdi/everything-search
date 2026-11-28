@@ -306,7 +306,7 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
                 let anchor = want.and_then(|wh| lay.hits.iter().find(|(_, x)| *x == wh).map(|(r, _)| *r)).unwrap_or(R::new(lay.apps_isl.cx() + 200.0 * s, lay.apps_isl.y, 2.0, 2.0));
                 let _ = draw_menu(&cv, &t, &m, &rows, anchor, w as f32, s, None);
             }
-            "quick" | "quick-ai-done" | "quick-ai-working" | "quick-ai-error" => {
+            "quick" | "quick-p2" | "quick-drag" | "quick-ai-done" | "quick-ai-working" | "quick-ai-error" => {
                 m.ai_prompt = "Misty mountains at dawn, soft light".into();
                 m.ai = match o.panel.as_str() {
                     "quick-ai-done" => AiState::Done(m.status.background.current.clone()),
@@ -314,8 +314,21 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
                     "quick-ai-error" => AiState::Failed("Add your Gemini key in Settings".into()),
                     _ => AiState::Idle,
                 };
-                if o.panel == "quick" {
+                if !o.panel.starts_with("quick-ai") {
                     m.ai_prompt.clear();
+                }
+                // the second tile page, or the first tile carried over the grid (the others made room)
+                if o.panel == "quick-p2" {
+                    m.qtpage = 1;
+                }
+                if o.panel == "quick-drag" {
+                    let panel = quick_rect(&m, lay.status_isl, s);
+                    let tiles = quick_tiles(&m);
+                    let g = quick_grid_at(&m, panel, tiles.len(), s);
+                    let (x, y) = (g.r.x + g.tw * 1.85 + g.gap, g.r.y + g.th * 1.4 + g.gap);
+                    if let Some(t0) = tiles.first() {
+                        m.qdrag = Some(QDrag { name: t0.name.into(), to: g.slot_at(x, y, 0), x0: g.r.x, y0: g.r.y, x, y, grab: (g.tw * 0.45, g.th * 0.5), moved: true, turn: None });
+                    }
                 }
                 let _ = draw_quick(&cv, &t, &mut m, &mut icons, lay.status_isl, s, Some(&blurred));
             }
