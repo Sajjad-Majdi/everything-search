@@ -314,6 +314,8 @@ fn main() {
                 "brightness" => settings::set_brightness(num(), mode),
                 "wifi" | "bluetooth" => settings::set_radio(what, on, mode),
                 "proxy" => settings::set_proxy(on, rest.get(1).copied(), mode),
+                // Windscribe switches only on the user's own click in the bar (hub rule: never from a tool)
+                "vpn" if arg == "windscribe" => settings::set_vpn(arg, matches!(rest.get(1).copied(), Some("on")), settings::Mode::DryRun),
                 "vpn" => settings::set_vpn(arg, matches!(rest.get(1).copied(), Some("on")), mode),
                 "plan" => settings::set_power_plan(&rest.join(" "), mode),
                 "resolution" => {

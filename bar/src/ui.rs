@@ -1199,6 +1199,10 @@ pub fn quick_tiles(m: &Model) -> Vec<Tile> {
         // a real switch: Windscribe connects or disconnects in the background (Sajjad 2026-11-28)
         use std::sync::atomic::Ordering::SeqCst;
         let busy = crate::model::WS_BUSY.load(SeqCst);
+        // a failed switch that later went through anyway: the mark goes
+        if !busy && w.connected == m.ws_target {
+            crate::model::WS_FAILED.store(false, SeqCst);
+        }
         let on = if busy { m.ws_target } else { w.connected };
         let detail = if busy {
             if m.ws_target { "Connecting…".into() } else { "Disconnecting…".into() }

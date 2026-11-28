@@ -506,15 +506,17 @@ pub fn vpns() -> Vec<Vpn> {
             detail: if px.enabled { px.server.clone() } else { "system proxy off".into() },
             can_switch: true,
         },
-        Vpn {
+    ]
+    .into_iter()
+    .chain(std::path::Path::new(WINDSCRIBE_DIR).join("windscribe-cli.exe").is_file().then(|| Vpn {
             id: "windscribe",
             name: "Windscribe",
             installed_running: run.iter().any(|n| n.starts_with("windscribe")),
             connected: ws_adapter.is_some(),
             detail: ws_adapter.map(|(n, _)| n.clone()).unwrap_or_default(),
             can_switch: true,
-        },
-    ]
+        }))
+    .collect()
 }
 
 const WINDSCRIBE_DIR: &str = r"C:\Program Files\Windscribe";
@@ -530,7 +532,10 @@ fn windscribe_cli(args: &[&str], wait_s: u64) -> Res<String> {
     if !exe.is_file() {
         return Err("Windscribe is not installed".into());
     }
-    let mut ch = Command::new(exe).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).creation_flags(CREATE_NO_WINDOW).spawn().map_err(|e| format!("windscribe-cli: {e}"))?;
+    // the answer goes to a file: a pipe kept open by a child of the CLI would block the read forever
+    let out_path = std::env::temp_dir().join(format!("rtb-windscribe-{}-{}.txt", std::process::id(), args.join("-")));
+    let file = std::fs::File::create(&out_path).map_err(|e| format!("windscribe-cli: {e}"))?;
+    let mut ch = Command::new(exe).args(args).stdin(Stdio::null()).stdout(Stdio::from(file)).stderr(Stdio::null()).creation_flags(CREATE_NO_WINDOW).spawn().map_err(|e| format!("windscribe-cli: {e}"))?;
     let t0 = std::time::Instant::now();
     loop {
         match ch.try_wait() {
@@ -543,9 +548,10 @@ fn windscribe_cli(args: &[&str], wait_s: u64) -> Res<String> {
         }
     }
     let mut out = String::new();
-    if let Some(mut o) = ch.stdout.take() {
-        let _ = o.read_to_string(&mut out);
+    if let Ok(mut f) = std::fs::File::open(&out_path) {
+        let _ = f.read_to_string(&mut out);
     }
+    let _ = std::fs::remove_file(&out_path);
     Ok(out)
 }
 
@@ -556,6 +562,10 @@ fn set_windscribe(on: bool, mode: Mode) -> Res<Value> {
         return dry(format!("{} Windscribe", if on { "connect" } else { "disconnect" }));
     }
     if running(&["windscribe.exe"]).is_empty() {
+        if !on {
+            // not running: nothing is connected through it
+            return Ok(json!({"windscribe": false}));
+        }
         let exe = std::path::Path::new(WINDSCRIBE_DIR).join("Windscribe.exe");
         std::process::Command::new(exe).spawn().map_err(|e| format!("Windscribe: {e}"))?;
         // the CLI talks to the running app
@@ -567,8 +577,16 @@ fn set_windscribe(on: bool, mode: Mode) -> Res<Value> {
         }
     }
     let out = windscribe_cli(&[if on { "connect" } else { "disconnect" }], 60)?;
-    let st = windscribe_cli(&["status"], 8).unwrap_or_default();
-    let connected = st.lines().any(|l| l.trim_start().starts_with("Connect state:") && l.contains("Connected"));
+    // the CLI may answer before the tunnel is up or down: wait up to 15 s for the state to settle
+    let mut connected = !on;
+    for _ in 0..15 {
+        let st = windscribe_cli(&["status"], 8).unwrap_or_default();
+        connected = st.lines().any(|l| l.trim_start().starts_with("Connect state:") && l.contains("Connected"));
+        if connected == on {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
     if connected != on {
         let why = out.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("no answer").trim().to_string();
         return Err(format!("Windscribe did not {}: {why}", if on { "connect" } else { "disconnect" }));

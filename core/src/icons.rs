@@ -34,7 +34,10 @@ impl Image {
                 light += 1;
             }
         }
-        n >= 8 && light * 100 >= n * 90
+        // a glyph: almost all of it light, and lines rather than a filled plate (a white plate with a small mark
+        // is an app's own look, not a glyph for a dark bar)
+        let area = (self.w * self.h).max(1) as usize;
+        n >= 8 && light * 100 >= n * 97 && n * 100 <= area * 60
     }
 
     /// The same shape in one colour (0xRRGGBB); alpha stays.
@@ -241,7 +244,7 @@ mod glyph_tests {
     }
     #[test]
     fn light_glyphs_turn_dark_and_colour_stays() {
-        let white = img(&[[255, 255, 255, 255], [240, 240, 240, 200], [0, 0, 0, 0], [250, 250, 250, 255]]);
+        let white = img(&[[255, 255, 255, 255], [240, 240, 240, 200], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [250, 250, 250, 255]]);
         assert!(white.is_light_glyph());
         let d = white.for_light_bar();
         assert_eq!(&d.px[0..4], &[0x30, 0x27, 0x1F, 255]);
@@ -251,6 +254,8 @@ mod glyph_tests {
         assert!(!blue.is_light_glyph());
         let dark = img(&[[30, 30, 30, 255], [40, 40, 40, 255]]);
         assert!(!dark.is_light_glyph());
+        // a filled white plate: an app's own look, left alone
+        assert!(!img(&[[255, 255, 255, 255], [250, 250, 250, 255], [255, 255, 255, 255]]).is_light_glyph());
         // almost nothing drawn: left alone
         assert!(!img(&[[255, 255, 255, 255]]).is_light_glyph());
     }

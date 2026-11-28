@@ -1332,7 +1332,7 @@ impl App {
     /// Read the background pictures' thumbnails on a worker (a 4K picture takes ~50 ms to decode).
     fn load_thumbs(&self) {
         let bg = &self.m.status.background;
-        let mut paths: Vec<String> = bg.history.iter().take(4).cloned().collect();
+        let mut paths: Vec<String> = bg.history.iter().take(6).cloned().collect();
         if !bg.current.is_empty() {
             paths.push(bg.current.clone());
         }
@@ -1804,7 +1804,7 @@ impl App {
                 let b = &self.bars[i];
                 let s = b.mon.scale();
                 let (px, py) = ((pt.x - b.origin.0) as f32, (pt.y - b.origin.1) as f32);
-                let here = b.lay.isl(k).has(px, py) || (b.fold[k].1 >= 1.0 && b.lay.rest[k].inset(-6.0 * s, -6.0 * s).has(px, py));
+                let here = b.lay.isl(k).has(px, py) || (b.fold[k].1 >= 1.0 && b.lay.rest[k].inset(-(EDGE * s + 3.0), -(EDGE * s + 3.0)).has(px, py));
                 let keep = !gone && (here || page == Some((i, k)) || (k == APPS && carried));
                 let want = if !hide || keep { 1.0 } else { 0.0 };
                 let b = &mut self.bars[i];
@@ -2821,6 +2821,14 @@ impl App {
                             let on = !st.vpns.iter().any(|v| v.id == "windscribe" && v.connected);
                             self.m.ws_target = on;
                             on_worker(self.status_slot.clone(), move || {
+                                // the busy mark ends however the switch ends (an error, a panic)
+                                struct Done;
+                                impl Drop for Done {
+                                    fn drop(&mut self) {
+                                        crate::model::WS_BUSY.store(false, std::sync::atomic::Ordering::SeqCst);
+                                    }
+                                }
+                                let _done = Done;
                                 // a test copy never changes the PC
                                 let mode = if std::env::var_os("RTB_SELFTEST").is_some() { Mode::DryRun } else { Mode::Apply };
                                 if let Err(e) = settings::set_vpn("windscribe", on, mode) {
@@ -3708,9 +3716,8 @@ impl App {
         if let Some(d) = self.m.sdrag.take().filter(|d| d.moved) {
             self.end_carry(&d);
         }
-        if let Some(d) = self.m.qdrag.take().filter(|d| d.moved) {
-            self.qdrag_commit(&d);
-        }
+        // a carried Quick Settings tile: Esc or a closing page cancels it (only a let-go saves a new order)
+        self.m.qdrag = None;
         if self.m.dock_drop.take().is_some() {
             for i in 0..self.bars.len() {
                 self.paint_bar(i);
@@ -3962,7 +3969,8 @@ impl App {
             // the two tiles of a place between: the one after it and the one before it, as shown
             let around = |ids: &[String], at: usize| (ids.get(at).cloned(), at.checked_sub(1).and_then(|i| ids.get(i)).cloned());
             match (d.at, &d.folder) {
-                (DropAt::Onto(k), None) => {
+                // a folder only after the 0.15 s hold that shows the ring; a quick drop on a middle changes nothing
+                (DropAt::Onto(k), None) if d.merge_on() == Some(k) => {
                     let target = start_pins(&self.m).get(k).map(|p| p.0.clone()).unwrap_or_default();
                     match target.strip_prefix(FOLDER) {
                         // back on the folder it was carried out of: it stays in it
@@ -4079,6 +4087,9 @@ fn draw_tray(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, ancho
     glass(cv, t, panel, 14.0 * s, s, None, true, m.cfg.blur);
     let mut hits = vec![];
     let tray = m.tray.clone();
+    if tray.is_empty() {
+        cv.text("No hidden icons", panel.inset(pad, 0.0), 11.5 * s, 500, Align::Center, t.text2);
+    }
     // the small-icon size Windows uses at this scale, drawn 1:1 on whole pixels (a scaled or half-pixel bitmap blurs)
     let isz = (16.0 * s).round();
     for (i, ic) in tray.iter().enumerate() {
