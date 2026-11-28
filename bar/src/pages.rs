@@ -35,7 +35,6 @@ pub const FOOT: [(u32, &str); 3] = [(0xE896, "Downloads"), (g::SETTINGS, "Settin
 pub const SCOPES: [&str; 5] = ["All", "Apps", "Files", "Settings", "Windows"];
 const GLYPH_BACK: u32 = 0xE76B;
 const GLYPH_COPY: u32 = 0xE8C8;
-const GLYPH_HISTORY: u32 = 0xE81C;
 
 /// Apps pinned to the Start page, in order: (id, name).
 /// Apps pinned to the Start page, in order: (id, name). A folder comes as ("folder:<name>", name).
@@ -1334,104 +1333,46 @@ fn scope_count(m: &Model, i: usize) -> usize {
     }
 }
 
+/// The centred search box's corner radius (its window is rounded the same).
+pub const LAUNCH_RAD: f32 = 38.0;
+
 pub fn draw_launcher(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, w: f32, h: f32, s: f32, bar_top: f32, backdrop: Option<&ID2D1Image>) -> LauncherLayout {
     let pw = (720.0 * s).min(w - 48.0 * s).round();
     let px = ((w - pw) / 2.0).round();
     let pad = (16.0 * s).round();
     let field_h = (54.0 * s).round();
-    let row_h = (ROW_H * s).round();
     let chip_h = (28.0 * s).round();
     let empty = m.query.text.trim().is_empty();
-    // content height
-    let mut ch = pad + field_h + (10.0 * s).round() + chip_h + (12.0 * s).round();
-    if empty {
-        if !m.searches.is_empty() {
-            ch += (30.0 + 36.0 + 8.0) * s;
-        }
-        ch += (30.0 * s).round() + m.recent.len().clamp(1, RECENT_N) as f32 * row_h;
-    } else {
-        ch += results_h(cv, m, pw - 2.0 * pad, s);
+    // only the search box until something is typed; then the scope chips and the results under it, and the box
+    // grows (smoothly) to fit them (Sajjad 2026-11-28: no recents, no buttons)
+    let mut ch = pad + field_h + pad;
+    if !empty {
+        ch += (12.0 * s).round() - pad + chip_h + (12.0 * s).round() + results_h(cv, m, pw - 2.0 * pad, s);
     }
-    ch += pad;
-    let ch = ch.min(h * 0.78).round();
-    let py = if m.cfg.launcher_center { (h * 0.16).min(h - ch - 20.0 * s) } else { bar_top - 10.0 * s - ch }.round().max(8.0 * s);
-    // never over the bar
-    let ch = ch.min(bar_top - 12.0 * s - py).round();
+    let top = if m.cfg.launcher_center { (h * 0.16).round() } else { 0.0 };
+    let room = if m.cfg.launcher_center { bar_top - 12.0 * s - top } else { h * 0.78 };
+    let want = ch.min(h * 0.78).min(room).round();
+    let ch = m.fx.get("launch_h", want, 0.16).round();
+    let py = if m.cfg.launcher_center { top } else { bar_top - 10.0 * s - ch }.round().max(8.0 * s);
     let panel = R::new(px, py, pw, ch);
     let mut hits: Vec<(R, Hit)> = vec![];
     let mut sel_rect = None;
-    glass(cv, t, panel, 26.0 * s, s, backdrop, true, m.cfg.blur);
+    // very round (Sajjad 2026-11-28): the box alone is almost a pill, its field a full pill
+    glass(cv, t, panel, LAUNCH_RAD * s, s, backdrop, true, m.cfg.blur);
     let ix = px + pad;
     let iw = pw - pad * 2.0;
     // 1. the field, 2. scope chips
     let field = R::new(ix, py + pad, iw, field_h);
-    draw_field(cv, t, m, field, 16.0 * s, 17.0 * s, 17.0 * s, "Search apps, files, settings and windows", true, &mut hits, s);
-    let mut y = draw_chips(cv, t, m, ix, field.b() + (10.0 * s).round(), &mut hits, s) + (12.0 * s).round();
-    let head = |y: f32, text: &str| heading(cv, t, R::new(ix + 6.0 * s, y, iw, 24.0 * s), text, s);
+    draw_field(cv, t, m, field, field_h / 2.0, 17.0 * s, 17.0 * s, "Search apps, files, settings and windows", true, &mut hits, s);
     if empty {
-        // 3a. before typing: recent searches, recent files
-        if !m.searches.is_empty() {
-            head(y, "Recent searches");
-            y += (30.0 * s).round();
-            let mut x = ix;
-            let searches = m.searches.clone();
-            for (i, q) in searches.iter().enumerate() {
-                let qw = (cv.measure(q, 13.0 * s, 400) + 46.0 * s).min(260.0 * s).round();
-                if x + qw > ix + iw {
-                    break;
-                }
-                let r = R::new(x, y, qw, (36.0 * s).round());
-                cv.fill_round(r, 12.0 * s, t.tile);
-                cv.stroke_round(r, 12.0 * s, t.tile_border, 1.0);
-                if m.hover == Some(Hit::RecentSearch(i)) || m.pressed == Some(Hit::RecentSearch(i)) {
-                    cv.fill_round(r, 12.0 * s, t.hover);
-                }
-                cv.glyph(GLYPH_HISTORY, R::new(r.x + 10.0 * s, r.y, 16.0 * s, r.h), 12.0 * s, t.text3);
-                cv.text(q, R::new(r.x + 32.0 * s, r.y, r.w - 40.0 * s, r.h), 13.0 * s, 400, Align::Left, t.text);
-                hits.push((r, Hit::RecentSearch(i)));
-                x += qw + (8.0 * s).round();
-            }
-            y += (44.0 * s).round();
-        }
-        head(y, "Recent files");
-        y += (30.0 * s).round();
-        if m.recent.is_empty() {
-            cv.text("No recent files", R::new(ix + 12.0 * s, y, iw, row_h), 13.5 * s, 400, Align::Left, t.text3);
-        }
-        let recent = m.recent.clone();
-        for (i, rc) in recent.iter().enumerate().take(RECENT_N) {
-            let r = R::new(ix, y, iw, row_h);
-            let sel = m.sel == i;
-            plate(cv, t, m, r, Hit::Recent(i), sel, 10.0 * s);
-            if sel {
-                sel_rect = Some(r);
-                // quick actions of the selected file
-                let mut bx = r.r() - 8.0 * s;
-                for (k, gl) in [(1usize, GLYPH_COPY), (0, g::FOLDER)] {
-                    let br = R::new(bx - 30.0 * s, r.cy() - 15.0 * s, 30.0 * s, 30.0 * s).snap();
-                    icon_button(cv, t, m, br, gl, Hit::RecentAct(i, k), t.text2, s);
-                    hits.push((br, Hit::RecentAct(i, k)));
-                    bx = br.x - 4.0 * s;
-                }
-            }
-            let isz = (20.0 * s).round();
-            let ir = R::new(r.x + (12.0 * s).round(), (r.cy() - isz / 2.0).round(), isz, isz);
-            let key = if rc.target.is_empty() { format!("file:{}", rc.lnk) } else { format!("file:{}", rc.target) };
-            match icons.get(cv, m, &key, isz as u32) {
-                Some(b) => cv.bitmap(&b, ir, 1.0),
-                None => cv.glyph(g::DOC, ir, 15.0 * s, t.text2),
-            }
-            let nw = (cv.measure(&rc.name, 13.5 * s, 400) + 4.0 * s).min(r.w * 0.6);
-            cv.text(&rc.name, R::new(r.x + 44.0 * s, r.y, nw, r.h), 13.5 * s, 400, Align::Left, t.text);
-            let dr = R::new(r.x + 54.0 * s + nw, r.y, r.w - nw - 70.0 * s - if sel { 70.0 * s } else { 0.0 }, r.h);
-            detail_line(cv, t, rc, dr, 12.0 * s);
-            hits.push((r, Hit::Recent(i)));
-            y += row_h;
-        }
         return with_ctx(cv, t, m, panel, field, hits, sel_rect, s);
     }
-    // 3b. the results
+    // the results grow out under the box: clipped to the glass while it grows
+    cv.clip(R::new(px, field.b(), pw, (panel.b() - field.b()).max(0.0)));
+    let y = draw_chips(cv, t, m, ix, field.b() + (12.0 * s).round(), &mut hits, s) + (12.0 * s).round();
     sel_rect = draw_results(cv, t, m, icons, ix, iw, y, panel.b() - pad, &mut hits, s);
+    cv.unclip();
+    hits.retain(|(r, _)| r.y < panel.b());
     with_ctx(cv, t, m, panel, field, hits, sel_rect, s)
 }
 

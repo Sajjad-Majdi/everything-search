@@ -74,7 +74,10 @@ fn cards(m: &Model) -> (Vec<Card>, Vec<Card>) {
     let layout = Card {
         glyph: 0xE8A1,
         title: "Layout",
-        rows: vec![Row::Seg(4, g::SEARCH, "Search page", vec![(0xE740, "Centre"), (0xE74B, "Bottom")], if m.cfg.launcher_center { 0 } else { 1 })],
+        rows: vec![
+            Row::Seg(4, g::SEARCH, "Search page", vec![(0xE740, "Centre"), (0xE74B, "Bottom")], if m.cfg.launcher_center { 0 } else { 1 }),
+            Row::Switch(34, 0xE921, "Minimize into the icon", m.cfg.genie),
+        ],
     };
     let mut ai_rows = vec![Row::Switch(7, 0xEB9F, "Make wallpapers with AI", m.ai_on)];
     if m.ai_on {

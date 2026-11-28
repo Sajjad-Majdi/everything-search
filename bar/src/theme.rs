@@ -100,7 +100,9 @@ pub fn glass_alpha(dark: bool, transp: u8) -> (f32, f32) {
     let l = |a: f32, b: f32| a + (b - a) * k;
     // light glass stays light over a dark wallpaper: thinner light glass let the dark show through and turned the
     // islands a dirty grey, still looking dark (Sajjad 2026-11-28)
-    if dark { (l(0.92, 0.44), l(0.96, 0.72)) } else { (l(0.95, 0.66), l(0.97, 0.84)) }
+    // Windows' own blur behind (the host backdrop) is much stronger than a picture's: at full transparency the
+    // menus and pages still looked nearly solid (Sajjad 2026-11-28), so the tint goes much thinner at the top end
+    if dark { (l(0.92, 0.32), l(0.96, 0.46)) } else { (l(0.95, 0.62), l(0.97, 0.70)) }
 }
 
 impl Theme {

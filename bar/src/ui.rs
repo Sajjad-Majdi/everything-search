@@ -2060,6 +2060,22 @@ pub enum MenuAct {
     TaskManager,
     ShowDesktop,
     BarSettings,
+    /// a small grey title over a group of rows (not clickable)
+    Head,
+    /// a thin line between groups (not clickable)
+    Sep,
+    /// the dock app's program in File Explorer
+    Locate,
+    /// the dock app starts at sign-in (true: it does now)
+    Startup(bool),
+    /// the dock app's windows stay above the others (true: they do now)
+    OnTop(bool),
+    MinAll,
+    ShowAll,
+    /// close the dock app's windows the polite way (the app may ask to save)
+    CloseWins,
+    /// a Store app's own settings page
+    AppSettings,
 }
 
 /// Menus of the bar itself: the language list, the empty bar, the clock.
@@ -2135,27 +2151,60 @@ pub fn meter_width(m: &Model, s: f32) -> f32 {
 
 /// The rows of a dock item's menu.
 pub fn dock_menu(d: &DockItem, m: &Model) -> Vec<(String, u32, MenuAct)> {
+    let row = |l: &str, gl: u32, a: MenuAct| (l.to_string(), gl, a);
+    let sep = || (String::new(), 0, MenuAct::Sep);
     let mut v = vec![];
-    // the jump list's recent files first, like Windows
-    for (i, (name, _)) in m.jump.iter().enumerate().take(6) {
-        v.push((name.clone(), g::DOC, MenuAct::OpenRecent(i)));
+    let app = d.app_id.as_ref().and_then(|id| m.apps.iter().find(|a| &a.id == id));
+    let running = !d.windows.is_empty();
+    let one = d.windows.len() == 1;
+    // the jump list's recent files first, under a small title, like Windows
+    if !m.jump.is_empty() {
+        v.push(row("Recent", 0, MenuAct::Head));
+        for (i, (name, _)) in m.jump.iter().enumerate().take(5) {
+            v.push((name.clone(), g::DOC, MenuAct::OpenRecent(i)));
+        }
+        v.push(sep());
     }
+    // the app (no row with only its name: it did nothing anyone needs, Sajjad 2026-11-28)
     if d.app_id.is_some() {
-        // no row with only the app's name: it did nothing anyone needs (Sajjad 2026-11-28); a middle click or
-        // Shift+click still opens one more window
-        if d.pinned {
-            v.push(("Unpin from the bar".to_string(), g::UNPIN, MenuAct::Unpin));
-        } else {
-            v.push(("Pin to the bar".to_string(), g::PIN, MenuAct::Pin));
+        if running {
+            v.push(row("New window", g::ADD, MenuAct::NewWindow));
         }
         // a Store app cannot be run as administrator
-        if m.apps.iter().any(|a| Some(&a.id) == d.app_id.as_ref() && (!a.path.is_empty() || a.desktop)) {
-            v.push(("Run as administrator".to_string(), g::ADMIN, MenuAct::RunAdmin));
+        if app.is_some_and(|a| !a.path.is_empty() || a.desktop) {
+            v.push(row("Run as administrator", g::ADMIN, MenuAct::RunAdmin));
+        }
+        if app.is_some_and(|a| !a.path.is_empty()) {
+            v.push(row("Open file location", g::FOLDER, MenuAct::Locate));
+        }
+        if let Some(on) = m.dmenu.startup {
+            v.push(row("Open at sign-in", 0xE7E8, MenuAct::Startup(on)));
+        }
+        if app.is_some_and(|a| a.packaged) {
+            v.push(row("App settings", g::SETTINGS, MenuAct::AppSettings));
+        }
+        if d.pinned {
+            v.push(row("Unpin from the bar", g::UNPIN, MenuAct::Unpin));
+        } else {
+            v.push(row("Pin to the bar", g::PIN, MenuAct::Pin));
         }
     }
-    // Windows' own name: it ends the app (Sajjad 2026-11-28)
-    if !d.windows.is_empty() {
-        v.push(("End task".to_string(), g::CLOSE, MenuAct::CloseAll));
+    // its windows
+    if running {
+        v.push(sep());
+        let all_min = d.windows.iter().all(|h| m.windows.iter().find(|w| w.hwnd == *h).is_some_and(|w| w.minimized));
+        if all_min {
+            v.push(row(if one { "Show window" } else { "Show all windows" }, 0xE923, MenuAct::ShowAll));
+        } else {
+            v.push(row(if one { "Minimize window" } else { "Minimize all windows" }, 0xE921, MenuAct::MinAll));
+        }
+        v.push(row("Keep on top", 0xE81E, MenuAct::OnTop(m.dmenu.on_top)));
+        v.push(row(if one { "Close window" } else { "Close all windows" }, g::CLOSE, MenuAct::CloseWins));
+        // Windows' own name: it ends the app at once (Sajjad 2026-11-28)
+        v.push(row("End task", 0xE9D9, MenuAct::CloseAll));
+    }
+    while matches!(v.last(), Some((_, _, MenuAct::Sep))) {
+        v.pop();
     }
     v
 }
@@ -2225,27 +2274,51 @@ pub fn draw_tip(cv: &Canvas, t: &Theme, m: &Model, text: &str, anchor: R, w: f32
 
 /// A small glass menu rising from `anchor`.
 pub fn draw_menu(cv: &Canvas, t: &Theme, m: &Model, rows: &[(String, u32, MenuAct)], anchor: R, w: f32, s: f32, hover: Option<Hit>) -> (R, Vec<(R, Hit)>) {
-    // as wide as the longest row needs (language names can be long)
-    let longest = rows.iter().map(|(l, _, _)| cv.measure(l, 13.0 * s, 500)).fold(0.0f32, f32::max);
-    let pw = (236.0 * s).max(longest + 64.0 * s).min(420.0 * s);
-    let rh = 36.0 * s;
+    // roomy rows (Sajjad 2026-11-28: the menu felt too small); as wide as the longest row needs
+    let fs = 14.0 * s;
+    let longest = rows.iter().map(|(l, _, _)| cv.measure(l, fs, 500)).fold(0.0f32, f32::max);
+    let pw = (264.0 * s).max(longest + 88.0 * s).min(460.0 * s).round();
+    let rh = (40.0 * s).round();
+    let row_h = |a: &MenuAct| match a {
+        MenuAct::Sep => (11.0 * s).round(),
+        MenuAct::Head => (30.0 * s).round(),
+        _ => rh,
+    };
     let pad = 6.0 * s;
-    let ph = pad * 2.0 + rows.len().max(1) as f32 * rh;
-    let px = (anchor.cx() - pw / 2.0).clamp(8.0 * s, w - pw - 8.0 * s);
+    let ph = pad * 2.0 + rows.iter().map(|r| row_h(&r.2)).sum::<f32>().max(rh);
+    let px = (anchor.cx() - pw / 2.0).clamp(8.0 * s, w - pw - 8.0 * s).round();
     // above its button; below it when the button sits at the top (the status island at the top), never over it
-    let py = if anchor.y - 12.0 * s - ph < 8.0 * s { anchor.b() + 12.0 * s } else { anchor.y - 12.0 * s - ph };
+    let py = if anchor.y - 12.0 * s - ph < 8.0 * s { anchor.b() + 12.0 * s } else { anchor.y - 12.0 * s - ph }.round();
     let panel = R::new(px, py, pw, ph);
-    glass(cv, t, panel, 14.0 * s, s, None, true, m.cfg.blur);
+    glass(cv, t, panel, 16.0 * s, s, None, true, m.cfg.blur);
     let mut hits = vec![];
+    let mut y = py + pad;
     for (i, (label, gl, act)) in rows.iter().enumerate() {
-        let r = R::new(px + pad, py + pad + i as f32 * rh, pw - 2.0 * pad, rh);
+        let r = R::new(px + pad, y, pw - 2.0 * pad, row_h(act));
+        y += r.h;
+        match act {
+            MenuAct::Sep => {
+                cv.fill(R::new(r.x + 10.0 * s, r.cy().round(), r.w - 20.0 * s, 1.0_f32.max(s).round()), t.tile_border);
+                continue;
+            }
+            MenuAct::Head => {
+                cv.text(label, R::new(r.x + 12.0 * s, r.y + 6.0 * s, r.w - 24.0 * s, r.h - 6.0 * s), 12.0 * s, 600, Align::Left, t.text2);
+                continue;
+            }
+            _ => {}
+        }
         if hover == Some(Hit::Menu(i)) {
-            cv.fill_round(r, 9.0 * s, t.hover);
+            cv.fill_round(r, 10.0 * s, t.hover);
         }
         let c = if matches!(act, MenuAct::CloseAll | MenuAct::DeleteWorkspace) { t.danger } else { t.text };
         let c = if *gl == g::CHECK { t.accent } else { c };
-        cv.glyph(*gl, R::new(r.x + 8.0 * s, r.y, 20.0 * s, r.h), 13.0 * s, c);
-        cv.text(label, R::new(r.x + 36.0 * s, r.y, r.w - 40.0 * s, r.h), 13.0 * s, 500, Align::Left, c);
+        cv.glyph(*gl, R::new(r.x + 10.0 * s, r.y, 22.0 * s, r.h), 15.0 * s, c);
+        let on = matches!(act, MenuAct::Startup(true) | MenuAct::OnTop(true));
+        cv.text(label, R::new(r.x + 42.0 * s, r.y, r.w - 52.0 * s - if on { 24.0 * s } else { 0.0 }, r.h), fs, 500, Align::Left, c);
+        // an on/off row that is on: a check at its end
+        if on {
+            cv.glyph(g::CHECK, R::new(r.r() - 34.0 * s, r.y, 24.0 * s, r.h), 16.0 * s, t.accent);
+        }
         hits.push((r, Hit::Menu(i)));
     }
     (panel, hits)

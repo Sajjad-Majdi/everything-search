@@ -54,6 +54,8 @@ pub struct Config {
     pub hide_on_max: bool,
     /// app icons grow under the pointer (like the macOS Dock)
     pub magnify: bool,
+    /// windows pour into their bar icon when minimized and back out (Sajjad 2026-11-28)
+    pub genie: bool,
     /// workspace names, in order
     pub workspaces: Vec<String>,
     /// apps pinned to the Start page (None until first set: then a default set is picked)
@@ -69,7 +71,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { theme: ThemeMode::Auto, accent: None, meter: true, meter_cpu: false, meter_ram: false, meter_gpu: false, launcher_center: true, status_top: false, pins: vec![], pins_set: false, blur: true, transp: 70, strength: 50, left: 0, left_was: 0, autohide: [false; 3], hide_on_max: true, magnify: true, workspaces: vec!["Main".into()], start_pins: None, start_folders: vec![], old_glass: false, quick_order: vec![] }
+        Config { theme: ThemeMode::Auto, accent: None, meter: true, meter_cpu: false, meter_ram: false, meter_gpu: false, launcher_center: true, status_top: false, pins: vec![], pins_set: false, blur: true, transp: 70, strength: 50, left: 0, left_was: 0, autohide: [false; 3], hide_on_max: true, magnify: true, genie: true, workspaces: vec!["Main".into()], start_pins: None, start_folders: vec![], old_glass: false, quick_order: vec![] }
     }
 }
 
@@ -130,6 +132,7 @@ impl Config {
             autohide: [vis("left_vis", false), vis("apps_vis", false), vis("status_vis", v["status_fold"].as_bool().unwrap_or(false))],
             hide_on_max: v["hide_on_max"].as_bool().unwrap_or(d.hide_on_max),
             magnify: v["magnify"].as_bool().unwrap_or(d.magnify),
+            genie: v["genie"].as_bool().unwrap_or(d.genie),
             workspaces: v["workspaces"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_else(|| vec!["Main".into()]),
             start_pins: v["start_pins"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()),
             start_folders: v["start_folders"]
@@ -162,7 +165,7 @@ impl Config {
             "left": (["workspaces", "desktops", "none"][self.left.min(2) as usize]),
             "left_last": (["workspaces", "desktops"][self.left_was.min(1) as usize]),
             "left_vis": vis(self.autohide[LEFT]), "apps_vis": vis(self.autohide[APPS]), "status_vis": vis(self.autohide[STATUS]),
-            "hide_on_max": self.hide_on_max, "magnify": self.magnify,
+            "hide_on_max": self.hide_on_max, "magnify": self.magnify, "genie": self.genie,
             "start_pins": self.start_pins,
             "start_folders": self.start_folders.iter().map(|(n, a)| json!({"name": n, "apps": a})).collect::<Vec<_>>(),
         });
@@ -632,6 +635,13 @@ pub struct DockItem {
     pub folder: bool,
 }
 
+/// The dock menu's on/off rows: starts at sign-in (None: not a program that can), windows kept on top.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DockMenuInfo {
+    pub startup: Option<bool>,
+    pub on_top: bool,
+}
+
 /// Whether a path is a folder, asked of the disk once per path (the bar is laid out every frame).
 pub fn is_folder(path: &str) -> bool {
     thread_local! {
@@ -848,6 +858,10 @@ impl Fx {
     pub fn keep(&mut self, secs: f32) {
         let end = std::time::Instant::now() + std::time::Duration::from_secs_f32(secs);
         self.until = Some(self.until.map_or(end, |u| u.max(end)));
+    }
+    /// Forget a value: the next `get` shows its target at once (a page that opens again starts fresh).
+    pub fn forget(&mut self, key: &str) {
+        self.vals.remove(key);
     }
     /// Set a value with no motion (it follows something that moves by itself, like the magnifier).
     pub fn snap(&mut self, key: &str, v: f32) {
@@ -1153,6 +1167,8 @@ pub struct Model {
     pub kb_anim: Option<(String, std::time::Instant)>,
     /// the dock menu's app: its jump list "Recent" items (name, path)
     pub jump: Vec<(String, String)>,
+    /// the dock menu's app: what its on/off rows show (read from Windows when the menu opens)
+    pub dmenu: DockMenuInfo,
     /// installed keyboard layouts (HKL, language, name), read when the language list opens
     pub layouts: Vec<(isize, u16, String)>,
     /// only the Settings page runs (the bar is off; the on/off switch there starts it)
@@ -1266,6 +1282,7 @@ impl Model {
             kb_hkl: 0,
             kb_anim: None,
             jump: vec![],
+            dmenu: DockMenuInfo::default(),
             standalone: false,
             edit: None,
             search_gen: 0,

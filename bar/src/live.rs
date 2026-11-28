@@ -285,6 +285,20 @@ fn start_anim() {
 }
 
 /// A DWM live thumbnail of `src` drawn into `dst` at `r` (window coordinates), keeping its shape.
+/// A window started to minimize (Windows tells every window; only top-level windows on our bar pour).
+unsafe extern "system" fn genie_event(_hk: windows::Win32::UI::Accessibility::HWINEVENTHOOK, _ev: u32, h: HWND, id_obj: i32, id_child: i32, _th: u32, _t: u32) {
+    if h.is_invalid() || id_obj != OBJID_WINDOW.0 || id_child != CHILDID_SELF as i32 {
+        return;
+    }
+    let hw = h.0 as isize;
+    let _ = with_app(|a| a.genie_minimize(hw));
+}
+
+/// A button rectangle Windows was told about ([left, top, right, bottom], screen pixels).
+fn icon_r(r: [i16; 4]) -> R {
+    R::new(r[0] as f32, r[1] as f32, (r[2] - r[0]) as f32, (r[3] - r[1]) as f32)
+}
+
 fn thumbnail(dst: HWND, src: HWND, r: R) -> Option<isize> {
     use windows::Win32::Graphics::Dwm::*;
     unsafe {
@@ -510,6 +524,10 @@ struct App {
     tip_wait: Option<(usize, Hit)>,
     /// the settings sliders moved: repaint everything on the next motion frame
     look_dirty: bool,
+    /// windows pouring into their icon and back out
+    genie: crate::genie::Genie,
+    /// this bar replaces the real taskbar (not a test copy): it may switch Windows' own minimize animation
+    real: bool,
     /// when time.ir last failed (no new try for 10 minutes)
     cal_fail: Option<std::time::Instant>,
     /// the self-test's own maximized window (test copies on a hidden desktop only)
@@ -1307,6 +1325,7 @@ impl App {
             m.letters = false;
         }
         if kind == PanelKind::Launcher {
+            m.fx.forget("launch_h");
             m.query.set("");
             m.undo = None;
             m.scope = 0;
@@ -1604,6 +1623,18 @@ impl App {
     /// Search is the Start page's own search (Sajjad 2026-11-28: no second search window): the Search button and
     /// Win+S open Start in its search view, and close it when that view is already open.
     fn toggle_search(&mut self, bar: usize) {
+        // "Search page: Centre": only a search box in the middle, its results under it (Sajjad 2026-11-28); the
+        // Start page with its pins, recents and footer is only for "Bottom"
+        if self.m.cfg.launcher_center {
+            if self.panel.as_ref().is_some_and(|p| p.kind == PanelKind::Launcher && p.bar == bar) {
+                self.close_panel();
+                return;
+            }
+            self.open_panel(PanelKind::Launcher, bar);
+            self.paint_panel();
+            self.mark_page_buttons();
+            return;
+        }
         let here = self.panel.as_ref().is_some_and(|p| p.kind == PanelKind::Start && p.bar == bar);
         if here && self.m.start_view == StartView::Search {
             self.close_panel();
@@ -1811,7 +1842,7 @@ impl App {
         let rise = 0;
         // the page's corner radius, as its glass is drawn
         let rad = match p.kind {
-            PanelKind::Launcher => 26.0,
+            PanelKind::Launcher => crate::pages::LAUNCH_RAD,
             PanelKind::Start | PanelKind::Settings => 24.0,
             PanelKind::Quick | PanelKind::Calendar => 20.0,
             PanelKind::Preview(_) => 16.0,
@@ -2087,9 +2118,34 @@ impl App {
             let pos = d.windows.iter().position(|w| *w == fg).map(|p| if page_was_open { p } else { (p + 1) % d.windows.len() }).unwrap_or(0);
             let h = HWND(d.windows[pos] as *mut _);
             if IsIconic(h).as_bool() {
+                // it pours out of its icon first, and is restored when it is out
+                if let Some(icon) = winlist::min_rect_of(d.windows[pos]).filter(|_| !self.genie.busy()) {
+                    if self.genie.start(d.windows[pos], icon_r(icon), true) {
+                        start_anim();
+                        return;
+                    }
+                }
                 let _ = ShowWindowAsync(h, SW_RESTORE);
             }
             SwitchToThisWindow(h, true);
+        }
+    }
+
+    /// A window began to minimize: it pours into its icon on our bar (when it has one).
+    fn genie_minimize(&mut self, hwnd: isize) {
+        if !self.genie.on {
+            return;
+        }
+        if let Some(icon) = winlist::min_rect_of(hwnd) {
+            let ok = self.genie.start(hwnd, icon_r(icon), false);
+            if ok {
+                start_anim();
+            }
+            // the first few in the log (does DWM give a picture of every kind of app?)
+            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if N.fetch_add(1, Ordering::SeqCst) < 12 {
+                taskbar::log(&format!("genie minimize {hwnd:#x} into {icon:?}: {}", if ok { "pours" } else { "no picture" }));
+            }
         }
     }
 
@@ -2215,18 +2271,7 @@ impl App {
             return;
         }
         if self.m.query.text.trim().is_empty() {
-            // the Start page's search view with only spaces typed: nothing to open
-            if self.kind() == Some(PanelKind::Start) {
-                return;
-            }
-            if let Some(rc) = self.m.recent.get(self.m.sel).cloned() {
-                if second && !rc.target.is_empty() {
-                    reveal(&rc.target);
-                } else {
-                    shell_open(&rc.lnk);
-                }
-                self.close_panel();
-            }
+            // nothing typed (or only spaces): nothing to open (the centred search box shows no recent files)
             return;
         }
         let hits = flat_hits(&self.m);
@@ -3426,6 +3471,16 @@ impl App {
         self.paint_panel();
     }
 
+    /// What a dock menu's on/off rows show, read from Windows now: the app starts at sign-in (only a program
+    /// file of its own: not a Store app), its windows stay on top.
+    fn dock_menu_info(&self, bar: usize, i: usize) -> crate::model::DockMenuInfo {
+        let Some(d) = self.bars.get(bar).and_then(|b| b.dock.get(i)) else { return Default::default() };
+        let app = self.m.apps.iter().find(|a| Some(&a.id) == d.app_id.as_ref());
+        let startup = app.filter(|a| !a.packaged && a.path.to_lowercase().ends_with(".exe")).map(|a| settings::starts_at_signin(&a.path));
+        let on_top = d.windows.iter().any(|h| unsafe { GetWindowLongPtrW(HWND(*h as *mut _), GWL_EXSTYLE) } as u32 & WS_EX_TOPMOST.0 != 0);
+        crate::model::DockMenuInfo { startup, on_top }
+    }
+
     /// The open menu's row that does `act` (Ctrl+Shift+click = its "Run as administrator").
     fn menu_act_named(&mut self, act: MenuAct) {
         let Some(p) = self.panel.as_ref() else { return };
@@ -3450,6 +3505,10 @@ impl App {
             _ => vec![],
         };
         let Some((_, _, act)) = rows.get(k).cloned() else { return };
+        // a title or a line: nothing to do
+        if matches!(act, MenuAct::Head | MenuAct::Sep) {
+            return;
+        }
         let item = match kind {
             PanelKind::Menu(i) => self.bars.get(bar).and_then(|b| b.dock.get(i)).cloned(),
             _ => None,
@@ -3485,6 +3544,62 @@ impl App {
                 }
             }
             MenuAct::CloseAll => end_task(&item.map(|d| d.windows).unwrap_or_default(), &self.m.windows),
+            MenuAct::Head | MenuAct::Sep => {}
+            MenuAct::Locate => {
+                let app = item.as_ref().and_then(|d| self.m.apps.iter().find(|a| Some(&a.id) == d.app_id.as_ref()));
+                if let Some(p) = app.map(|a| a.path.clone()).filter(|p| !p.is_empty()) {
+                    reveal(&p);
+                }
+            }
+            MenuAct::AppSettings => {
+                if let Some(id) = item.as_ref().and_then(|d| d.app_id.clone()) {
+                    let pfn = id.split('!').next().unwrap_or("").to_string();
+                    shell_open(&format!("ms-settings:appsfeatures-app?{pfn}"));
+                }
+            }
+            MenuAct::Startup(on) => {
+                let app = item.as_ref().and_then(|d| self.m.apps.iter().find(|a| Some(&a.id) == d.app_id.as_ref())).cloned();
+                if let Some(a) = app {
+                    let r = settings::set_start_at_signin(&a.path, &a.name, !on, Mode::Apply);
+                    taskbar::log(&format!("open at sign-in {} -> {}: {r:?}", a.name, !on));
+                }
+            }
+            MenuAct::OnTop(on) => {
+                // every window of the app stays above the others (or stops); none takes the focus
+                for hw in item.map(|d| d.windows).unwrap_or_default() {
+                    unsafe {
+                        let _ = SetWindowPos(HWND(hw as *mut _), Some(if on { HWND_NOTOPMOST } else { HWND_TOPMOST }), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                    }
+                }
+            }
+            MenuAct::MinAll => {
+                for hw in item.map(|d| d.windows).unwrap_or_default() {
+                    unsafe {
+                        let _ = ShowWindowAsync(HWND(hw as *mut _), SW_MINIMIZE);
+                    }
+                }
+            }
+            MenuAct::ShowAll => {
+                let wins = item.map(|d| d.windows).unwrap_or_default();
+                // the last one restored comes to the front: the first of the list (the one used last)
+                for hw in wins.iter().rev() {
+                    unsafe {
+                        let _ = ShowWindowAsync(HWND(*hw as *mut _), SW_RESTORE);
+                    }
+                }
+                if let Some(hw) = wins.first() {
+                    unsafe {
+                        SwitchToThisWindow(HWND(*hw as *mut _), true);
+                    }
+                }
+            }
+            MenuAct::CloseWins => {
+                for hw in item.map(|d| d.windows).unwrap_or_default() {
+                    unsafe {
+                        let _ = PostMessageW(Some(HWND(hw as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0));
+                    }
+                }
+            }
             MenuAct::NewWorkspace => {
                 let i = self.m.ws.add();
                 self.m.cfg.workspaces = self.m.ws.names();
@@ -3763,6 +3878,11 @@ impl App {
                 c.magnify = !c.magnify;
                 rebuild = true;
             }
+            34 => {
+                c.genie = !c.genie;
+                let (on, real) = (c.genie, self.real);
+                self.genie.enable(on, real);
+            }
             7 => {
                 let on = !rtbcore::aiwall::enabled();
                 let _ = rtbcore::aiwall::set_enabled(on);
@@ -3836,7 +3956,7 @@ impl App {
 
     /// Motion frame: hover plates gliding, panels opening.
     fn anim_frame(&mut self) -> bool {
-        let mut moving = false;
+        let mut moving = self.genie.frame();
         // each bar is drawn at most once per frame (it used to be drawn up to four times: once per reason)
         let mut dirty = vec![false; self.bars.len()];
         if let Some((_, t0)) = &self.m.kb_anim {
@@ -5196,6 +5316,7 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                 Some(Hit::Dock(d)) => {
                     let id = a.bars[i].dock.get(d).and_then(|x| x.app_id.clone()).unwrap_or_default();
                     a.m.jump = rtbcore::apps::recent_items(&id, 6);
+                    a.m.dmenu = a.dock_menu_info(i, d);
                     a.open_panel(PanelKind::Menu(d), i);
                 }
                 Some(Hit::Workspace(w) | Hit::Desk(w)) => a.open_panel(PanelKind::WsMenu(w), i),
@@ -5932,7 +6053,7 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                 } else if start && !searching {
                     a.m.sel = home_nav(start_pins(&a.m).len(), a.m.recent.len().min(RECENT_N), a.m.sel, dir);
                 } else if searching && matches!(dir, Nav::Up | Nav::Down) {
-                    let n = if a.m.query.text.trim().is_empty() { a.m.recent.len().min(RECENT_N) } else { flat_hits(&a.m).len().max(1) };
+                    let n = if !a.m.query.text.trim().is_empty() { flat_hits(&a.m).len().max(1) } else if kind == Some(PanelKind::Launcher) { 1 } else { a.m.recent.len().min(RECENT_N) };
                     a.m.sel = if dir == Nav::Down { (a.m.sel + 1).min(n.saturating_sub(1)) } else { a.m.sel.saturating_sub(1) };
                     a.m.armed = None;
                 }
@@ -6083,7 +6204,7 @@ pub fn run(target: Option<taskbar::Target>, quit_after: Option<u64>, win_key: bo
         let slot = q_slot.clone();
         std::thread::spawn(move || q_worker(q_rx, slot));
     }
-    let app = App { dev, meas, m, bars: vec![], panel: None, acts: acts.clone(), status_slot: status_slot.clone(), apps_slot: apps_slot.clone(), recent_slot, files_tx, files_slot, ai_slot: Arc::new(Mutex::new(None)), device_lost: false, apps_at: Some(std::time::Instant::now()), setting_due: false, high_surrogate: None, icon_slot: Arc::new(Mutex::new(vec![])), selftest_i: 0, menu_at: R::default(), lang_target: 0, q_tx, q_slot, q_age: 0, closing: None, drag_pin: None, tip_wait: None, look_dirty: false, cal_fail: None, test_win: 0, meter: meter::Meter::new(), last_minute: String::new(), no_layout_fix: false, tray_on: target.is_some() };
+    let app = App { dev, meas, m, bars: vec![], panel: None, acts: acts.clone(), status_slot: status_slot.clone(), apps_slot: apps_slot.clone(), recent_slot, files_tx, files_slot, ai_slot: Arc::new(Mutex::new(None)), device_lost: false, apps_at: Some(std::time::Instant::now()), setting_due: false, high_surrogate: None, icon_slot: Arc::new(Mutex::new(vec![])), selftest_i: 0, menu_at: R::default(), lang_target: 0, q_tx, q_slot, q_age: 0, closing: None, drag_pin: None, tip_wait: None, look_dirty: false, genie: crate::genie::Genie::new(), real: target.as_ref().is_some_and(|t| t.is_real()), cal_fail: None, test_win: 0, meter: meter::Meter::new(), last_minute: String::new(), no_layout_fix: false, tray_on: target.is_some() };
     APP.with(|a| *a.borrow_mut() = Some(app));
     with_app(|a| {
         a.build_bars();
@@ -6159,6 +6280,19 @@ pub fn run(target: Option<taskbar::Target>, quit_after: Option<u64>, win_key: bo
     });
     // windows: event hooks on this thread
     let _ = winlist::start(move |_c| post(WM_WINS));
+    // the genie: a window that starts to minimize pours into its icon (Windows' own animation is off meanwhile,
+    // only on the real bar; a crash before is repaired first)
+    let genie_hook = unsafe {
+        use windows::Win32::UI::Accessibility::SetWinEventHook;
+        SetWinEventHook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZESTART, None, Some(genie_event), 0, 0, WINEVENT_OUTOFCONTEXT)
+    };
+    with_app(|a| {
+        if a.real {
+            crate::genie::repair_after_crash();
+        }
+        let (on, real) = (a.m.cfg.genie, a.real);
+        a.genie.enable(on, real);
+    });
     // Windows' virtual desktops: told at once when one is added, closed, renamed or switched
     rtbcore::vdesk::watch(move || post(WM_VDESK));
     with_app(|a| {
@@ -6222,7 +6356,12 @@ pub fn run(target: Option<taskbar::Target>, quit_after: Option<u64>, win_key: bo
 
     winlist::stop();
     tray::stop();
+    unsafe {
+        let _ = windows::Win32::UI::Accessibility::UnhookWinEvent(genie_hook);
+    }
     with_app(|a| {
+        a.genie.stop();
+        a.genie.restore_system();
         a.close_panel();
         a.destroy_bars();
     });
@@ -6744,6 +6883,7 @@ impl App {
                 }
             }
             Step::MinWin => {
+                let mut genie = String::new();
                 // our own window is not on the bar (our own events are skipped): give it a button for this test
                 let r = self.bars.first().and_then(|b| b.lay.rest_hit(Hit::Start).map(|r| (b.origin, r)));
                 if let (Some(((ox, oy), r)), true) = (r, self.test_win != 0) {
@@ -6751,11 +6891,23 @@ impl App {
                     winlist::set_min_rects(-1, vec![(self.test_win, [x as i16, y as i16, (x + r.w) as i16, (y + r.h) as i16])]);
                     unsafe {
                         let _ = ShowWindow(HWND(self.test_win as *mut _), SW_MINIMIZE);
+                    }
+                    // the genie: into the button (as the minimize event would start it), then back out of it
+                    let icon = R::new(x, y, r.w, r.h);
+                    let into = self.genie.on && self.genie.start(self.test_win, icon, false);
+                    let t0 = std::time::Instant::now();
+                    let frames_in = (0..20).filter(|_| self.genie.frame()).count();
+                    let per = t0.elapsed().as_secs_f32() * 1000.0 / 20.0;
+                    self.genie.stop();
+                    let out = self.genie.on && self.genie.start(self.test_win, icon, true);
+                    self.genie.stop();
+                    genie = format!("; genie into the button {into} ({frames_in} frames, {per:.2} ms each), out {out}");
+                    unsafe {
                         let _ = ShowWindow(HWND(self.test_win as *mut _), SW_RESTORE);
                     }
                     winlist::set_min_rects(-1, vec![]);
                 }
-                format!("test window minimized and back; Windows asked for a button {} time(s), {} for ours, last {}", winlist::min_rect_asks().0, winlist::min_rect_asks().1, winlist::min_rect_last())
+                format!("test window minimized and back; Windows asked for a button {} time(s), {} for ours, last {}{genie}", winlist::min_rect_asks().0, winlist::min_rect_asks().1, winlist::min_rect_last())
             }
             Step::MaxWin(on) => {
                 self.selftest_window(on);

@@ -447,6 +447,11 @@ pub fn clear_min_rects() {
     }
 }
 
+/// A window's button on our bar (screen pixels), if it has one.
+pub fn min_rect_of(hwnd: isize) -> Option<[i16; 4]> {
+    min_rect(hwnd)
+}
+
 fn min_rect(hwnd: isize) -> Option<[i16; 4]> {
     let all = MIN_RECTS.lock().ok()?;
     all.iter().flat_map(|(_, v)| v.iter()).find(|(h, _)| *h == hwnd).map(|(_, r)| *r)

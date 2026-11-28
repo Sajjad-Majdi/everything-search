@@ -1205,3 +1205,94 @@ mod background_tests {
         assert!(b.position <= 5);
     }
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// open at sign-in (the dock menu): the user's Run key, switched on and off the way Task Manager does it
+// (StartupApproved), so an app's own entry is never deleted
+
+const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const RUN_OK: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+
+/// Names of the user's Run values whose command starts this program.
+fn run_entries(exe: &str) -> Vec<String> {
+    let exe = exe.to_lowercase();
+    let mut out = vec![];
+    if exe.is_empty() {
+        return out;
+    }
+    unsafe {
+        let k = wide(RUN);
+        let mut hk = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(k.as_ptr()), Some(0), KEY_READ, &mut hk).is_err() {
+            return out;
+        }
+        for i in 0..512u32 {
+            let mut name = vec![0u16; 512];
+            let mut nl = name.len() as u32;
+            let mut data = vec![0u8; 8192];
+            let mut dl = data.len() as u32;
+            let mut ty = 0u32;
+            let r = RegEnumValueW(hk, i, Some(windows::core::PWSTR(name.as_mut_ptr())), &mut nl, None, Some(&mut ty), Some(data.as_mut_ptr()), Some(&mut dl));
+            if r == ERROR_MORE_DATA {
+                continue;
+            }
+            if r != ERROR_SUCCESS {
+                break;
+            }
+            if ty != REG_SZ.0 && ty != REG_EXPAND_SZ.0 {
+                continue;
+            }
+            let w: Vec<u16> = data[..dl as usize].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+            if from_wide(&w).to_lowercase().contains(&exe) {
+                out.push(String::from_utf16_lossy(&name[..nl as usize]));
+            }
+        }
+        let _ = RegCloseKey(hk);
+    }
+    out
+}
+
+/// Not switched off in Task Manager (no StartupApproved value means on; an odd first byte means off).
+fn run_approved(name: &str) -> bool {
+    let (k, n) = (wide(RUN_OK), wide(name));
+    let mut b = [0u8; 12];
+    let mut sz = b.len() as u32;
+    let r = unsafe { RegGetValueW(HKEY_CURRENT_USER, PCWSTR(k.as_ptr()), PCWSTR(n.as_ptr()), RRF_RT_REG_BINARY, None, Some(b.as_mut_ptr() as *mut _), Some(&mut sz)) };
+    r != ERROR_SUCCESS || b[0] & 1 == 0
+}
+
+/// Does this program start when the user signs in (from the user's Run key)?
+pub fn starts_at_signin(exe: &str) -> bool {
+    run_entries(exe).iter().any(|n| run_approved(n))
+}
+
+/// Start this program at sign-in, or stop it. An app's own Run entry is only marked on or off (like Task Manager);
+/// a new entry (named `name`) is added only to switch on a program that has none.
+pub fn set_start_at_signin(exe: &str, name: &str, on: bool, mode: Mode) -> Res<Value> {
+    if !exe.to_lowercase().ends_with(".exe") || !std::path::Path::new(exe).is_file() {
+        return Err("not a program".into());
+    }
+    let mut names = run_entries(exe);
+    if mode == Mode::DryRun {
+        return dry(format!("{} {exe} at sign-in ({names:?})", if on { "start" } else { "do not start" }));
+    }
+    if names.is_empty() {
+        if !on {
+            return Ok(json!({"startup": false}));
+        }
+        let name: String = name.chars().filter(|c| !['\\', '/'].contains(c)).collect();
+        let name = if name.trim().is_empty() { "App".to_string() } else { name };
+        reg_set_string(RUN, &name, &format!("\"{exe}\""))?;
+        names.push(name);
+    }
+    let mut bytes = [0u8; 12];
+    bytes[0] = if on { 2 } else { 3 };
+    for n in &names {
+        let (k, nn) = (wide(RUN_OK), wide(n));
+        let r = unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, PCWSTR(k.as_ptr()), PCWSTR(nn.as_ptr()), REG_BINARY.0, Some(bytes.as_ptr() as *const _), bytes.len() as u32) };
+        if r != ERROR_SUCCESS {
+            return Err(format!("registry write {n}: {}", r.0));
+        }
+    }
+    Ok(json!({"startup": on, "names": names}))
+}

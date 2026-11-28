@@ -285,6 +285,11 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
                 let anchor = lay.hits.iter().find(|(_, x)| *x == Hit::Dock(i)).map(|(r, _)| *r).unwrap_or(lay.apps_isl);
                 if let Some(d) = dock.get(i) {
                     if o.panel == "menu" {
+                        // a sample of what a running desktop app's menu shows
+                        if m.jump.is_empty() {
+                            m.jump = vec![("Report.docx".into(), String::new()), ("Budget 1405.xlsx".into(), String::new()), ("Notes.txt".into(), String::new())];
+                        }
+                        m.dmenu = crate::model::DockMenuInfo { startup: Some(true), on_top: false };
                         let rows = dock_menu(d, &m);
                         let _ = draw_menu(&cv, &t, &m, &rows, anchor, w as f32, s, Some(Hit::Menu(0)));
                     } else {
