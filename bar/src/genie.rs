@@ -5,18 +5,19 @@
 //! DWM thumbnails of the window, one per horizontal strip of it. Each frame every strip gets a narrower, lower place
 //! on a funnel that ends in the icon. No pixels are copied; DWM draws it all.
 //!
-//! Windows' own minimize animation would run under it, so while the genie is on it is switched off for this
-//! sign-in only (never written to the user's settings) and switched back when the bar ends. A crash leaves a note
-//! that the next start reads.
+//! Windows' own animations stay on (maximize and restore keep theirs, Sajjad 2026-11-29). Its minimize flight goes
+//! into the same icon under the strips (HSHELL_GETMINRECT); a restore the genie pours out tells Windows the window
+//! comes from its own place, so nothing flies twice.
 use crate::gfx::R;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// Strips of the window: more is smoother at the funnel's edges.
-pub const STRIPS: usize = 56;
-pub const MIN_S: f32 = 0.50;
-pub const OUT_S: f32 = 0.42;
+/// (Sajjad 2026-11-29: faster, and finer: 56 strips showed big steps at the funnel's edges)
+pub const STRIPS: usize = 140;
+pub const MIN_S: f32 = 0.34;
+pub const OUT_S: f32 = 0.30;
 
 /// One strip on the screen: source rows v0..v1 (0..1 of the window's height) and where they are drawn.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -90,12 +91,18 @@ struct Run {
     tail: u8,
 }
 
+enum Cmd {
+    Start { src: isize, icon: R, out: bool, reply: std::sync::mpsc::Sender<bool> },
+    Stop,
+}
+
+/// The genie runs on its own thread: its overlay and DWM calls never hold up the bar's drawing (140 strips cost
+/// about 7 ms a frame on the bar's thread, so the magnifier would drop frames).
 pub struct Genie {
-    hwnd: HWND,
-    origin: (i32, i32),
-    run: Option<Run>,
-    /// Windows' own minimize animation was on when the bar started (it is put back at the end)
-    sys_anim_was: Option<bool>,
+    tx: Option<std::sync::mpsc::Sender<Cmd>>,
+    busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// average ms per frame of the last run (tests)
+    pub last_ms: std::sync::Arc<std::sync::Mutex<f32>>,
     pub on: bool,
 }
 
@@ -103,42 +110,106 @@ const CLASS: &str = "RustTaskbarGenie";
 
 impl Genie {
     pub fn new() -> Genie {
-        Genie { hwnd: HWND::default(), origin: (0, 0), run: None, sys_anim_was: None, on: false }
+        Genie { tx: None, busy: Default::default(), last_ms: Default::default(), on: false }
     }
 
-    /// Switch the effect on or off. `system`: also switch Windows' own minimize animation (only the real bar,
-    /// never a test copy).
-    pub fn enable(&mut self, on: bool, system: bool) {
+    pub fn enable(&mut self, on: bool) {
         self.on = on;
-        if system {
-            if on && self.sys_anim_was.is_none() {
-                let was = sys_min_anim();
-                self.sys_anim_was = Some(was);
-                if was {
-                    let _ = std::fs::write(note_path(), "1");
-                    set_sys_min_anim(false);
-                }
-            } else if !on {
-                self.restore_system();
-            }
-        }
         if !on {
             self.stop();
         }
     }
 
-    /// Put Windows' own minimize animation back (the bar ends, or the effect is switched off).
-    pub fn restore_system(&mut self) {
-        if let Some(was) = self.sys_anim_was.take() {
-            if was {
-                set_sys_min_anim(true);
-            }
-            let _ = std::fs::remove_file(note_path());
-        }
+    pub fn busy(&self) -> bool {
+        self.busy.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    pub fn busy(&self) -> bool {
-        self.run.is_some()
+    fn sender(&mut self) -> Option<&std::sync::mpsc::Sender<Cmd>> {
+        if self.tx.is_none() {
+            let (tx, rx) = std::sync::mpsc::channel::<Cmd>();
+            let (busy, last) = (self.busy.clone(), self.last_ms.clone());
+            std::thread::Builder::new().name("genie".into()).spawn(move || Worker { hwnd: HWND::default(), origin: (0, 0), run: None, busy, last, frames: 0, spent: 0.0 }.serve(rx)).ok()?;
+            self.tx = Some(tx);
+        }
+        self.tx.as_ref()
+    }
+
+    /// Start pouring `src` into `icon` (screen pixels), or out of it (`out`: a restore; the window is restored
+    /// at the end). False when it cannot (no picture of the window): the caller just minimizes or restores.
+    pub fn start(&mut self, src: isize, icon: R, out: bool) -> bool {
+        if !self.on {
+            return false;
+        }
+        let (reply, rx) = std::sync::mpsc::channel();
+        let Some(tx) = self.sender() else { return false };
+        if tx.send(Cmd::Start { src, icon, out, reply }).is_err() {
+            self.tx = None;
+            return false;
+        }
+        rx.recv_timeout(std::time::Duration::from_millis(400)).unwrap_or(false)
+    }
+
+    pub fn stop(&mut self) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(Cmd::Stop);
+        }
+    }
+}
+
+struct Worker {
+    hwnd: HWND,
+    origin: (i32, i32),
+    run: Option<Run>,
+    busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    last: std::sync::Arc<std::sync::Mutex<f32>>,
+    frames: u32,
+    spent: f32,
+}
+
+impl Worker {
+    fn serve(mut self, rx: std::sync::mpsc::Receiver<Cmd>) {
+        use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
+        loop {
+            // the overlay's own messages (a setting broadcast must never wait on this thread)
+            unsafe {
+                let mut msg = MSG::default();
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            let cmd = if self.run.is_some() {
+                // one step per compositor frame (a hidden desktop has none: at most 20 ms)
+                unsafe {
+                    let _ = windows::Win32::Graphics::DirectComposition::DCompositionWaitForCompositorClock(None, 20);
+                }
+                match rx.try_recv() {
+                    Ok(c) => Some(c),
+                    Err(TryRecvError::Empty) => None,
+                    Err(TryRecvError::Disconnected) => return,
+                }
+            } else {
+                match rx.recv_timeout(std::time::Duration::from_millis(50)) {
+                    Ok(c) => Some(c),
+                    Err(RecvTimeoutError::Timeout) => None,
+                    Err(RecvTimeoutError::Disconnected) => return,
+                }
+            };
+            match cmd {
+                Some(Cmd::Start { src, icon, out, reply }) => {
+                    let ok = self.start(src, icon, out);
+                    let _ = reply.send(ok);
+                }
+                Some(Cmd::Stop) => self.stop(),
+                None => {}
+            }
+            if self.run.is_some() {
+                let t0 = std::time::Instant::now();
+                self.frame();
+                self.frames += 1;
+                self.spent += t0.elapsed().as_secs_f32() * 1000.0;
+            }
+        }
     }
 
     fn overlay(&mut self) -> Option<HWND> {
@@ -165,12 +236,7 @@ impl Genie {
         }
     }
 
-    /// Start pouring `src` into `icon` (screen pixels), or out of it (`out`: a restore; the window is restored
-    /// at the end). False when it cannot (no picture of the window): the caller just minimizes or restores.
-    pub fn start(&mut self, src: isize, icon: R, out: bool) -> bool {
-        if !self.on {
-            return false;
-        }
+    fn start(&mut self, src: isize, icon: R, out: bool) -> bool {
         self.stop();
         let Some(from) = normal_rect(src) else { return false };
         let Some(ov) = self.overlay() else { return false };
@@ -198,6 +264,9 @@ impl Genie {
         // DWM's picture may be a little bigger than the placement (the invisible resize borders): keep it centred
         let from = R::new(from.cx() - size.0 / 2.0, from.cy() - size.1 / 2.0, size.0, size.1);
         self.run = Some(Run { src, from, to: icon, t0: std::time::Instant::now(), dur: if out { OUT_S } else { MIN_S }, out, thumbs, size, tail: 0 });
+        self.frames = 0;
+        self.spent = 0.0;
+        self.busy.store(true, std::sync::atomic::Ordering::SeqCst);
         self.place();
         unsafe {
             let _ = ShowWindow(ov, SW_SHOWNOACTIVATE);
@@ -205,14 +274,17 @@ impl Genie {
         true
     }
 
-    /// One frame. True while it moves.
-    pub fn frame(&mut self) -> bool {
-        let Some(r) = self.run.as_mut() else { return false };
+    fn frame(&mut self) {
+        let Some(r) = self.run.as_mut() else { return };
         let k = r.t0.elapsed().as_secs_f32() / r.dur;
         if k >= 1.0 {
             if r.out && r.tail == 0 {
-                // the window comes back right under the last picture, which goes a few frames later
+                // the window comes back right under the last picture, which goes a few frames later; Windows is
+                // told it comes from its own place (no second flight out of the icon)
                 let h = HWND(r.src as *mut _);
+                if let Some(n) = normal_rect(r.src) {
+                    rtbcore::winlist::min_rect_override(r.src, [n.x as i16, n.y as i16, n.r() as i16, n.b() as i16]);
+                }
                 unsafe {
                     let _ = ShowWindowAsync(h, SW_RESTORE);
                     SwitchToThisWindow(h, true);
@@ -221,11 +293,10 @@ impl Genie {
             r.tail += 1;
             if !r.out || r.tail > 3 {
                 self.stop();
-                return false;
+                return;
             }
         }
         self.place();
-        true
     }
 
     fn place(&mut self) {
@@ -236,12 +307,18 @@ impl Genie {
         let list = strips(r.from, r.to, t, STRIPS);
         // the last bit fades into the icon
         let op = (255.0 * (1.0 - smooth((t - 0.82) / 0.18))) as u8;
+        let mut at: Vec<Option<&Strip>> = vec![None; r.thumbs.len()];
+        for s in &list {
+            if let Some(x) = at.get_mut((s.v0 * STRIPS as f32).round() as usize) {
+                *x = Some(s);
+            }
+        }
         for (i, th) in r.thumbs.iter().enumerate() {
-            let s = list.iter().find(|s| (s.v0 * STRIPS as f32).round() as usize == i);
-            let props = match s {
+            // one pixel of overlap downward: no seam between strips
+            let props = match at[i] {
                 Some(s) => DWM_THUMBNAIL_PROPERTIES {
                     dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_RECTSOURCE | DWM_TNP_VISIBLE | DWM_TNP_OPACITY | DWM_TNP_SOURCECLIENTAREAONLY,
-                    rcDestination: RECT { left: (s.dst.x - ox).round() as i32, top: (s.dst.y - oy).round() as i32, right: (s.dst.r() - ox).round() as i32, bottom: (s.dst.b() - oy).round() as i32 },
+                    rcDestination: RECT { left: (s.dst.x - ox).round() as i32, top: (s.dst.y - oy).round() as i32, right: (s.dst.r() - ox).round() as i32, bottom: (s.dst.b() - oy).round() as i32 + 1 },
                     rcSource: RECT { left: 0, top: (s.v0 * r.size.1).round() as i32, right: r.size.0 as i32, bottom: (s.v1 * r.size.1).round() as i32 },
                     opacity: op,
                     fVisible: true.into(),
@@ -256,7 +333,7 @@ impl Genie {
         }
     }
 
-    pub fn stop(&mut self) {
+    fn stop(&mut self) {
         if let Some(r) = self.run.take() {
             for th in r.thumbs {
                 let _ = unsafe { DwmUnregisterThumbnail(th) };
@@ -264,7 +341,13 @@ impl Genie {
             unsafe {
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
             }
+            if self.frames > 0 {
+                if let Ok(mut g) = self.last.lock() {
+                    *g = self.spent / self.frames as f32;
+                }
+            }
         }
+        self.busy.store(false, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -306,20 +389,12 @@ fn note_path() -> std::path::PathBuf {
     std::path::PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_default()).join("RustTaskbar").join("min-anim-off")
 }
 
-/// The bar switched Windows' minimize animation off and did not live to switch it back: do it now.
+/// 0.4.8 switched Windows' minimize animation off for the session; if it did not live to switch it back, do it now.
 pub fn repair_after_crash() {
     if note_path().exists() {
         set_sys_min_anim(true);
         let _ = std::fs::remove_file(note_path());
     }
-}
-
-fn sys_min_anim() -> bool {
-    let mut ai = ANIMATIONINFO { cbSize: size_of::<ANIMATIONINFO>() as u32, iMinAnimate: 1 };
-    unsafe {
-        let _ = SystemParametersInfoW(SPI_GETANIMATION, ai.cbSize, Some(&mut ai as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
-    }
-    ai.iMinAnimate != 0
 }
 
 /// For this sign-in only: no SPIF_UPDATEINIFILE, the user's saved setting is never changed.

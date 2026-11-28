@@ -449,10 +449,25 @@ pub fn clear_min_rects() {
 
 /// A window's button on our bar (screen pixels), if it has one.
 pub fn min_rect_of(hwnd: isize) -> Option<[i16; 4]> {
-    min_rect(hwnd)
+    let all = MIN_RECTS.lock().ok()?;
+    all.iter().flat_map(|(_, v)| v.iter()).find(|(h, _)| *h == hwnd).map(|(_, r)| *r)
+}
+
+/// For the next second and a half Windows is told this window comes from (or goes to) `rc`, not its button: the
+/// genie already poured it out of the button, Windows' own flight would come second.
+static MIN_OVERRIDE: std::sync::Mutex<Vec<(isize, [i16; 4], std::time::Instant)>> = std::sync::Mutex::new(Vec::new());
+
+pub fn min_rect_override(hwnd: isize, rc: [i16; 4]) {
+    if let Ok(mut v) = MIN_OVERRIDE.lock() {
+        v.retain(|(h, _, t)| *h != hwnd && t.elapsed().as_millis() < 1500);
+        v.push((hwnd, rc, std::time::Instant::now()));
+    }
 }
 
 fn min_rect(hwnd: isize) -> Option<[i16; 4]> {
+    if let Some(rc) = MIN_OVERRIDE.lock().ok().and_then(|v| v.iter().find(|(h, _, t)| *h == hwnd && t.elapsed().as_millis() < 1500).map(|x| x.1)) {
+        return Some(rc);
+    }
     let all = MIN_RECTS.lock().ok()?;
     all.iter().flat_map(|(_, v)| v.iter()).find(|(h, _)| *h == hwnd).map(|(_, r)| *r)
 }

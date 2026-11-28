@@ -92,6 +92,13 @@ fn surface(base: C, acc: C, dark: bool, strength: u8) -> C {
 
 /// Glass opacity for a Transparency percentage: islands, then panels. 0 % is solid; 100 % the clearest glass
 /// that still keeps text readable.
+/// How strongly Windows' blur shows behind the glass. Its blur is very strong and cannot be made weaker, so near
+/// full transparency part of the sharp screen behind shows through it (Sajjad 2026-11-29: at the top end the glass
+/// still looked nearly solid).
+pub fn blur_k(transp: u8) -> f32 {
+    if transp <= 60 { 1.0 } else { 1.0 - (transp.min(100) - 60) as f32 / 40.0 * 0.5 }
+}
+
 pub fn glass_alpha(dark: bool, transp: u8) -> (f32, f32) {
     if transp == 0 {
         return (1.0, 1.0);

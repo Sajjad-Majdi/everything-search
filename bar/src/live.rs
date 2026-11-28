@@ -526,7 +526,7 @@ struct App {
     look_dirty: bool,
     /// windows pouring into their icon and back out
     genie: crate::genie::Genie,
-    /// this bar replaces the real taskbar (not a test copy): it may switch Windows' own minimize animation
+    /// this bar replaces the real taskbar (not a test copy)
     real: bool,
     /// when time.ir last failed (no new try for 10 minutes)
     cal_fail: Option<std::time::Instant>,
@@ -958,7 +958,7 @@ impl App {
             // the blur behind the glass takes the plate's own shape (after the present, so both go together)
             if let Some(g) = isl.surf.glass.as_mut() {
                 let shape = plates.get(k).copied().flatten().filter(|_| blur).map(|(r, rad)| (R::new(r.x - win.x, r.y - win.y, r.w, r.h), rad));
-                if g.set(shape, 1.0) {
+                if g.set(shape, crate::theme::blur_k(self.m.cfg.transp)) {
                     g.commit();
                 }
             }
@@ -1907,7 +1907,7 @@ impl App {
                     None => (r, rad),
                 }
             });
-            if g.set(shape, glass_op) {
+            if g.set(shape, glass_op * crate::theme::blur_k(self.m.cfg.transp)) {
                 g.commit();
             }
         }
@@ -3880,8 +3880,8 @@ impl App {
             }
             34 => {
                 c.genie = !c.genie;
-                let (on, real) = (c.genie, self.real);
-                self.genie.enable(on, real);
+                let on = c.genie;
+                self.genie.enable(on);
             }
             7 => {
                 let on = !rtbcore::aiwall::enabled();
@@ -3956,7 +3956,7 @@ impl App {
 
     /// Motion frame: hover plates gliding, panels opening.
     fn anim_frame(&mut self) -> bool {
-        let mut moving = self.genie.frame();
+        let mut moving = false;
         // each bar is drawn at most once per frame (it used to be drawn up to four times: once per reason)
         let mut dirty = vec![false; self.bars.len()];
         if let Some((_, t0)) = &self.m.kb_anim {
@@ -6290,8 +6290,8 @@ pub fn run(target: Option<taskbar::Target>, quit_after: Option<u64>, win_key: bo
         if a.real {
             crate::genie::repair_after_crash();
         }
-        let (on, real) = (a.m.cfg.genie, a.real);
-        a.genie.enable(on, real);
+        let on = a.m.cfg.genie;
+        a.genie.enable(on);
     });
     // Windows' virtual desktops: told at once when one is added, closed, renamed or switched
     rtbcore::vdesk::watch(move || post(WM_VDESK));
@@ -6361,7 +6361,6 @@ pub fn run(target: Option<taskbar::Target>, quit_after: Option<u64>, win_key: bo
     }
     with_app(|a| {
         a.genie.stop();
-        a.genie.restore_system();
         a.close_panel();
         a.destroy_bars();
     });
@@ -6895,13 +6894,17 @@ impl App {
                     // the genie: into the button (as the minimize event would start it), then back out of it
                     let icon = R::new(x, y, r.w, r.h);
                     let into = self.genie.on && self.genie.start(self.test_win, icon, false);
+                    // it runs on its own thread: wait for it to end (at most a second)
                     let t0 = std::time::Instant::now();
-                    let frames_in = (0..20).filter(|_| self.genie.frame()).count();
-                    let per = t0.elapsed().as_secs_f32() * 1000.0 / 20.0;
+                    while self.genie.busy() && t0.elapsed().as_secs_f32() < 1.0 {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    let frames_in = if self.genie.busy() { "did not end" } else { "ended" };
+                    let per = self.genie.last_ms.lock().map(|g| *g).unwrap_or(0.0);
                     self.genie.stop();
                     let out = self.genie.on && self.genie.start(self.test_win, icon, true);
                     self.genie.stop();
-                    genie = format!("; genie into the button {into} ({frames_in} frames, {per:.2} ms each), out {out}");
+                    genie = format!("; genie into the button {into} ({frames_in}, {per:.2} ms a frame on its own thread), out {out}");
                     unsafe {
                         let _ = ShowWindow(HWND(self.test_win as *mut _), SW_RESTORE);
                     }
