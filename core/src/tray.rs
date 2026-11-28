@@ -181,8 +181,19 @@ fn apply(icons: &mut Vec<TrayIcon>, d: &TrayNotifyData) -> bool {
     }
 }
 
-/// Explorer's own tray window (not ours).
+thread_local! {
+    /// Explorer's tray window, found once (checked with IsWindow on every use: Explorer may restart).
+    static EXPLORER: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+}
+
+/// Explorer's own tray window (not ours, and not the tray host of another Rust Taskbar: two hosts would pass
+/// a message to each other for ever).
 fn explorer_tray(me: HWND) -> Option<HWND> {
+    let known = HWND(EXPLORER.get() as *mut _);
+    if !known.is_invalid() && known != me && unsafe { IsWindow(Some(known)).as_bool() } {
+        return Some(known);
+    }
+    EXPLORER.set(0);
     let cls = wide(TRAY_CLASS);
     let mut after: Option<HWND> = None;
     for _ in 0..16 {
@@ -190,7 +201,9 @@ fn explorer_tray(me: HWND) -> Option<HWND> {
         if h != me {
             let mut pid = 0u32;
             unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
-            if pid != std::process::id() {
+            let other_bar = || std::path::Path::new(&process_path(pid)).file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("RustTaskbar.exe"));
+            if pid != std::process::id() && !other_bar() {
+                EXPLORER.set(h.0 as isize);
                 return Some(h);
             }
         }
@@ -199,8 +212,63 @@ fn explorer_tray(me: HWND) -> Option<HWND> {
     None
 }
 
+/// Is this a message for the Windows taskbar itself? Windows and other apps look the taskbar up with
+/// FindWindow("Shell_TrayWnd") each time, so while our host is first in Z order they reach us, not Explorer.
+/// Explorer's touchpad gesture code does it: three fingers down posts 0x579 (show desktop / bring the windows
+/// back) and asks 0x5C6 (is the desktop shown?); "minimize all" tools send WM_COMMAND 419. All of the taskbar's
+/// own messages are WM_COMMAND or WM_USER and above (ManagedShell passes on the same set).
+pub fn for_explorer(m: u32) -> bool {
+    m == WM_COMMAND || m >= WM_USER
+}
+
+/// Hand a taskbar message on to Explorer's tray the way it came: posted stays posted, sent waits for the answer
+/// (with a time limit: a hung Explorer must not hang the bar). None when there is no Explorer tray.
+unsafe fn pass_on(me: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+    unsafe {
+        let ex = explorer_tray(me)?;
+        let how = InSendMessageEx(None);
+        if how & (ISMEX_SEND | ISMEX_CALLBACK) != 0 && how & ISMEX_REPLIED == 0 {
+            let mut r = 0usize;
+            SendMessageTimeoutW(ex, m, wp, lp, SMTO_ABORTIFHUNG, 500, Some(&mut r));
+            return Some(LRESULT(r as isize));
+        }
+        if how & ISMEX_NOTIFY != 0 {
+            let _ = SendNotifyMessageW(ex, m, wp, lp);
+        } else {
+            let _ = PostMessageW(Some(ex), m, wp, lp);
+        }
+        Some(LRESULT(0))
+    }
+}
+
+/// What Explorer keeps on its tray window for its own code (twinui reads them from the window FindWindow gives).
+const TRAY_PROPS: [windows::core::PCWSTR; 4] = [windows::core::w!("TaskbarMonitor"), windows::core::w!("IsAutoHideEnabled"), windows::core::w!("TaskbandHWND"), windows::core::w!("IsExplorerShuttingDown")];
+
+/// Copy those values from Explorer's tray to our window, so code that finds ours reads the same.
+fn copy_props(me: HWND) {
+    let Some(ex) = explorer_tray(me) else { return };
+    for p in TRAY_PROPS {
+        unsafe {
+            let v = GetPropW(ex, p);
+            if v == GetPropW(me, p) {
+                continue;
+            }
+            if v.is_invalid() || v.0.is_null() {
+                let _ = RemovePropW(me, p);
+            } else {
+                let _ = SetPropW(me, p, Some(v));
+            }
+        }
+    }
+}
+
 unsafe extern "system" fn host_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
+        if for_explorer(m) && HOST.with(|x| x.borrow().as_ref().is_some_and(|x| x.forward)) {
+            if let Some(r) = pass_on(h, m, wp, lp) {
+                return r;
+            }
+        }
         if m == WM_COPYDATA && lp.0 != 0 {
             let cds = &*(lp.0 as *const COPYDATASTRUCT);
             let forward = HOST.with(|x| x.borrow().as_ref().is_some_and(|x| x.forward));
@@ -254,15 +322,21 @@ pub fn start(forward_to_explorer: bool, on_change: impl Fn() + 'static) -> Res<i
         // above Explorer's tray in Z order, so FindWindow("Shell_TrayWnd") finds this one first
         let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         HOST.with(|x| *x.borrow_mut() = Some(Host { icons: vec![], forward: forward_to_explorer, hwnd: h, on_change: Box::new(on_change) }));
+        if forward_to_explorer {
+            copy_props(h);
+        }
         Ok(h.0 as isize)
     }
 }
 
 /// Keep our window first (call now and then from the bar; Explorer may raise its own).
 pub fn keep_on_top() {
-    if let Some(h) = HOST.with(|x| x.borrow().as_ref().map(|x| x.hwnd)) {
+    if let Some((h, forward)) = HOST.with(|x| x.borrow().as_ref().map(|x| (x.hwnd, x.forward))) {
         unsafe {
             let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+        if forward {
+            copy_props(h);
         }
     }
 }
@@ -286,6 +360,9 @@ pub fn stop() {
                 if t.icon != 0 {
                     let _ = DestroyIcon(HICON(t.icon as *mut _));
                 }
+            }
+            for p in TRAY_PROPS {
+                let _ = RemovePropW(h.hwnd, p);
             }
             let _ = DestroyWindow(h.hwnd);
         }
@@ -390,6 +467,13 @@ mod tests {
         assert!(!apply(&mut v, &msg(NIM_DELETE, 100, 2, 0, "")));
         assert!(apply(&mut v, &msg(NIM_DELETE, 100, 1, 0, "")));
         assert!(v.is_empty());
+    }
+    #[test]
+    fn taskbar_messages_are_passed_on() {
+        // show desktop from the touchpad gesture, its state query, "minimize all", a registered message
+        assert!(for_explorer(0x579) && for_explorer(0x5C6) && for_explorer(WM_COMMAND) && for_explorer(0xC123));
+        // tray icon data has its own path; plain window messages stay with our window
+        assert!(!for_explorer(WM_COPYDATA) && !for_explorer(WM_CLOSE) && !for_explorer(WM_WINDOWPOSCHANGING) && !for_explorer(WM_SETTINGCHANGE));
     }
     #[test]
     fn parse_rejects_other_data() {
