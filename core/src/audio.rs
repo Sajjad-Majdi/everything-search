@@ -9,7 +9,7 @@ use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::StructuredStorage::*;
 use windows::Win32::System::Com::*;
-use windows::core::{GUID, HRESULT, IUnknown, IUnknown_Vtbl, PCWSTR};
+use windows::core::{GUID, HRESULT, IUnknown, IUnknown_Vtbl, Interface, PCWSTR};
 
 fn enumerator() -> Res<IMMDeviceEnumerator> {
     unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.map_err(|e| e.message())
@@ -138,4 +138,248 @@ pub fn probe() -> Value {
         "volume": v.as_ref().map(|v| json!({"level": v.level, "muted": v.muted, "device": v.device})).unwrap_or_else(|e| json!({"error": e})),
         "outputs": outputs().map(|d| d.iter().map(|d| json!({"id": d.id, "name": d.name, "default": d.default})).collect::<Vec<_>>()).unwrap_or_default(),
     })
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Input devices (microphones), same shape as the output functions above.
+
+fn list_devices(flow: EDataFlow) -> Res<Vec<Device>> {
+    unsafe {
+        let en = enumerator()?;
+        let def_id = en.GetDefaultAudioEndpoint(flow, eMultimedia).ok().and_then(|d| d.GetId().ok()).map(take_pwstr).unwrap_or_default();
+        let col = en.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE).map_err(|e| e.message())?;
+        let n = col.GetCount().map_err(|e| e.message())?;
+        let mut out = vec![];
+        for i in 0..n {
+            let Ok(d) = col.Item(i) else { continue };
+            let id = d.GetId().map(take_pwstr).unwrap_or_default();
+            out.push(Device { default: id == def_id, name: friendly_name(&d), id });
+        }
+        Ok(out)
+    }
+}
+
+/// Active input devices (microphones).
+pub fn inputs() -> Res<Vec<Device>> {
+    list_devices(eCapture)
+}
+
+/// Make `id` the default input for every role. Apply path not exercised by tests.
+pub fn set_default_input(id: &str, mode: Mode) -> Res<Value> {
+    let devs = inputs()?;
+    let d = devs.iter().find(|d| d.id == id || d.name.eq_ignore_ascii_case(id)).ok_or("no such input device")?;
+    if mode == Mode::DryRun {
+        return Ok(json!({"dry_run": true, "would": format!("make {} the default input", d.name)}));
+    }
+    unsafe {
+        let pc: IPolicyConfig = CoCreateInstance(&CLSID_POLICY_CONFIG, None, CLSCTX_ALL).map_err(|e| e.message())?;
+        let w = wide(&d.id);
+        for role in [eConsole.0, eMultimedia.0, eCommunications.0] {
+            pc.SetDefaultEndpoint(PCWSTR(w.as_ptr()), role).ok().map_err(|e| e.message())?;
+        }
+    }
+    Ok(json!({"default_input": d.name}))
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Volume mixer: one entry per process that has an audio session on the default output.
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Session {
+    /// 0 for the "System sounds" session
+    pub pid: u32,
+    pub name: String,
+    /// full path of the process image (empty when Windows hides it); use it for the icon
+    pub exe: String,
+    /// 0..=100
+    pub volume: u32,
+    pub muted: bool,
+}
+
+struct RawSession {
+    pid: u32,
+    system: bool,
+    display: String,
+    vol: ISimpleAudioVolume,
+}
+
+/// Live, non-expired sessions of the default output. System sounds comes with pid 0.
+fn raw_sessions() -> Res<Vec<RawSession>> {
+    unsafe {
+        let mgr: IAudioSessionManager2 = default_render()?.Activate(CLSCTX_ALL, None).map_err(|e| e.message())?;
+        let en = mgr.GetSessionEnumerator().map_err(|e| e.message())?;
+        let n = en.GetCount().map_err(|e| e.message())?;
+        let mut out = vec![];
+        for i in 0..n {
+            let Ok(ctl) = en.GetSession(i) else { continue };
+            if ctl.GetState().map(|s| s == AudioSessionStateExpired).unwrap_or(false) {
+                continue;
+            }
+            let Ok(c2) = ctl.cast::<IAudioSessionControl2>() else { continue };
+            let Ok(vol) = ctl.cast::<ISimpleAudioVolume>() else { continue };
+            // IsSystemSoundsSession returns S_OK (true) or S_FALSE (false); the crate calls both "ok"
+            let system = c2.IsSystemSoundsSession() == windows::Win32::Foundation::S_OK;
+            let pid = if system { 0 } else { c2.GetProcessId().unwrap_or(0) };
+            if pid == 0 && !system {
+                continue;
+            }
+            let display = ctl.GetDisplayName().map(take_pwstr).unwrap_or_default();
+            out.push(RawSession { pid, system, display, vol });
+        }
+        Ok(out)
+    }
+}
+
+/// "@%SystemRoot%\...,-123" style resource strings to text.
+fn resolve_indirect(s: &str) -> String {
+    if !s.starts_with('@') {
+        return s.to_string();
+    }
+    let w = wide(s);
+    let mut buf = [0u16; 260];
+    let ok = unsafe { windows::Win32::UI::Shell::SHLoadIndirectString(PCWSTR(w.as_ptr()), &mut buf, None) }.is_ok();
+    if ok { from_wide(&buf) } else { String::new() }
+}
+
+/// FileDescription of an exe ("Google Chrome"), when the file has one.
+fn file_description(path: &str) -> Option<String> {
+    use windows::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
+    unsafe {
+        let w = wide(path);
+        let size = GetFileVersionInfoSizeW(PCWSTR(w.as_ptr()), None);
+        if size == 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; size as usize];
+        GetFileVersionInfoW(PCWSTR(w.as_ptr()), None, size, buf.as_mut_ptr() as *mut _).ok()?;
+        let mut langs: Vec<(u16, u16)> = vec![];
+        let tr = wide("\\VarFileInfo\\Translation");
+        let mut p: *mut core::ffi::c_void = std::ptr::null_mut();
+        let mut len = 0u32;
+        if VerQueryValueW(buf.as_ptr() as *const _, PCWSTR(tr.as_ptr()), &mut p, &mut len).as_bool() && len >= 4 && !p.is_null() {
+            let q = p as *const u16;
+            for i in 0..(len / 4) as usize {
+                langs.push((*q.add(i * 2), *q.add(i * 2 + 1)));
+            }
+        }
+        langs.push((0x0409, 0x04b0));
+        langs.push((0x0409, 0x04e4));
+        for (lang, cp) in langs {
+            let key = wide(&format!("\\StringFileInfo\\{lang:04x}{cp:04x}\\FileDescription"));
+            let mut vp: *mut core::ffi::c_void = std::ptr::null_mut();
+            let mut vl = 0u32;
+            if VerQueryValueW(buf.as_ptr() as *const _, PCWSTR(key.as_ptr()), &mut vp, &mut vl).as_bool() && vl > 1 && !vp.is_null() {
+                let sl = std::slice::from_raw_parts(vp as *const u16, vl as usize);
+                let s = from_wide(sl).trim().to_string();
+                if !s.is_empty() {
+                    return Some(s);
+                }
+            }
+        }
+        None
+    }
+}
+
+fn exe_stem(path: &str) -> String {
+    std::path::Path::new(path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// Mixer rows, one per process (sessions of the same pid are merged: loudest volume, muted only when all are).
+pub fn sessions() -> Res<Vec<Session>> {
+    let mut out: Vec<Session> = vec![];
+    let mut muted_n: Vec<u32> = vec![];
+    let mut total_n: Vec<u32> = vec![];
+    for r in raw_sessions()? {
+        let level = unsafe { r.vol.GetMasterVolume() }.map(|v| (v * 100.0).round() as u32).unwrap_or(100);
+        let muted = unsafe { r.vol.GetMute() }.map(|m| m.as_bool()).unwrap_or(false);
+        if let Some(i) = out.iter().position(|s| s.pid == r.pid) {
+            out[i].volume = out[i].volume.max(level);
+            total_n[i] += 1;
+            muted_n[i] += muted as u32;
+            continue;
+        }
+        let exe = if r.system { String::new() } else { process_path(r.pid) };
+        let name = if r.system {
+            "System sounds".to_string()
+        } else {
+            let d = resolve_indirect(&r.display);
+            if !d.trim().is_empty() {
+                d
+            } else if let Some(fd) = file_description(&exe) {
+                fd
+            } else if !exe.is_empty() {
+                exe_stem(&exe)
+            } else {
+                format!("Process {}", r.pid)
+            }
+        };
+        out.push(Session { pid: r.pid, name, exe, volume: level, muted: false });
+        muted_n.push(muted as u32);
+        total_n.push(1);
+    }
+    for (i, s) in out.iter_mut().enumerate() {
+        s.muted = muted_n[i] == total_n[i];
+    }
+    Ok(out)
+}
+
+fn session_of(s: &[Session], pid: u32) -> Res<&Session> {
+    s.iter().find(|x| x.pid == pid).ok_or_else(|| "no audio session for this process".to_string())
+}
+
+/// Set the volume (0..=100) of every session of a process.
+pub fn set_session_volume(pid: u32, level: u32, mode: Mode) -> Res<Value> {
+    let level = level.min(100);
+    let all = sessions()?;
+    let s = session_of(&all, pid)?;
+    if mode == Mode::DryRun {
+        return Ok(json!({"dry_run": true, "would": format!("set volume of {} from {} to {level}", s.name, s.volume)}));
+    }
+    for r in raw_sessions()?.into_iter().filter(|r| r.pid == pid) {
+        unsafe { r.vol.SetMasterVolume(level as f32 / 100.0, std::ptr::null()) }.map_err(|e| e.message())?;
+    }
+    Ok(json!({"pid": pid, "volume": level}))
+}
+
+/// Mute or unmute every session of a process.
+pub fn set_session_mute(pid: u32, mute: bool, mode: Mode) -> Res<Value> {
+    let all = sessions()?;
+    let s = session_of(&all, pid)?;
+    if mode == Mode::DryRun {
+        return Ok(json!({"dry_run": true, "would": format!("{} {}", if mute { "mute" } else { "unmute" }, s.name), "now_muted": s.muted}));
+    }
+    for r in raw_sessions()?.into_iter().filter(|r| r.pid == pid) {
+        unsafe { r.vol.SetMute(mute, std::ptr::null()) }.map_err(|e| e.message())?;
+    }
+    Ok(json!({"pid": pid, "muted": mute}))
+}
+
+#[cfg(test)]
+mod tests_mixer {
+    use super::*;
+
+    #[test]
+    fn inputs_and_sessions_read_only() {
+        let _c = Com::init();
+        let ins = inputs().unwrap();
+        println!("INPUTS {ins:#?}");
+        let ss = sessions().unwrap();
+        println!("SESSIONS {ss:#?}");
+        if let Some(d) = ins.first() {
+            let r = set_default_input(&d.id, Mode::DryRun).unwrap();
+            assert!(r["dry_run"].as_bool().unwrap());
+        }
+        assert!(set_default_input("no-such-mic", Mode::DryRun).is_err());
+        for s in &ss {
+            assert!(s.volume <= 100);
+            assert!(!s.name.is_empty());
+            let r = set_session_volume(s.pid, 50, Mode::DryRun).unwrap();
+            assert!(r["dry_run"].as_bool().unwrap());
+            let r = set_session_mute(s.pid, !s.muted, Mode::DryRun).unwrap();
+            assert!(r["dry_run"].as_bool().unwrap());
+            println!("DRY {r}");
+        }
+        assert!(set_session_volume(u32::MAX, 10, Mode::DryRun).is_err());
+        assert!(set_session_mute(u32::MAX, true, Mode::DryRun).is_err());
+    }
 }

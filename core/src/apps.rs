@@ -107,6 +107,177 @@ pub fn launch(id: &str, dry: bool) -> Res<String> {
     if r.0 as isize > 32 { Ok(format!("opened {target}")) } else { Err(format!("could not open {target}")) }
 }
 
+/// The target path of a shell link (.lnk), e.g. a Recent-folder entry. Call with COM initialised.
+pub fn lnk_target(lnk: &str) -> Option<String> {
+    use windows::Win32::System::Com::*;
+    unsafe {
+        let sl: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        let pf: IPersistFile = windows::core::Interface::cast(&sl).ok()?;
+        let w = wide(lnk);
+        pf.Load(PCWSTR(w.as_ptr()), STGM_READ).ok()?;
+        let mut buf = [0u16; 1024];
+        sl.GetPath(&mut buf, std::ptr::null_mut(), 0).ok()?;
+        let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let s = String::from_utf16_lossy(&buf[..n]);
+        if s.is_empty() { None } else { Some(s) }
+    }
+}
+
+/// The folder that holds an app's program (desktop apps), for "Open file location".
+pub fn app_folder(a: &App) -> Option<String> {
+    let p = if a.path.is_empty() { None } else { Some(a.path.clone()) }?;
+    std::path::Path::new(&p).parent().map(|x| x.to_string_lossy().into_owned())
+}
+
+/// An app's jump list "Recent" items (what Windows shows on a taskbar button's right-click): (name, path), newest
+/// first. `id`: the app's AppUserModelID (its AppsFolder id). Apps without one have none here.
+pub fn recent_items(id: &str, n: u32) -> Vec<(String, String)> {
+    use windows::Win32::System::Com::*;
+    use windows::Win32::UI::Shell::Common::IObjectArray;
+    let mut out = vec![];
+    if id.is_empty() || id.contains('\\') {
+        return out;
+    }
+    unsafe {
+        let Ok(adl) = CoCreateInstance::<_, IApplicationDocumentLists>(&ApplicationDocumentLists, None, CLSCTX_INPROC_SERVER) else { return out };
+        let w = wide(id);
+        if adl.SetAppID(PCWSTR(w.as_ptr())).is_err() {
+            return out;
+        }
+        let Ok(arr) = adl.GetList::<IObjectArray>(ADLT_RECENT, n) else { return out };
+        let count = arr.GetCount().unwrap_or(0);
+        for i in 0..count {
+            let Ok(item) = arr.GetAt::<IShellItem>(i) else { continue };
+            let name = item.GetDisplayName(SIGDN_NORMALDISPLAY).map(|p| { let s = p.to_string().unwrap_or_default(); CoTaskMemFree(Some(p.0 as _)); s }).unwrap_or_default();
+            let path = item.GetDisplayName(SIGDN_FILESYSPATH).map(|p| { let s = p.to_string().unwrap_or_default(); CoTaskMemFree(Some(p.0 as _)); s }).unwrap_or_default();
+            if !path.is_empty() {
+                out.push((name, path));
+            }
+        }
+    }
+    out
+}
+
+/// How Windows uninstalls `app` (what Start's "Uninstall" does): a Store app's package is removed for this user;
+/// a desktop app runs its own uninstaller (found in the Uninstall registry keys); when none is found, the
+/// Installed apps page opens. Returns what was done.
+pub fn uninstall(app: &App, dry: bool) -> Res<String> {
+    if app.packaged {
+        let pfn = app.id.split('!').next().unwrap_or("").to_string();
+        if dry {
+            return Ok(format!("would remove the package {pfn}"));
+        }
+        use windows::Management::Deployment::*;
+        let pm = PackageManager::new().map_err(|e| e.message())?;
+        let pkgs = pm.FindPackagesByUserSecurityIdPackageFamilyName(&windows::core::HSTRING::new(), &windows::core::HSTRING::from(pfn.as_str())).map_err(|e| e.message())?;
+        let full = pkgs.into_iter().next().and_then(|p| p.Id().ok()).and_then(|i| i.FullName().ok()).ok_or("this app's package was not found")?;
+        let r = pm.RemovePackageAsync(&full).map_err(|e| e.message())?.get().map_err(|e| e.message())?;
+        let err = r.ExtendedErrorCode().map(|c| c.0).unwrap_or(0);
+        if err != 0 {
+            return Err(format!("Windows could not remove {} ({err:#x}); some built-in apps cannot be removed", app.name));
+        }
+        return Ok(format!("removed {}", app.name));
+    }
+    let cmd = uninstall_command(app);
+    if dry {
+        return Ok(match &cmd {
+            Some(c) => format!("would run {c}"),
+            None => "would open Installed apps".into(),
+        });
+    }
+    match cmd {
+        Some(c) => {
+            // "exe" args, or a bare command line (MsiExec.exe /X{...})
+            let (exe, args) = split_command(&c);
+            let (we, wa) = (wide(&exe), wide(&args));
+            let r = unsafe { ShellExecuteW(None, windows::core::w!("open"), PCWSTR(we.as_ptr()), PCWSTR(wa.as_ptr()), PCWSTR::null(), windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL) };
+            if r.0 as isize > 32 { Ok(format!("started {}'s uninstaller", app.name)) } else { Err(format!("could not start {}'s uninstaller", app.name)) }
+        }
+        None => {
+            let u = wide("ms-settings:appsfeatures");
+            unsafe { ShellExecuteW(None, windows::core::w!("open"), PCWSTR(u.as_ptr()), PCWSTR::null(), PCWSTR::null(), windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL) };
+            Ok("opened Installed apps".into())
+        }
+    }
+}
+
+/// The uninstaller of a desktop app: the Uninstall key whose install folder holds the exe, whose icon is the exe,
+/// or (last) whose name matches.
+pub fn uninstall_command(app: &App) -> Option<String> {
+    use windows::Win32::System::Registry::*;
+    let exe = app.path.to_lowercase();
+    let dir = std::path::Path::new(&exe).parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+    let name = app.name.to_lowercase();
+    let mut by_name = None;
+    let roots = [(HKEY_CURRENT_USER, KEY_READ), (HKEY_LOCAL_MACHINE, KEY_READ | KEY_WOW64_64KEY), (HKEY_LOCAL_MACHINE, KEY_READ | KEY_WOW64_32KEY)];
+    for (root, access) in roots {
+        let base = wide(r"Software\Microsoft\Windows\CurrentVersion\Uninstall");
+        let mut hk = HKEY::default();
+        if unsafe { RegOpenKeyExW(root, PCWSTR(base.as_ptr()), Some(0), access, &mut hk) }.is_err() {
+            continue;
+        }
+        let mut i = 0u32;
+        loop {
+            let mut buf = [0u16; 256];
+            let mut len = buf.len() as u32;
+            if unsafe { RegEnumKeyExW(hk, i, Some(windows::core::PWSTR(buf.as_mut_ptr())), &mut len, None, None, None, None) }.is_err() {
+                break;
+            }
+            i += 1;
+            let sub = String::from_utf16_lossy(&buf[..len as usize]);
+            let get = |v: &str| -> String {
+                let (k, n) = (wide(&sub), wide(v));
+                let mut b = vec![0u16; 2048];
+                let mut sz = (b.len() * 2) as u32;
+                let ok = unsafe { RegGetValueW(hk, PCWSTR(k.as_ptr()), PCWSTR(n.as_ptr()), RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ, None, Some(b.as_mut_ptr() as *mut _), Some(&mut sz)) }.is_ok();
+                if ok { from_wide(&b) } else { String::new() }
+            };
+            let un = get("UninstallString");
+            if un.is_empty() {
+                continue;
+            }
+            let loc = get("InstallLocation").trim_matches('"').trim_end_matches('\\').to_lowercase();
+            let icon = get("DisplayIcon").split(',').next().unwrap_or("").trim_matches('"').to_lowercase();
+            let dn = get("DisplayName").to_lowercase();
+            // a generic folder ("C:\Program Files", "D:") would match every app under it
+            let generic = loc.len() <= 3 || loc.ends_with(r"\program files") || loc.ends_with(r"\program files (x86)") || loc.ends_with(r"\programs") || loc.split('\\').count() < 3;
+            let loc_hit = !loc.is_empty() && (dir == loc || (!generic && dir.starts_with(&format!("{loc}\\"))));
+            let path_hit = !exe.is_empty() && ((!icon.is_empty() && icon == exe) || loc_hit);
+            if path_hit {
+                unsafe {
+                    let _ = RegCloseKey(hk);
+                }
+                return Some(un);
+            }
+            if by_name.is_none() && !dn.is_empty() && dn == name {
+                by_name = Some(un);
+            }
+        }
+        unsafe {
+            let _ = RegCloseKey(hk);
+        }
+    }
+    by_name
+}
+
+/// "C:\x\un.exe" /S  ->  (C:\x\un.exe, /S);  MsiExec.exe /X{..}  ->  (MsiExec.exe, /X{..})
+fn split_command(c: &str) -> (String, String) {
+    let c = c.trim();
+    if let Some(rest) = c.strip_prefix('"') {
+        if let Some(end) = rest.find('"') {
+            return (rest[..end].to_string(), rest[end + 1..].trim().to_string());
+        }
+    }
+    // an unquoted path with spaces: up to ".exe"
+    if let Some(p) = c.to_lowercase().find(".exe") {
+        return (c[..p + 4].to_string(), c[p + 4..].trim().to_string());
+    }
+    match c.split_once(' ') {
+        Some((a, b)) => (a.to_string(), b.to_string()),
+        None => (c.to_string(), String::new()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -123,5 +294,18 @@ mod tests {
         let p = resolve_known_folder("{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\notepad.exe").unwrap();
         assert!(p.to_lowercase().ends_with("\\system32\\notepad.exe"), "{p}");
         assert!(resolve_known_folder("Chrome").is_none());
+    }
+}
+
+#[cfg(test)]
+mod recent_tests {
+    #[test]
+    fn jump_list_recent_reads() {
+        let _c = crate::util::Com::init();
+        // read only: whatever this PC has (may be empty)
+        for id in ["Chrome", "Microsoft.Windows.Explorer", "Microsoft.VisualStudioCode", "Telegram.TelegramDesktop"] {
+            let v = super::recent_items(id, 5);
+            println!("{id}: {v:?}");
+        }
     }
 }

@@ -2,13 +2,19 @@
 //!
 //! Run:      RustTaskbar.exe [--real-taskbar | --fake-taskbar CLASS] [--win-key] [--data DIR]
 //!           Without --real-taskbar the Windows taskbar is left alone (the bar then sits over it).
+//!           [--settings]: open the Settings page (of the running bar, or alone when the bar is off; its on/off
+//!           switch starts the bar with the other arguments). [--run-name NAME]: the autostart value (RustTaskbar).
 //! Shots:    RustTaskbar.exe --shot out.png [--dark|--light] [--scale 1.5] [--size 1920x1080]
 //!           [--panel launcher|quick] [--query TEXT] [--activity NAME=0.3]
 //!           Draws offscreen: no window is made at all.
 #![windows_subsystem = "windows"]
+mod calpage;
 mod gfx;
 mod live;
 mod model;
+mod pages;
+mod qpages;
+mod setpage;
 mod shot;
 mod theme;
 mod ui;
@@ -40,6 +46,9 @@ fn main() {
             query: val("--query").unwrap_or_default(),
             workspaces: val("--workspaces").map(|s| s.split(',').map(|x| x.trim().to_string()).collect()).unwrap_or_default(),
             ws_cur: val("--ws-cur").and_then(|s| s.parse().ok()).unwrap_or(0),
+            scope: val("--scope").and_then(|s| s.parse().ok()).unwrap_or(0),
+            sel: val("--sel").and_then(|s| s.parse().ok()).unwrap_or(0),
+            sets: val("--set").map(|s| s.split(',').filter_map(|kv| kv.split_once('=').map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))).collect()).unwrap_or_default(),
             activity: val("--activity").and_then(|s| s.split_once('=').map(|(n, v)| (n.to_string(), v.parse().unwrap_or(0.3)))),
         };
         let r = shot::run(&o);
@@ -59,8 +68,32 @@ fn main() {
     let quit_after = val("--quit-after").and_then(|s| s.parse::<u64>().ok());
     // Win alone opens the launcher: a low-level keyboard hook, only when asked for
     let win_key = flag("--win-key");
-    if let Err(e) = live::run(target, quit_after, win_key) {
-        rtbcore::taskbar::log(&format!("bar failed: {e}"));
-        std::process::exit(1);
+    // --settings (the Start menu shortcut): the running bar opens its Settings page; with no bar running, only the
+    // Settings page opens, and its on/off switch starts the bar with the other arguments given here
+    let standalone = flag("--settings");
+    let run_name = val("--run-name").unwrap_or_else(|| rtbcore::onoff::DEFAULT_RUN_NAME.to_string());
+    if standalone {
+        use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, PostMessageW};
+        // only the bar of this run name (the test shortcut never opens the real bar's Settings)
+        if let Some(h) = rtbcore::onoff::find_bar(&run_name) {
+            unsafe {
+                let _ = AllowSetForegroundWindow(windows::Win32::UI::WindowsAndMessaging::ASFW_ANY);
+                let _ = PostMessageW(Some(h), live::WM_RTB_SETTINGS, windows::Win32::Foundation::WPARAM(0), windows::Win32::Foundation::LPARAM(0));
+            }
+            return;
+        }
+    }
+    let launch_args: Vec<String> = a.iter().filter(|x| *x != "--settings").cloned().collect();
+    let code = match live::run(target, quit_after, win_key, standalone, (launch_args, run_name)) {
+        Ok(()) => 0,
+        Err(e) => {
+            rtbcore::taskbar::log(&format!("bar failed: {e}"));
+            1
+        }
+    };
+    // everything is saved and the taskbar restored: end now, without the DLL unload code (a stuck unload kept a
+    // process alive, holding the one-copy lock, on 2026-11-28)
+    unsafe {
+        let _ = windows::Win32::System::Threading::TerminateProcess(windows::Win32::System::Threading::GetCurrentProcess(), code);
     }
 }

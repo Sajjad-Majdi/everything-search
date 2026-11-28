@@ -1,0 +1,17 @@
+# Rust Taskbar AI wallpapers: the free picture maker (Workers AI, FLUX.2 [klein] 4B) on Sajjad's Cloudflare account.
+# Deploy: wrangler deploy   (secret once: wrangler secret put APP_TOKEN)
+name = "rtb-wallpaper"
+main = "worker.js"
+compatibility_date = "2026-10-01"
+workers_dev = true
+
+[ai]
+binding = "AI"
+
+[[durable_objects.bindings]]
+name = "QUOTA"
+class_name = "Quota"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Quota"]

@@ -307,6 +307,50 @@ pub fn lang_mark(lang: u16) -> String {
     }
 }
 
+/// Installed keyboard layouts: (HKL as isize, language id, "Persian (Iran)" style name), in Windows' order.
+pub fn keyboard_layouts() -> Vec<(isize, u16, String)> {
+    use windows::Win32::Globalization::*;
+    use windows::Win32::UI::Input::KeyboardAndMouse::*;
+    let mut v = vec![HKL::default(); 32];
+    let n = unsafe { GetKeyboardLayoutList(Some(&mut v)) } as usize;
+    v[..n.min(32)]
+        .iter()
+        .map(|h| {
+            let lang = (h.0 as usize & 0xFFFF) as u16;
+            let mut name = [0u16; 128];
+            let mut loc = [0u16; 85];
+            let got = unsafe { LCIDToLocaleName(lang as u32, Some(&mut loc), 0) };
+            let display = if got > 0 {
+                let k = unsafe { GetLocaleInfoEx(PCWSTR(loc.as_ptr()), LOCALE_SLOCALIZEDDISPLAYNAME, Some(&mut name)) };
+                if k > 1 { from_wide(&name) } else { String::new() }
+            } else {
+                String::new()
+            };
+            (h.0 as isize, lang, if display.is_empty() { lang_mark(lang) } else { display })
+        })
+        .collect()
+}
+
+/// Switch the input language of window `target` (and its focused child) to layout `hkl`, the way the language
+/// list does it. The window keeps its own layout, as Windows does per app.
+pub fn set_keyboard_layout(target: isize, hkl: isize, mode: Mode) -> Res<Value> {
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    if mode == Mode::DryRun {
+        return dry(format!("switch window {target:#x} to layout {hkl:#x}"));
+    }
+    unsafe {
+        let top = HWND(target as *mut _);
+        let tid = GetWindowThreadProcessId(top, None);
+        let mut gi = GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+        let focus = if tid != 0 && GetGUIThreadInfo(tid, &mut gi).is_ok() && !gi.hwndFocus.is_invalid() { gi.hwndFocus } else { top };
+        let _ = PostMessageW(Some(focus), WM_INPUTLANGCHANGEREQUEST, WPARAM(0), LPARAM(hkl));
+        if focus != top {
+            let _ = PostMessageW(Some(top), WM_INPUTLANGCHANGEREQUEST, WPARAM(0), LPARAM(hkl));
+        }
+    }
+    Ok(json!({"keyboard": lang_mark((hkl as usize & 0xFFFF) as u16)}))
+}
+
 /// Switch the foreground window to the next installed layout (what a click on the mark does).
 pub fn next_keyboard_language(mode: Mode) -> Res<Value> {
     use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -528,6 +572,15 @@ pub fn wifi() -> WifiNow {
             WlanFreeMemory(list as *const _);
         }
         WlanCloseHandle(h, None);
+    }
+    // with Location services off the WLAN query is denied: the connected network comes from the connection
+    // manager then (wlan::state's fallback)
+    if !out.connected && out.interfaces > 0 {
+        if let Some(n) = crate::wlan::state().networks.into_iter().find(|n| n.connected) {
+            out.ssid = n.ssid;
+            out.signal = n.signal;
+            out.connected = true;
+        }
     }
     out
 }
@@ -773,8 +826,134 @@ pub fn set_wallpaper(path: &str, mode: Mode) -> Res<Value> {
         let dw: IDesktopWallpaper = CoCreateInstance(&DesktopWallpaper, None, CLSCTX_ALL).map_err(|e| e.message())?;
         let w = wide(path);
         dw.SetWallpaper(PCWSTR::null(), PCWSTR(w.as_ptr())).map_err(|e| e.message())?;
+        // one picture from now on: a running slideshow stops (Windows' own setting: 0 = picture, 2 = slideshow)
+        let mut ww = w.clone();
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        let _ = SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, Some(ww.as_mut_ptr() as *mut _), SPIF_UPDATEINIFILE | SPIF_SENDCHANGE);
+        let key = wide(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Wallpapers");
+        let mut hk = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(key.as_ptr()), Some(0), KEY_SET_VALUE, &mut hk).is_ok() {
+            let zero = 0u32.to_le_bytes();
+            let name = wide("BackgroundType");
+            let _ = RegSetValueExW(hk, PCWSTR(name.as_ptr()), Some(0), REG_DWORD, Some(&zero));
+            let _ = RegCloseKey(hk);
+        }
     }
     Ok(json!({"wallpaper": path}))
+}
+
+/// The desktop background: the picture now, the last pictures Windows kept, slideshow or one picture, the
+/// slideshow folder and how the picture fits (0 center, 1 tile, 2 stretch, 3 fit, 4 fill, 5 span).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Background {
+    pub current: String,
+    pub history: Vec<String>,
+    pub slideshow: bool,
+    pub folder: String,
+    pub position: u32,
+}
+
+/// Read the background (IDesktopWallpaper + Windows' own picture history). Call with COM initialised.
+pub fn background() -> Background {
+    use windows::Win32::System::Com::*;
+    use windows::Win32::UI::Shell::*;
+    let mut b = Background { position: 4, ..Default::default() };
+    let key = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Wallpapers";
+    for i in 0..5 {
+        if let Some(p) = reg_string(HKEY_CURRENT_USER, key, &format!("BackgroundHistoryPath{i}")) {
+            if std::path::Path::new(&p).is_file() && !b.history.iter().any(|x: &String| x.eq_ignore_ascii_case(&p)) {
+                b.history.push(p);
+            }
+        }
+    }
+    unsafe {
+        let Ok(dw) = CoCreateInstance::<_, IDesktopWallpaper>(&DesktopWallpaper, None, CLSCTX_ALL) else { return b };
+        if let Ok(id) = dw.GetMonitorDevicePathAt(0) {
+            b.current = dw.GetWallpaper(PCWSTR(id.0)).map(take_pwstr).unwrap_or_default();
+            let _ = take_pwstr(id);
+        }
+        b.position = dw.GetPosition().map(|p| p.0 as u32).unwrap_or(4);
+        // the status flag is not always set for a running slideshow; Windows' own setting says it too
+        b.slideshow = dw.GetStatus().is_ok_and(|s| s.0 & DSS_SLIDESHOW.0 != 0) || reg_dword(HKEY_CURRENT_USER, key, "BackgroundType") == Some(2);
+        if let Ok(arr) = dw.GetSlideshow() {
+            if let Ok(item) = arr.GetItemAt(0) {
+                b.folder = item.GetDisplayName(SIGDN_FILESYSPATH).map(take_pwstr).unwrap_or_default();
+            }
+        }
+    }
+    b
+}
+
+/// How the picture fits the screen.
+pub fn set_wallpaper_position(pos: u32, mode: Mode) -> Res<Value> {
+    use windows::Win32::System::Com::*;
+    use windows::Win32::UI::Shell::*;
+    if pos > 5 {
+        return Err("position 0-5".into());
+    }
+    if mode == Mode::DryRun {
+        return dry(format!("set the wallpaper position to {pos}"));
+    }
+    unsafe {
+        let dw: IDesktopWallpaper = CoCreateInstance(&DesktopWallpaper, None, CLSCTX_ALL).map_err(|e| e.message())?;
+        dw.SetPosition(DESKTOP_WALLPAPER_POSITION(pos as i32)).map_err(|e| e.message())?;
+    }
+    Ok(json!({"position": pos}))
+}
+
+/// A slideshow of the pictures in `folder`.
+pub fn set_slideshow(folder: &str, mode: Mode) -> Res<Value> {
+    use windows::Win32::System::Com::*;
+    use windows::Win32::UI::Shell::*;
+    if !std::path::Path::new(folder).is_dir() {
+        return Err("no such folder".into());
+    }
+    if mode == Mode::DryRun {
+        return dry(format!("slideshow of {folder}"));
+    }
+    unsafe {
+        let dw: IDesktopWallpaper = CoCreateInstance(&DesktopWallpaper, None, CLSCTX_ALL).map_err(|e| e.message())?;
+        let w = wide(folder);
+        let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(w.as_ptr()), None).map_err(|e| e.message())?;
+        let arr: IShellItemArray = SHCreateShellItemArrayFromShellItem(&item).map_err(|e| e.message())?;
+        dw.SetSlideshow(&arr).map_err(|e| e.message())?;
+    }
+    Ok(json!({"slideshow": folder}))
+}
+
+/// The slideshow's next picture.
+pub fn next_wallpaper(mode: Mode) -> Res<Value> {
+    use windows::Win32::System::Com::*;
+    use windows::Win32::UI::Shell::*;
+    if mode == Mode::DryRun {
+        return dry("next slideshow picture");
+    }
+    unsafe {
+        let dw: IDesktopWallpaper = CoCreateInstance(&DesktopWallpaper, None, CLSCTX_ALL).map_err(|e| e.message())?;
+        dw.AdvanceSlideshow(PCWSTR::null(), DSD_FORWARD).map_err(|e| e.message())?;
+    }
+    Ok(json!({"next": true}))
+}
+
+/// Windows' own picker for one picture or one folder (blocking: run it on a worker thread with COM).
+pub fn pick_path(folder: bool) -> Option<String> {
+    use windows::Win32::System::Com::*;
+    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+    use windows::Win32::UI::Shell::*;
+    unsafe {
+        let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let opts = d.GetOptions().ok()?;
+        d.SetOptions(opts | FOS_FORCEFILESYSTEM | if folder { FOS_PICKFOLDERS } else { FILEOPENDIALOGOPTIONS(0) }).ok()?;
+        if !folder {
+            let name = wide("Pictures");
+            let spec = wide("*.jpg;*.jpeg;*.png;*.bmp;*.webp;*.jfif");
+            let f = [COMDLG_FILTERSPEC { pszName: PCWSTR(name.as_ptr()), pszSpec: PCWSTR(spec.as_ptr()) }];
+            let _ = d.SetFileTypes(&f);
+        }
+        d.Show(None).ok()?;
+        let item = d.GetResult().ok()?;
+        item.GetDisplayName(SIGDN_FILESYSPATH).ok().map(take_pwstr)
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -915,5 +1094,16 @@ mod tests {
         assert!(power_action("shutdown", Mode::DryRun).unwrap()["dry_run"].as_bool().unwrap());
         assert!(set_vpn("windscribe", true, Mode::Apply).unwrap()["blocked"].as_bool().unwrap()); // never acts
         assert_eq!((dark_mode(), proxy().enabled, crate::audio::volume().ok().map(|v| (v.level, v.muted))), before);
+    }
+}
+
+#[cfg(test)]
+mod background_tests {
+    #[test]
+    fn background_reads() {
+        let _c = crate::util::Com::init();
+        let b = super::background();
+        println!("BG {b:?}");
+        assert!(b.position <= 5);
     }
 }

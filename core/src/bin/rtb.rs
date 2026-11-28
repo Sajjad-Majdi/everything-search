@@ -69,7 +69,7 @@ impl Args {
 }
 
 /// Options that take a value; their values are not positional arguments.
-const VALUED: &[&str] = &["--data", "--desktop", "--watch", "--file", "--fake", "--poll-ms", "--seconds", "--size", "--out", "--hwnd", "--app", "--max", "--pipe", "--detail", "--log", "--error"];
+const VALUED: &[&str] = &["--data", "--desktop", "--watch", "--file", "--fake", "--poll-ms", "--seconds", "--size", "--out", "--hwnd", "--app", "--max", "--pipe", "--detail", "--log", "--error", "--run-name"];
 
 fn parse() -> Args {
     let all: Vec<String> = std::env::args().skip(1).collect();
@@ -144,14 +144,39 @@ fn main() {
                 None => print(&json!(out)),
             }
         }
+        ["occasions"] => {
+            // time.ir's occasions: --refresh fetches the page again; prints today's month from the cache
+            let refreshed = if a.flag("--refresh") { Some(timeir::refresh()) } else { None };
+            let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+            let (jy, jm, _) = datetime::to_jalali(t.wYear as i64, t.wMonth as i64, t.wDay as i64).unwrap_or((0, 1, 1));
+            let list: Vec<Value> = timeir::month(jy, jm).unwrap_or_default().iter().map(|e| json!({"day": e.jd, "title": e.title, "holiday": e.holiday})).collect();
+            print(&json!({"refresh": refreshed.map(|r| match r { Ok(n) => json!({"events": n}), Err(e) => json!({"error": e}) }), "month": format!("{jy}-{jm:02}"), "events": list}));
+        }
         ["quit"] => {
-            // ask a running bar to quit cleanly (it restores the Windows taskbar on the way out)
+            // ask a running bar to quit cleanly (it restores the Windows taskbar on the way out); only the bar of this
+            // run name (default the real one): the test setup passes --run-name RustTaskbarTest and never reaches
+            // the real bar
             use windows::Win32::UI::WindowsAndMessaging::*;
-            let cls = util::wide("RustTaskbarMain");
-            match unsafe { FindWindowW(windows::core::PCWSTR(cls.as_ptr()), windows::core::PCWSTR::null()) } {
-                Ok(h) if !h.is_invalid() => {
+            let name = a.val("--run-name").unwrap_or_else(|| onoff::DEFAULT_RUN_NAME.to_string());
+            match onoff::find_bar(&name) {
+                Some(h) => {
                     let _ = unsafe { PostMessageW(Some(h), WM_APP + 20, windows::Win32::Foundation::WPARAM(0), windows::Win32::Foundation::LPARAM(0)) };
-                    print(&json!({"quit": "sent"}));
+                    // --wait: until the bar is gone (it restores the taskbar first), at most 15 s (installer, uninstaller)
+                    if a.flag("--wait") {
+                        let t0 = std::time::Instant::now();
+                        let gone = loop {
+                            if onoff::find_bar(&name) != Some(h) {
+                                break true;
+                            }
+                            if t0.elapsed().as_secs() >= 15 {
+                                break false;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(100));
+                        };
+                        print(&json!({"quit": if gone { "done" } else { "timeout" }, "ms": t0.elapsed().as_millis() as u64}));
+                    } else {
+                        print(&json!({"quit": "sent"}));
+                    }
                 }
                 _ => print(&json!({"quit": "no bar running"})),
             }
@@ -192,6 +217,16 @@ fn main() {
             }
         }
         ["clock"] => print(&datetime::now().json()),
+        // makes the picture only (Pictures\AI wallpapers); never sets it. Without --apply: what would be asked
+        ["ai-wallpaper", rest @ ..] => {
+            let (w, h) = a.val("--size").and_then(|s| s.split_once('x').map(|(x, y)| (x.parse().unwrap_or(1920), y.parse().unwrap_or(1080)))).unwrap_or((1920, 1080));
+            let _c = rtbcore::util::Com::init();
+            let t0 = std::time::Instant::now();
+            match rtbcore::aiwall::generate(&rest.join(" "), w, h, !a.flag("--apply")) {
+                Ok(p) => print(&json!({"result": p, "seconds": t0.elapsed().as_secs_f64(), "maker": if rtbcore::aiwall::use_gemini() { "gemini" } else { "free" }})),
+                Err(e) => fail(e),
+            }
+        }
         ["fullscreen"] => print(&fullscreen::probe()),
         ["run-hidden", secs, ..] => {
             // everything after SECS, options included, is the command line

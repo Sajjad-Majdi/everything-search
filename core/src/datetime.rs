@@ -141,6 +141,10 @@ pub struct ClockText {
     pub gregorian_long: String,
     /// "1405/09/06"
     pub jalali_numeric: String,
+    /// "۱۴:۳۲": the bar's clock, 24-hour (Sajjad 2026-11-28: no AM/PM)
+    pub time24_fa: String,
+    /// "۱۴۰۵/۰۹/۰۶": the bar's date, year/month/day as numbers
+    pub jalali_short: String,
 }
 
 /// All clock strings for a local date and time.
@@ -158,6 +162,8 @@ pub fn clock_text(gy: i64, gm: i64, gd: i64, h: u32, mi: u32) -> ClockText {
         jalali_long: format!("{} {jalali}", FA_WEEKDAYS[wd]),
         gregorian_long: format!("{}, {gregorian}", EN_WEEKDAYS[wd]),
         jalali_numeric: format!("{jy}/{jm:02}/{jd:02}"),
+        time24_fa: to_persian_digits(&format!("{h:02}:{mi:02}")),
+        jalali_short: to_persian_digits(&format!("{jy}/{jm:02}/{jd:02}")),
         time,
         jalali,
         gregorian,
@@ -225,6 +231,7 @@ mod tests {
         assert_eq!(c.ampm_fa, "ب.ظ");
         assert_eq!(c.jalali, "۶ آذر ۱۴۰۵");
         assert_eq!(c.jalali_long, "جمعه ۶ آذر ۱۴۰۵");
+        assert_eq!(c.jalali_short, "۱۴۰۵/۰۹/۰۶");
         assert_eq!(c.gregorian, "Nov 27, 2026");
         assert_eq!(c.gregorian_long, "Fri, Nov 27, 2026");
         assert_eq!(c.jalali_numeric, "1405/09/06");

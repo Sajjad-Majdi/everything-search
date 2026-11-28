@@ -102,6 +102,37 @@ pub fn file_icon(path: &str, size: u32) -> Option<Image> {
     shell_icon(path, size)
 }
 
+/// A picture file scaled to cover `w` x `h` (cropped to the middle), as straight BGRA: wallpaper thumbnails.
+/// Decoding a 4K picture takes ~50 ms: call it on a worker, with COM initialised.
+pub fn picture_thumb(path: &str, w: u32, h: u32) -> Option<Image> {
+    use windows::Win32::Graphics::Imaging::*;
+    use windows::Win32::System::Com::*;
+    unsafe {
+        let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let wp = wide(path);
+        let dec = f.CreateDecoderFromFilename(PCWSTR(wp.as_ptr()), None, windows::Win32::Foundation::GENERIC_READ, WICDecodeMetadataCacheOnDemand).ok()?;
+        let frame = dec.GetFrame(0).ok()?;
+        let (mut sw, mut sh) = (0u32, 0u32);
+        frame.GetSize(&mut sw, &mut sh).ok()?;
+        if sw == 0 || sh == 0 {
+            return None;
+        }
+        // cover: scale so both sides reach the box, then crop the middle
+        let k = (w as f64 / sw as f64).max(h as f64 / sh as f64);
+        let (tw, th) = (((sw as f64 * k).round() as u32).max(w), ((sh as f64 * k).round() as u32).max(h));
+        let sc = f.CreateBitmapScaler().ok()?;
+        sc.Initialize(&frame, tw, th, WICBitmapInterpolationModeFant).ok()?;
+        let clip = f.CreateBitmapClipper().ok()?;
+        let rect = WICRect { X: ((tw - w) / 2) as i32, Y: ((th - h) / 2) as i32, Width: w as i32, Height: h as i32 };
+        clip.Initialize(&sc, &rect).ok()?;
+        let conv = f.CreateFormatConverter().ok()?;
+        conv.Initialize(&clip, &GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeMedianCut).ok()?;
+        let mut px = vec![0u8; (w * h * 4) as usize];
+        conv.CopyPixels(std::ptr::null(), w * 4, &mut px).ok()?;
+        Some(Image { w, h, px })
+    }
+}
+
 /// A 32-bit HBITMAP from the shell (premultiplied alpha) to straight BGRA.
 pub fn hbitmap_to_image(bmp: HBITMAP) -> Option<Image> {
     unsafe {

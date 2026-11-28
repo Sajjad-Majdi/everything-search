@@ -75,16 +75,32 @@ impl Workspaces {
         if self.list.len() <= 1 || i >= self.list.len() {
             return vec![];
         }
+        let was_cur = i == self.cur;
         let gone = self.list.remove(i);
         if self.cur > i || self.cur >= self.list.len() {
             self.cur = self.cur.saturating_sub(1);
         }
         let c = self.cur;
+        // deleting the current one makes another current: its own (hidden) windows come back too
+        let mut show = gone.wins.clone();
+        if was_cur {
+            show.extend(self.list[c].wins.iter().copied());
+        }
         self.list[c].wins.extend(gone.wins.iter().copied());
-        gone.wins
+        show
     }
 
     /// Every window of the workspaces that are not shown.
+    /// Every window joins the current workspace (leaving workspaces for Windows' desktops or nothing).
+    pub fn merge_all(&mut self) {
+        let all: Vec<isize> = self.list.iter().flat_map(|w| w.wins.iter().copied()).collect();
+        for w in &mut self.list {
+            w.wins.clear();
+        }
+        let c = self.cur;
+        self.list[c].wins = all;
+    }
+
     pub fn hidden(&self) -> Vec<isize> {
         self.list.iter().enumerate().filter(|(i, _)| *i != self.cur).flat_map(|(_, w)| w.wins.iter().copied()).collect()
     }
@@ -93,6 +109,20 @@ impl Workspaces {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn delete_current_shows_the_new_current() {
+        let mut w = Workspaces::new(&["Main".into()]);
+        w.sync(&[1, 2], |_| true);
+        let b = w.add();
+        let _ = w.switch(b);
+        w.sync(&[3, 4], |_| true);
+        let show = w.remove(b);
+        assert_eq!(w.cur, 0);
+        let mut show = show;
+        show.sort();
+        assert_eq!(show, vec![1, 2, 3, 4]);
+        assert!(w.hidden().is_empty());
+    }
     #[test]
     fn switch_hides_and_shows() {
         let mut w = Workspaces::new(&["Main".into()]);

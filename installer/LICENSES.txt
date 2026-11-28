@@ -1,0 +1,13 @@
+Rust Taskbar
+Copyright (c) 2026 Sajjad Majdi. All rights reserved.
+
+Third-party parts
+
+Vazirmatn font (built into RustTaskbar.exe for Persian text)
+  Copyright 2015 The Vazirmatn Project Authors (https://github.com/rastikerdar/vazirmatn)
+  Licensed under the SIL Open Font License, Version 1.1 (https://openfontlicense.org).
+
+Everything (voidtools), installed by the setup only when it is missing
+  Copyright (c) 2022 David Carpenter. MIT License (https://www.voidtools.com/License.txt).
+
+Rust crates: windows, windows-core, windows-numerics, serde_json (MIT or Apache-2.0).

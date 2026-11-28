@@ -19,22 +19,44 @@ pub struct Config {
     pub theme: ThemeMode,
     /// None = Windows' accent colour
     pub accent: Option<u32>,
+    /// the live meter, each part on its own switch (Sajjad 2026-11-28): internet speed, CPU, memory, GPU
     pub meter: bool,
+    pub meter_cpu: bool,
+    pub meter_ram: bool,
     pub meter_gpu: bool,
     /// launcher in the middle of the screen (default) or rising from the bar
     pub launcher_center: bool,
     /// status island bottom-right (default) or top-right (macOS style)
     pub status_top: bool,
     pub pins: Vec<String>,
-    /// backdrop blur behind the glass (off = thicker tint)
+    /// the bar's pins were set once (empty on purpose stays empty; only a first run gets the default pins)
+    pub pins_set: bool,
+    /// backdrop blur behind the glass: on when `transp` > 0 (kept in step with it)
     pub blur: bool,
+    /// Transparency, 0..100 % (slider): 0 is solid (no blur behind), 100 the clearest glass
+    pub transp: u8,
+    /// Colour strength, 0..100 % (slider): how much the accent colours the glass (0 is grey)
+    pub strength: u8,
+    /// the left island: 0 workspaces, 1 Windows' virtual desktops, 2 nothing
+    pub left: u8,
+    /// the status island folds to the clock and opens when the pointer comes
+    pub status_fold: bool,
+    /// app icons grow under the pointer (like the macOS Dock)
+    pub magnify: bool,
     /// workspace names, in order
     pub workspaces: Vec<String>,
+    /// apps pinned to the Start page (None until first set: then a default set is picked)
+    pub start_pins: Option<Vec<String>>,
+    /// folders on the Start page: (name, app ids); a folder sits in `start_pins` as "folder:<name>"
+    pub start_folders: Vec<(String, Vec<String>)>,
+    /// the way back to DWM's own acrylic (blur over the whole window rectangle, square corners): only set by
+    /// hand in bar.json ("old_glass": true) should the backdrop visual ever fail on a PC
+    pub old_glass: bool,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { theme: ThemeMode::Auto, accent: None, meter: true, meter_gpu: false, launcher_center: true, status_top: false, pins: vec![], blur: true, workspaces: vec!["Main".into()] }
+        Config { theme: ThemeMode::Auto, accent: None, meter: true, meter_cpu: false, meter_ram: false, meter_gpu: false, launcher_center: true, status_top: false, pins: vec![], pins_set: false, blur: true, transp: 70, strength: 50, left: 0, status_fold: false, magnify: true, workspaces: vec!["Main".into()], start_pins: None, start_folders: vec![], old_glass: false }
     }
 }
 
@@ -55,13 +77,40 @@ impl Config {
             },
             accent: v["accent"].as_str().and_then(|s| u32::from_str_radix(s.trim_start_matches('#'), 16).ok()),
             meter: v["meter"].as_bool().unwrap_or(d.meter),
+            // before 0.4.4 one switch showed network, CPU and memory together
+            meter_cpu: v["meter_cpu"].as_bool().or(v["meter"].as_bool()).unwrap_or(d.meter_cpu),
+            meter_ram: v["meter_ram"].as_bool().or(v["meter"].as_bool()).unwrap_or(d.meter_ram),
             meter_gpu: v["meter_gpu"].as_bool().unwrap_or(d.meter_gpu),
             launcher_center: v["launcher"].as_str() != Some("bottom"),
             status_top: v["status"].as_str() == Some("top-right"),
             pins: v["pins"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default(),
-            blur: v["blur"].as_bool().unwrap_or(true),
+            pins_set: v["pins"].is_array(),
+            blur: true,
+            // older files had only "blur": off there is Transparency Off
+            // 0.4.2 test builds saved steps (transparency 0..3, colour_strength 0..2): they become percentages
+            transp: v["transparency_pct"]
+                .as_u64()
+                .map(|x| x.min(100) as u8)
+                .or_else(|| v["transparency"].as_u64().map(|x| [0u8, 33, 66, 100][x.min(3) as usize]))
+                .unwrap_or(if v["blur"].as_bool() == Some(false) { 0 } else { d.transp }),
+            strength: v["colour_strength_pct"].as_u64().map(|x| x.min(100) as u8).or_else(|| v["colour_strength"].as_u64().map(|x| [0u8, 50, 100][x.min(2) as usize])).unwrap_or(d.strength),
+            left: match v["left"].as_str() {
+                Some("desktops") => 1,
+                Some("none") => 2,
+                _ => 0,
+            },
+            status_fold: v["status_fold"].as_bool().unwrap_or(d.status_fold),
+            magnify: v["magnify"].as_bool().unwrap_or(d.magnify),
             workspaces: v["workspaces"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_else(|| vec!["Main".into()]),
+            start_pins: v["start_pins"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()),
+            start_folders: v["start_folders"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|f| Some((f["name"].as_str()?.to_string(), f["apps"].as_array()?.iter().filter_map(|x| x.as_str().map(String::from)).collect()))).collect())
+                .unwrap_or_default(),
+            old_glass: v["old_glass"].as_bool().unwrap_or(false),
         };
+        let mut c = c;
+        c.blur = c.transp > 0;
         (c, true)
     }
 
@@ -69,12 +118,150 @@ impl Config {
         let v = json!({
             "theme": match self.theme { ThemeMode::Auto => "auto", ThemeMode::Dark => "dark", ThemeMode::Light => "light" },
             "accent": self.accent.map(|a| format!("#{a:06X}")).unwrap_or_else(|| "windows".into()),
-            "meter": self.meter, "meter_gpu": self.meter_gpu,
+            "meter": self.meter, "meter_cpu": self.meter_cpu, "meter_ram": self.meter_ram, "meter_gpu": self.meter_gpu,
             "launcher": if self.launcher_center { "center" } else { "bottom" },
             "status": if self.status_top { "top-right" } else { "bottom-right" },
-            "pins": self.pins, "blur": self.blur, "workspaces": self.workspaces,
+            "pins": self.pins, "blur": self.transp > 0, "workspaces": self.workspaces,
+            "transparency_pct": self.transp, "colour_strength_pct": self.strength,
+            "left": (["workspaces", "desktops", "none"][self.left.min(2) as usize]),
+            "status_fold": self.status_fold, "magnify": self.magnify,
+            "start_pins": self.start_pins,
+            "start_folders": self.start_folders.iter().map(|(n, a)| json!({"name": n, "apps": a})).collect::<Vec<_>>(),
         });
+        let mut v = v;
+        if self.old_glass {
+            v["old_glass"] = json!(true);
+        }
         let _ = util::write_atomic(&cfg_path(), serde_json::to_string_pretty(&v).unwrap_or_default().as_bytes());
+    }
+}
+
+/// The label of a virtual desktop on the bar: its number, or the name the user gave it.
+pub fn desk_label(i: usize, name: &str) -> String {
+    if name == format!("Desktop {}", i + 1) { (i + 1).to_string() } else { name.to_string() }
+}
+
+impl Model {
+    /// Read Windows' virtual desktops again (cheap: two registry values).
+    pub fn refresh_vdesks(&mut self) {
+        let (list, cur) = rtbcore::vdesk::list();
+        self.vdesks = list.iter().enumerate().map(|(i, d)| desk_label(i, &d.name)).collect();
+        self.vdesk_cur = cur.min(self.vdesks.len().saturating_sub(1));
+    }
+}
+
+pub const FOLDER: &str = "folder:";
+
+/// Start page folders (Sajjad, 2026-11-28: apps grouped in folders). A folder is an entry "folder:<name>" in the
+/// pinned list; its apps live in `start_folders` and nowhere else on the page.
+impl Config {
+    fn pins_mut(&mut self) -> &mut Vec<String> {
+        self.start_pins.get_or_insert_with(Vec::new)
+    }
+
+    pub fn folder_apps(&self, name: &str) -> Vec<String> {
+        self.start_folders.iter().find(|f| f.0 == name).map(|f| f.1.clone()).unwrap_or_default()
+    }
+
+    /// Is the app on the Start page (pinned or in a folder)?
+    pub fn on_start(&self, id: &str) -> bool {
+        self.start_pins.as_ref().is_some_and(|v| v.iter().any(|x| x == id)) || self.start_folders.iter().any(|f| f.1.iter().any(|x| x == id))
+    }
+
+    fn free_name(&self) -> String {
+        (1..).map(|i| if i == 1 { "Folder".to_string() } else { format!("Folder {i}") }).find(|n| !self.start_folders.iter().any(|f| &f.0 == n)).unwrap_or_default()
+    }
+
+    /// A new folder holding `id`, in the app's place (or at the end). Returns its name.
+    pub fn new_folder(&mut self, id: &str) -> String {
+        let name = self.free_name();
+        self.take_out(id);
+        let entry = format!("{FOLDER}{name}");
+        let pins = self.pins_mut();
+        match pins.iter().position(|x| x == id) {
+            Some(i) => pins[i] = entry,
+            None => pins.push(entry),
+        }
+        self.start_folders.push((name.clone(), vec![id.to_string()]));
+        name
+    }
+
+    /// Take an app out of every folder (empty folders go away).
+    fn take_out(&mut self, id: &str) {
+        for f in &mut self.start_folders {
+            f.1.retain(|x| x != id);
+        }
+        let empty: Vec<String> = self.start_folders.iter().filter(|f| f.1.is_empty()).map(|f| format!("{FOLDER}{}", f.0)).collect();
+        self.start_folders.retain(|f| !f.1.is_empty());
+        self.pins_mut().retain(|x| !empty.contains(x));
+    }
+
+    pub fn add_to_folder(&mut self, id: &str, name: &str) {
+        if !self.start_folders.iter().any(|f| f.0 == name) {
+            return;
+        }
+        // the app may be the folder's only member already: nothing to do
+        if self.folder_apps(name).iter().any(|x| x == id) {
+            return;
+        }
+        self.take_out(id);
+        self.pins_mut().retain(|x| x != id);
+        if let Some(f) = self.start_folders.iter_mut().find(|f| f.0 == name) {
+            f.1.push(id.to_string());
+        }
+    }
+
+    /// Back to the pinned list, right after its folder.
+    pub fn remove_from_folder(&mut self, id: &str, name: &str) {
+        let at = self.start_pins.as_ref().and_then(|v| v.iter().position(|x| *x == format!("{FOLDER}{name}")));
+        let was_last = self.folder_apps(name).len() <= 1;
+        self.take_out(id);
+        let pins = self.pins_mut();
+        // the folder itself is gone when it held only this app: the app takes its place
+        let i = match at {
+            Some(i) if was_last => i.min(pins.len()),
+            Some(i) => (i + 1).min(pins.len()),
+            None => pins.len(),
+        };
+        pins.insert(i, id.to_string());
+    }
+
+    /// The folder goes; its apps take its place in the pinned list.
+    pub fn ungroup(&mut self, name: &str) {
+        let apps = self.folder_apps(name);
+        self.start_folders.retain(|f| f.0 != name);
+        let entry = format!("{FOLDER}{name}");
+        let pins = self.pins_mut();
+        let i = pins.iter().position(|x| *x == entry).unwrap_or(pins.len());
+        pins.retain(|x| *x != entry);
+        for (k, a) in apps.into_iter().enumerate() {
+            let at = (i + k).min(pins.len());
+            pins.insert(at, a);
+        }
+    }
+
+    /// Unpin an app from the Start page, wherever it is.
+    pub fn unpin_start(&mut self, id: &str) {
+        self.take_out(id);
+        self.pins_mut().retain(|x| x != id);
+    }
+
+    /// Rename a folder; false when the name is empty or taken.
+    pub fn rename_folder(&mut self, old: &str, new: &str) -> bool {
+        let new = new.trim();
+        if new.is_empty() || new.chars().count() > 40 || (new != old && self.start_folders.iter().any(|f| f.0 == new)) {
+            return false;
+        }
+        if let Some(f) = self.start_folders.iter_mut().find(|f| f.0 == old) {
+            f.0 = new.to_string();
+        }
+        let (o, n) = (format!("{FOLDER}{old}"), format!("{FOLDER}{new}"));
+        for x in self.pins_mut().iter_mut() {
+            if *x == o {
+                *x = n.clone();
+            }
+        }
+        true
     }
 }
 
@@ -93,6 +280,173 @@ pub fn default_pins(apps: &[App]) -> Vec<String> {
         }
     }
     out
+}
+
+/// First run of the Start page: the everyday apps and Windows tools that are installed (12 at most).
+pub fn default_start_pins(apps: &[App]) -> Vec<String> {
+    const WANT: &[&str] = &[
+        "Google Chrome", "Visual Studio Code", "Telegram Desktop", "Telegram", "Claude", "Rust File Explorer", "Rust Task Manager", "File Explorer", "Settings", "Windows Terminal", "Terminal", "Notepad", "Calculator", "Snipping Tool", "Paint", "Microsoft Edge",
+    ];
+    let mut out: Vec<String> = vec![];
+    for w in WANT {
+        if let Some(a) = apps.iter().find(|a| a.name.eq_ignore_ascii_case(w)) {
+            if !out.contains(&a.id) {
+                out.push(a.id.clone());
+            }
+        }
+        if out.len() >= 12 {
+            break;
+        }
+    }
+    out
+}
+
+/// One file from the shell's Recent folder.
+#[derive(Clone, Debug, Default)]
+pub struct Recent {
+    pub name: String,
+    /// the .lnk in the Recent folder (opens the file)
+    pub lnk: String,
+    /// the file or folder it points to ("" when it cannot be read)
+    pub target: String,
+    /// the folder it is in ("Downloads"), and how long ago it changed ("2 h"); two runs, so a Persian folder
+    /// name never reorders the age
+    pub folder: String,
+    pub age: String,
+}
+
+/// The quick panel's AI wallpaper.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub enum AiState {
+    #[default]
+    Idle,
+    Working(std::time::Instant),
+    /// the picture made (a JPEG at the screen's size)
+    Done(String),
+    Failed(String),
+}
+
+/// A text field being typed in (quick panel and settings page).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum EditField {
+    AiPrompt,
+    Key,
+    Relay,
+    /// Quick Settings Wi-Fi page: the security key / a hidden network's name
+    WifiPass,
+    WifiSsid,
+}
+
+/// A Quick Settings page in the panel's place (None = the tiles).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum QPage {
+    #[default]
+    None,
+    Wifi,
+    Bt,
+    Sound,
+    Project,
+    A11y,
+    /// the desktop background: picture or slideshow, fit, AI pictures (Sajjad 2026-11-28: its own page)
+    Background,
+}
+
+/// What the open Quick Settings page shows (read on the quick worker).
+#[derive(Clone, Debug, Default)]
+pub struct QData {
+    pub wifi: Option<rtbcore::wlan::WlanState>,
+    pub bt: Option<Vec<rtbcore::bt::BtDevice>>,
+    pub bt_scanning: bool,
+    pub outputs: Vec<rtbcore::audio::Device>,
+    pub inputs: Vec<rtbcore::audio::Device>,
+    pub sessions: Vec<rtbcore::audio::Session>,
+    pub a11y: rtbcore::quick::A11y,
+    pub project: Option<String>,
+    /// read at least once (else the page says "Loading…")
+    pub loaded: bool,
+    /// displays connected (Project: only "PC screen only" applies with one)
+    pub displays: usize,
+}
+
+/// Which part the Start page shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum StartView {
+    #[default]
+    Home,
+    AllApps,
+    /// typing on the Start page: the results take the middle part
+    Search,
+    /// an open folder: the pin index of the folder
+    Folder(usize),
+}
+
+impl StartView {
+    pub fn code(self) -> usize {
+        match self {
+            StartView::Home => 0,
+            StartView::AllApps => 1,
+            StartView::Search => 2,
+            StartView::Folder(i) => 10 + i,
+        }
+    }
+}
+
+/// What a row of an in-page menu does.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CtxAct {
+    Launch(String),
+    RunAdmin(String),
+    /// show the program (app id) or file (path) in File Explorer
+    Locate(String),
+    PinStart(String),
+    UnpinStart(String),
+    MoveFirst(String),
+    PinBar(String),
+    UnpinBar(String),
+    OpenPath(String),
+    CopyPath(String),
+    Power(&'static str),
+    CloseWindow(isize),
+    OpenSettings(String),
+    /// an app's settings page (Store apps) / remove the app (asks once more)
+    AppSettings(String),
+    Uninstall(String),
+    NewFolder(String),
+    /// (app id, folder name)
+    AddToFolder(String, String),
+    RemoveFromFolder(String, String),
+    Ungroup(String),
+    OpenFolder(usize),
+    RenameFolder(usize),
+    /// how the wallpaper fits (0 center .. 5 span)
+    BgFit(u32),
+    Separator,
+}
+
+/// A small menu drawn inside the open page (right-click, power): the page keeps the focus.
+#[derive(Clone, Debug, Default)]
+pub struct Ctx {
+    pub rows: Vec<(String, u32, CtxAct)>,
+    /// what it opened from (page coordinates)
+    pub anchor: crate::gfx::R,
+    /// a power row waiting for its second click
+    pub armed: Option<usize>,
+}
+
+/// Recent searches of the search page (newest first), kept in the data folder.
+pub fn load_searches() -> Vec<String> {
+    std::fs::read_to_string(util::data_dir().join("searches.json")).ok().and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok()).unwrap_or_default()
+}
+
+pub fn remember_search(list: &mut Vec<String>, q: &str) {
+    let q = q.trim();
+    if q.is_empty() {
+        return;
+    }
+    list.retain(|x| !x.eq_ignore_ascii_case(q));
+    list.insert(0, q.to_string());
+    list.truncate(8);
+    let _ = util::write_atomic(&util::data_dir().join("searches.json"), serde_json::to_string(list).unwrap_or_default().as_bytes());
 }
 
 #[derive(Clone, Debug, Default)]
@@ -163,6 +517,8 @@ pub fn dock(pins: &[String], apps: &[App], wins: &[WinInfo], fg: isize, monitor:
 /// Status island + quick panel values (read on a worker; changes nothing).
 #[derive(Clone, Debug, Default)]
 pub struct Status {
+    /// the desktop background (quick panel)
+    pub background: settings::Background,
     pub kb_mark: String,
     pub proxy_on: bool,
     pub proxy_server: String,
@@ -180,6 +536,8 @@ pub struct Status {
     pub brightness: Option<u32>,
     pub vpns: Vec<settings::Vpn>,
     pub media: Option<media::Track>,
+    /// airplane mode, hotspot, energy saver, night light
+    pub quick: rtbcore::quick::Quick,
 }
 
 /// Full read (about 100-150 ms; run off the UI thread, COM initialised).
@@ -193,6 +551,7 @@ pub fn read_status() -> Status {
     let online = wf.connected || !settings::adapters_up().iter().all(|(n, d)| n.to_lowercase().contains("loopback") || d.to_lowercase().contains("loopback"));
     Status {
         kb_mark: settings::keyboard_language().1,
+        quick: rtbcore::quick::read(),
         proxy_on: px.on(),
         proxy_server: px.server.clone(),
         wifi_radio: radio("WiFi"),
@@ -209,10 +568,98 @@ pub fn read_status() -> Status {
         brightness: settings::brightness(),
         vpns: settings::vpns(),
         media: media::current().ok().flatten(),
+        background: settings::background(),
+    }
+}
+
+/// Eased values by key (hover, press, on/off, a sliding mark): the pages' small motions. `get` returns the value
+/// now; while any value still moves, `until` says how long the pages must keep painting.
+#[derive(Default)]
+pub struct Fx {
+    vals: HashMap<String, (f32, f32, std::time::Instant, f32)>,
+    pub until: Option<std::time::Instant>,
+}
+
+impl Fx {
+    pub fn get(&mut self, key: &str, target: f32, dur: f32) -> f32 {
+        let now = std::time::Instant::now();
+        let ease = |e: &(f32, f32, std::time::Instant, f32)| {
+            let k = (now.duration_since(e.2).as_secs_f32() / e.3.max(0.001)).min(1.0);
+            (e.0 + (e.1 - e.0) * (1.0 - (1.0 - k).powi(3)), k < 1.0)
+        };
+        // first sight: no motion (a page that opens shows its state at once)
+        let e = self.vals.entry(key.to_string()).or_insert((target, target, now, dur));
+        if (e.1 - target).abs() > 1e-4 {
+            let (cur, _) = ease(e);
+            *e = (cur, target, now, dur);
+        }
+        let (v, running) = ease(e);
+        if running && (e.1 - e.0).abs() > 1e-4 {
+            let end = e.2 + std::time::Duration::from_secs_f32(e.3);
+            self.until = Some(self.until.map_or(end, |u| u.max(end)));
+        }
+        v
+    }
+    pub fn running(&self) -> bool {
+        self.until.is_some_and(|u| std::time::Instant::now() < u)
+    }
+    /// Set a value with no motion (it follows something that moves by itself, like the magnifier).
+    pub fn snap(&mut self, key: &str, v: f32) {
+        self.vals.insert(key.to_string(), (v, v, std::time::Instant::now(), 0.0));
+    }
+}
+
+/// A Start page tile carried by the pointer (page coordinates).
+#[derive(Clone, Debug)]
+pub struct SDrag {
+    /// the pin ("folder:<name>" for a folder) or, inside a folder, the app
+    pub id: String,
+    pub name: String,
+    /// the open folder it comes from
+    pub folder: Option<String>,
+    pub x0: f32,
+    pub y0: f32,
+    pub x: f32,
+    pub y: f32,
+    /// where the pointer holds the tile, and the tile's size
+    pub grab: (f32, f32),
+    pub size: (f32, f32),
+    pub moved: bool,
+    /// the tile it rests on: its id, since when, over its middle (a folder forms) or its edge (a new place)
+    pub over: Option<(String, std::time::Instant, bool)>,
+    /// out of the open folder: it leaves the folder when dropped
+    pub out: bool,
+    /// over the bar: the pinned place it takes there
+    pub bar_at: Option<usize>,
+}
+
+impl SDrag {
+    /// Resting over another tile's middle long enough: dropped there, the two make a folder.
+    pub fn merge_on(&self) -> Option<&str> {
+        match &self.over {
+            Some((id, t, true)) if t.elapsed().as_secs_f32() >= 0.4 && self.folder.is_none() && !self.id.starts_with(FOLDER) => Some(id.as_str()),
+            _ => None,
+        }
     }
 }
 
 pub struct Model {
+    /// the pages' small motions (hover, press, switches)
+    pub fx: Fx,
+    /// the bar's motions (app tiles sliding to new places)
+    pub fxb: Fx,
+    /// a Start page tile being dragged
+    pub sdrag: Option<SDrag>,
+    /// a pinned app carried along the bar: its id, the pointer's x (bar coordinates), above the bar (unpins)
+    pub ddrag: Option<(String, f32, bool)>,
+    /// where a Start page app would land on the bar (x of the mark)
+    pub dock_drop: Option<f32>,
+    /// the in-page menu: when it opened, the last one shown, and the one fading out
+    pub ctx_t0: Option<std::time::Instant>,
+    pub ctx_last: Option<Ctx>,
+    pub ctx_out: Option<(Ctx, std::time::Instant)>,
+    /// a new keyboard language while the status island is folded away: a small island shows it for a moment
+    pub lang_pop: Option<std::time::Instant>,
     pub cfg: Config,
     pub apps: Vec<App>,
     pub windows: Vec<WinInfo>,
@@ -224,7 +671,7 @@ pub struct Model {
     pub activities: Vec<progress::Activity>,
     pub tray: Vec<tray::TrayIcon>,
     pub icons: HashMap<String, Option<Image>>,
-    pub recent: Vec<(String, String)>,
+    pub recent: Vec<Recent>,
     /// launcher
     pub query: String,
     /// the text as typed before a wrong-layout fix (the ↺ chip puts it back)
@@ -232,10 +679,85 @@ pub struct Model {
     pub results: search::Results,
     pub sel: usize,
     pub ws: crate::workspaces::Workspaces,
+    /// Windows' virtual desktops (left island "Desktops"): labels in order, and the current one
+    pub vdesks: Vec<String>,
+    pub vdesk_cur: usize,
+    /// calendar page: the Jalali month shown, the chosen day, and time.ir's cached occasions per month
+    pub cal_month: (i64, i64),
+    pub cal_sel: (i64, i64, i64),
+    pub cal_events: HashMap<(i64, i64), Vec<rtbcore::timeir::Event>>,
     /// the hover plate while it glides between two tiles (motion)
     pub hover_glide: Option<crate::gfx::R>,
-    /// first visible row of the Start page's All apps list
-    pub start_scroll: usize,
+    /// Start page: which view, and when the last view change started (slide)
+    pub start_view: StartView,
+    /// the view before the last change (it slides out)
+    pub prev_view: StartView,
+    /// a folder name being typed (folder view), and whether the first key replaces it
+    pub renaming: Option<String>,
+    pub rename_fresh: bool,
+    /// the text caret in the focused field is shown (blinks)
+    pub caret: bool,
+    pub view_t0: Option<std::time::Instant>,
+    /// All apps list: scroll offset in pixels, and where it is gliding to
+    pub all_scroll: f32,
+    pub all_target: f32,
+    /// the letter grid of All apps is open
+    pub letters: bool,
+    /// search page scope: 0 all, 1 apps, 2 files, 3 settings, 4 windows
+    pub scope: usize,
+    pub searches: Vec<String>,
+    /// the open in-page menu
+    pub ctx: Option<Ctx>,
+    /// the element under the pointer, and the one pressed (press effect)
+    pub hover: Option<crate::ui::Hit>,
+    pub pressed: Option<crate::ui::Hit>,
+    /// the selection plate while it glides (motion)
+    pub plate: Option<crate::gfx::R>,
+    /// a power action waiting for its second Enter in the search page
+    pub armed: Option<String>,
+    /// AI wallpapers: the state, the prompt, the switch and whether a key is saved (read when a page opens)
+    pub ai: AiState,
+    pub ai_prompt: String,
+    pub ai_on: bool,
+    pub ai_key: bool,
+    /// the picture maker is the user's own Gemini key (else the free one)
+    pub ai_gemini: bool,
+    /// the Quick Settings page, its data, the open row, the row being changed, a message (row key, text, error)
+    pub qpage: QPage,
+    /// when the page last changed (the new page fades in)
+    pub qpage_t0: Option<std::time::Instant>,
+    pub qdata: QData,
+    pub qopen: Option<String>,
+    pub qbusy: Option<String>,
+    pub qmsg: Option<(String, String, bool)>,
+    /// Wi-Fi page: connect automatically, the typed key and hidden network name
+    pub qauto: bool,
+    pub qpass: String,
+    pub qssid: String,
+    /// how far the page's list is scrolled (pixels)
+    pub qscroll: f32,
+    /// the settings page scrolls when it is taller than the screen
+    pub set_scroll: f32,
+    /// height of the monitor the open panel is on (tall pages fit under a top status area)
+    pub scr_h: f32,
+    /// the layout of the app in front (the language list checks it)
+    pub kb_hkl: isize,
+    /// the mark that was shown before a language change, and when it changed (the marks slide past each other)
+    pub kb_anim: Option<(String, std::time::Instant)>,
+    /// the dock menu's app: its jump list "Recent" items (name, path)
+    pub jump: Vec<(String, String)>,
+    /// installed keyboard layouts (HKL, language, name), read when the language list opens
+    pub layouts: Vec<(isize, u16, String)>,
+    /// only the Settings page runs (the bar is off; the on/off switch there starts it)
+    pub standalone: bool,
+    /// the text field being typed in, and its text
+    pub edit: Option<(EditField, String)>,
+    /// wallpaper thumbnails are read right here (screenshots) instead of on a worker
+    pub thumbs_sync: bool,
+    /// how many results (best match first) the page could show; keys never select past them
+    pub shown: usize,
+    /// the search whose file results are still wanted
+    pub search_gen: u64,
 }
 
 impl Model {
@@ -259,8 +781,63 @@ impl Model {
             results: search::Results::default(),
             sel: 0,
             ws,
+            vdesks: vec!["1".into()],
+            vdesk_cur: 0,
+            cal_month: (1405, 1),
+            cal_sel: (1405, 1, 1),
+            cal_events: HashMap::new(),
             hover_glide: None,
-            start_scroll: 0,
+            start_view: StartView::Home,
+            prev_view: StartView::Home,
+            renaming: None,
+            rename_fresh: false,
+            caret: true,
+            view_t0: None,
+            all_scroll: 0.0,
+            all_target: 0.0,
+            letters: false,
+            scope: 0,
+            searches: vec![],
+            ctx: None,
+            hover: None,
+            pressed: None,
+            fx: Fx::default(),
+            fxb: Fx::default(),
+            sdrag: None,
+            ddrag: None,
+            dock_drop: None,
+            ctx_t0: None,
+            ctx_last: None,
+            ctx_out: None,
+            lang_pop: None,
+            plate: None,
+            armed: None,
+            shown: usize::MAX,
+            thumbs_sync: false,
+            ai: AiState::Idle,
+            ai_prompt: String::new(),
+            ai_on: false,
+            ai_key: false,
+            ai_gemini: false,
+            layouts: vec![],
+            qpage: QPage::None,
+            qpage_t0: None,
+            qdata: QData::default(),
+            qopen: None,
+            qbusy: None,
+            qmsg: None,
+            qauto: true,
+            qpass: String::new(),
+            qssid: String::new(),
+            qscroll: 0.0,
+            set_scroll: 0.0,
+            scr_h: 0.0,
+            kb_hkl: 0,
+            kb_anim: None,
+            jump: vec![],
+            standalone: false,
+            edit: None,
+            search_gen: 0,
         }
     }
 
@@ -296,6 +873,13 @@ impl Model {
                 icons::window_icon(windows::Win32::Foundation::HWND(h as *mut _)).and_then(|i| icons::hicon_to_image(i, size))
             } else if let Some(p) = key.strip_prefix("file:") {
                 icons::file_icon(p, size)
+            } else if let Some(p) = key.strip_prefix("thumb:") {
+                // wallpaper thumbnails (16:10): read on a worker in the live bar (a 4K picture takes ~50 ms);
+                // screenshots read them here
+                if !self.thumbs_sync {
+                    return None;
+                }
+                icons::picture_thumb(p, size, size * 5 / 8)
             } else {
                 None
             };
@@ -305,8 +889,22 @@ impl Model {
     }
 
     /// Search; a wrong-layout fix replaces the query with the fixed text and keeps the typed one for undo.
-    pub fn run_search(&mut self, fix_layout: bool) {
-        self.results = search::run_opts(&self.query, &self.apps, &self.windows, true, fix_layout);
+    /// How many files the current scope shows.
+    pub fn n_files(&self) -> usize {
+        if self.scope == 2 { 12 } else { 5 }
+    }
+
+    /// Search. `files`: ask Everything here too (screenshots); the live bar asks it on a worker instead
+    /// (`search_gen` tells which answer is still wanted).
+    pub fn run_search(&mut self, fix_layout: bool, files: bool) {
+        let (n_files, n_local) = match self.scope {
+            0 => (5, 3),
+            2 => (12, 3),
+            _ => (5, 10),
+        };
+        self.search_gen += 1;
+        self.shown = usize::MAX;
+        self.results = search::run_opts_n(&self.query, &self.apps, &self.windows, files, fix_layout, n_files, n_local);
         if let Some(fixed) = self.results.layout_switched.clone() {
             self.undo = Some(std::mem::replace(&mut self.query, fixed));
         }
@@ -314,8 +912,41 @@ impl Model {
     }
 }
 
-/// Recent files from the shell's Recent folder: (name, target path) newest first.
-pub fn recent_files(max: usize) -> Vec<(String, String)> {
+/// How long ago, short: "now", "5 min", "2 h", "3 d", "2 w".
+pub fn ago(t: std::time::SystemTime) -> String {
+    let secs = std::time::SystemTime::now().duration_since(t).map(|d| d.as_secs()).unwrap_or(0);
+    match secs {
+        0..=59 => "now".into(),
+        60..=3599 => format!("{} min", secs / 60),
+        3600..=86_399 => format!("{} h", secs / 3600),
+        86_400..=604_799 => format!("{} d", secs / 86_400),
+        _ => format!("{} w", secs / 604_800),
+    }
+}
+
+/// Recent files, newest first, with where they live and how long ago: the files changed lately in the user's own
+/// folders (Everything), or else the shell's Recent folder. Slow-ish (up to ~1.5 s): call off the UI thread,
+/// with COM initialised.
+pub fn recent_files(max: usize) -> Vec<Recent> {
+    if let Ok(items) = search::recent_changed(max as u32) {
+        if !items.is_empty() {
+            return items
+                .into_iter()
+                .map(|it| {
+                    let full = it.full();
+                    let folder = std::path::Path::new(&it.path).file_name().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default();
+                    // FILETIME: 100 ns steps since 1601
+                    let t = std::time::UNIX_EPOCH + std::time::Duration::from_nanos(it.modified.saturating_sub(116_444_736_000_000_000).saturating_mul(100));
+                    Recent { name: it.name, lnk: full.clone(), target: full, folder, age: ago(t) }
+                })
+                .collect();
+        }
+    }
+    shell_recent(max)
+}
+
+/// The shell's Recent folder (empty when Windows' "recently opened items" is off).
+fn shell_recent(max: usize) -> Vec<Recent> {
     let Ok(appdata) = std::env::var("APPDATA") else { return vec![] };
     let dir = std::path::Path::new(&appdata).join(r"Microsoft\Windows\Recent");
     let Ok(rd) = std::fs::read_dir(&dir) else { return vec![] };
@@ -329,7 +960,20 @@ pub fn recent_files(max: usize) -> Vec<(String, String)> {
         })
         .collect();
     v.sort_by(|a, b| b.0.cmp(&a.0));
-    v.into_iter().take(max).map(|(_, n, p)| (n, p)).collect()
+    let mut out = vec![];
+    for (t, name, lnk) in v {
+        if out.len() >= max {
+            break;
+        }
+        let target = rtbcore::apps::lnk_target(&lnk).unwrap_or_default();
+        // a target that is gone is not worth showing
+        if !target.is_empty() && !std::path::Path::new(&target).exists() {
+            continue;
+        }
+        let folder = std::path::Path::new(&target).parent().and_then(|p| p.file_name()).map(|x| x.to_string_lossy().into_owned()).unwrap_or_default();
+        out.push(Recent { name, lnk, target, folder, age: ago(t) });
+    }
+    out
 }
 
 #[cfg(test)]
@@ -352,6 +996,31 @@ mod tests {
         let d = dock(&["x".into()], &apps, &wins, 0, Some(2));
         assert_eq!(d.len(), 1);
         assert!(d[0].windows.is_empty());
+    }
+    #[test]
+    fn start_folders() {
+        let mut c = Config { start_pins: Some(vec!["a".into(), "b".into(), "c".into()]), ..Default::default() };
+        let f = c.new_folder("b");
+        assert_eq!(f, "Folder");
+        assert_eq!(c.start_pins.clone().unwrap(), ["a", "folder:Folder", "c"]);
+        c.add_to_folder("c", "Folder");
+        assert_eq!(c.start_pins.clone().unwrap(), ["a", "folder:Folder"]);
+        assert_eq!(c.folder_apps("Folder"), ["b", "c"]);
+        assert!(c.on_start("c"));
+        assert!(c.rename_folder("Folder", "Work"));
+        assert!(!c.rename_folder("Work", "  "));
+        c.remove_from_folder("b", "Work");
+        assert_eq!(c.start_pins.clone().unwrap(), ["a", "folder:Work", "b"]);
+        c.remove_from_folder("c", "Work");
+        // the folder held only "c": the app takes its place
+        assert_eq!(c.start_pins.clone().unwrap(), ["a", "c", "b"]);
+        assert!(c.start_folders.is_empty());
+        let g = c.new_folder("a");
+        c.add_to_folder("b", &g);
+        c.ungroup(&g);
+        assert_eq!(c.start_pins.clone().unwrap(), ["a", "b", "c"]);
+        c.unpin_start("b");
+        assert_eq!(c.start_pins.clone().unwrap(), ["a", "c"]);
     }
     #[test]
     fn config_round_trip() {

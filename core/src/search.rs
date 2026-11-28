@@ -25,9 +25,28 @@ pub fn fold(s: &str) -> String {
         .collect()
 }
 
+/// For each character of `fold(s)`, the index of the character of `s` it came from (marks that fold drops, like
+/// ZWNJ and diacritics, have no entry).
+fn fold_origin(s: &str) -> Vec<usize> {
+    let mut out = vec![];
+    for (i, c) in s.chars().enumerate() {
+        let n = fold(&c.to_string()).chars().count();
+        out.extend(std::iter::repeat_n(i, n));
+    }
+    out
+}
+
 /// Score `name` for query `q` (higher = better) and the matched character positions in `name` (for accent
-/// colouring). None = no match.
+/// colouring; positions of the original text, not of the folded one). None = no match.
 pub fn score(q: &str, name: &str) -> Option<(i32, Vec<usize>)> {
+    let (sc, folded) = score_folded(q, name)?;
+    let origin = fold_origin(name);
+    let mut m: Vec<usize> = folded.into_iter().filter_map(|i| origin.get(i).copied()).collect();
+    m.dedup();
+    Some((sc, m))
+}
+
+fn score_folded(q: &str, name: &str) -> Option<(i32, Vec<usize>)> {
     let qf: Vec<char> = fold(q.trim()).chars().collect();
     if qf.is_empty() {
         return None;
@@ -161,6 +180,11 @@ pub fn search_settings(q: &str, max: usize) -> Vec<Hit> {
             // "vol 30", "dark on": the first word decides
             let first = q.split_whitespace().next().unwrap_or(q);
             let (sc, m, i) = best_of(q, &names).or_else(|| best_of(first, &names))?;
+            // power actions only for a real word start of 3+ letters ("sl" or "lo" must never offer Sleep or
+            // Lock as the best match)
+            if s.kind == crate::settings::Kind::Action && (q.trim().chars().count() < 3 || sc < 800) {
+                return None;
+            }
             let persian = crate::layout::is_persian(q);
             let (title, matched) = if i == 1 || (persian && i > 1) { (s.fa.to_string(), if i == 1 { m } else { vec![] }) } else { (s.en.to_string(), if i == 0 { m } else { vec![] }) };
             let kind = if s.kind == crate::settings::Kind::Action { "action" } else { "setting" };
@@ -179,21 +203,41 @@ pub fn search_files(q: &str, max: u32) -> Result<(u32, Vec<Hit>), String> {
     if terms.chars().count() < 2 {
         return Ok((0, vec![]));
     }
-    // ask for more rows than shown: system and temp files are dropped after (cheaper than path terms in the query)
-    let r = query(terms, max * 8, REQ_NAME | REQ_PATH | REQ_MODIFIED, SORT_DATE_MODIFIED_DESC, false, Duration::from_millis(1500))?;
-    let hits = r
+    // system, build and program folders are left out by Everything itself (a build folder can hold thousands of
+    // newer matches); what slips through is dropped after
+    let q = format!("{terms} {JUNK_TERMS}");
+    let r = query(&q, max * 8, REQ_NAME | REQ_PATH | REQ_MODIFIED, SORT_DATE_MODIFIED_DESC, false, Duration::from_millis(1500))?;
+    let mut hits: Vec<Hit> = r
         .items
         .into_iter()
         .filter(|it| !junk(&it.full()))
-        .take(max as usize)
         .map(|it| {
             let (s, m) = score(terms, &it.name).unwrap_or((100, vec![]));
             // a file never takes the top card from an app, window or setting with the same match
             Hit { kind: "file", title: it.name.clone(), detail: it.path.clone(), target: it.full(), score: s - 150, matched: m }
         })
         .collect();
+    // the better name match first ("rust..." before "trust..."); among equals the newest stays first (stable sort)
+    hits.sort_by_key(|h| -h.score);
+    hits.truncate(max as usize);
     Ok((r.total, hits))
 }
+
+/// Files the user saved or changed lately in their own folders (Desktop, Downloads, Documents, Pictures, Videos,
+/// Music), newest first, from Everything: what the Start page shows as "Recent" (Windows' own recent list is
+/// often switched off).
+pub fn recent_changed(max: u32) -> Result<Vec<crate::evipc::Item>, String> {
+    use crate::evipc::*;
+    let home = std::env::var("USERPROFILE").map_err(|_| "no USERPROFILE")?;
+    let dirs = ["Desktop", "Downloads", "Documents", "Pictures", "Videos", "Music"];
+    let paths: Vec<String> = dirs.iter().map(|d| format!("\"{home}\\{d}\\\"")).collect();
+    let q = format!("file: dm:last30days <{}> !ext:ini;lnk;tmp;crdownload;part;partial;log;db;dat;lock", paths.join("|"));
+    let r = query(&q, max * 4, REQ_NAME | REQ_PATH | REQ_MODIFIED, SORT_DATE_MODIFIED_DESC, false, Duration::from_millis(1500))?;
+    Ok(r.items.into_iter().filter(|it| !junk(&it.full()) && !it.name.starts_with('~') && !it.name.starts_with('.')).take(max as usize).collect())
+}
+
+/// The same as `junk`, as Everything exclusions.
+pub const JUNK_TERMS: &str = r#"!c:\windows\ !\appdata\ !\$recycle.bin\ !\node_modules\ !\.git\ !\target\debug\ !\target\release\ !\windowsapps\ !\__pycache__\ !"c:\program files" !"c:\programdata" !\.vscode\extensions\ !\.cargo\ !\.rustup\ !\site-packages\ !"\user data\" !\default\network\ !\default\storage\ !ext:dll;pf;tmp;mui;pdb;pyc;cat;manifest"#;
 
 /// System, temp and tool folders nobody opens from a search box.
 pub fn junk(path: &str) -> bool {
@@ -208,8 +252,19 @@ pub fn junk(path: &str) -> bool {
         r"\target\release\",
         r"\appdata\local\microsoft\windows\",
         r"\programdata\microsoft\windows\wer\",
+        r"\windowsapps\",
+        r"\__pycache__\",
+        r"c:\program files",
+        r"c:\programdata\",
+        r"\.vscode\extensions\",
+        r"\.cargo\",
+        r"\.rustup\",
+        r"\site-packages\",
+        r"\user data\",
+        r"\default\network\",
+        r"\default\storage\",
     ];
-    PARTS.iter().any(|x| p.contains(x)) || p.ends_with(".pf") || p.ends_with(".tmp")
+    PARTS.iter().any(|x| p.contains(x)) || [".pf", ".tmp", ".dll", ".mui", ".pdb", ".pyc"].iter().any(|e| p.ends_with(e))
 }
 
 #[derive(Clone, Debug, Default)]
@@ -247,8 +302,8 @@ impl Results {
     }
 }
 
-fn local(q: &str, apps: &[App], wins: &[WinInfo]) -> Results {
-    Results { query: q.to_string(), apps: search_apps(q, apps, 3), windows: search_windows(q, wins, 3), settings: search_settings(q, 3), ..Default::default() }
+fn local(q: &str, apps: &[App], wins: &[WinInfo], n: usize) -> Results {
+    Results { query: q.to_string(), apps: search_apps(q, apps, n), windows: search_windows(q, wins, n), settings: search_settings(q, n), ..Default::default() }
 }
 
 /// The full search. `files`: also ask Everything (the bar does it on its search thread).
@@ -258,13 +313,23 @@ pub fn run(q: &str, apps: &[App], wins: &[WinInfo], files: bool) -> Results {
 
 /// `fix_layout`: false after the user pressed undo on a layout fix (the typed text stays as it is).
 pub fn run_opts(q: &str, apps: &[App], wins: &[WinInfo], files: bool, fix_layout: bool) -> Results {
-    let mut r = local(q, apps, wins);
+    run_opts_n(q, apps, wins, files, fix_layout, 5, 3)
+}
+
+/// Same, with up to `n_files` files and `n_local` apps, windows and settings each (a scope of the search page
+/// shows more of its own kind).
+pub fn run_opts_n(q: &str, apps: &[App], wins: &[WinInfo], files: bool, fix_layout: bool, n_files: usize, n_local: usize) -> Results {
+    let mut r = local(q, apps, wins, n_local);
     r.calc = crate::calc::eval(q);
-    if fix_layout && r.local_count() == 0 && r.calc.is_none() {
+    // only from the third letter on: one or two Persian letters with no match are normal while typing Persian
+    if fix_layout && q.trim().chars().count() >= 3 && r.local_count() == 0 && r.calc.is_none() {
         let other = crate::layout::convert(q);
         if other != q {
-            let r2 = local(&other, apps, wins);
-            if crate::layout::should_switch(0, r2.local_count()) {
+            let r2 = local(&other, apps, wins, n_local);
+            // only for a strong match (a word that starts with it): «درس» found "Blend for Visual Studio" by letters in
+            // order and switched a Persian search to English
+            let best = r2.apps.iter().chain(&r2.windows).chain(&r2.settings).map(|h| h.score).max().unwrap_or(0);
+            if crate::layout::should_switch(0, r2.local_count()) && best >= 700 {
                 r = r2;
                 r.layout_switched = Some(other);
             }
@@ -272,7 +337,7 @@ pub fn run_opts(q: &str, apps: &[App], wins: &[WinInfo], files: bool, fix_layout
     }
     if files {
         let fq = r.query.clone();
-        match search_files(&fq, 5) {
+        match search_files(&fq, n_files as u32) {
             Ok((total, hits)) => {
                 r.files_total = total;
                 r.files = hits;
@@ -286,6 +351,24 @@ pub fn run_opts(q: &str, apps: &[App], wins: &[WinInfo], files: bool, fix_layout
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn power_needs_a_real_word() {
+        assert!(search_settings("sl", 5).iter().all(|h| h.kind != "action"));
+        assert!(search_settings("lo", 5).iter().all(|h| h.kind != "action"));
+        assert!(search_settings("sleep", 5).iter().any(|h| h.kind == "action"));
+    }
+    #[test]
+    fn weak_other_layout_match_does_not_switch() {
+        let apps = vec![App { name: "Blend for Visual Studio".into(), id: "b".into(), ..Default::default() }];
+        let r = run_opts("درس", &apps, &[], false, true);
+        assert!(r.layout_switched.is_none());
+    }
+    #[test]
+    fn persian_marks_keep_highlight_in_place() {
+        // ZWNJ (index 2) is dropped by fold: the highlight must still fall on the letters 3..=6
+        let (_, m) = score("خواه", "می\u{200C}خواهم").unwrap();
+        assert_eq!(m, vec![3, 4, 5, 6]);
+    }
     #[test]
     fn junk_paths() {
         assert!(junk(r"C:\Windows\Prefetch\CHROME.EXE-AED7BA46.pf"));

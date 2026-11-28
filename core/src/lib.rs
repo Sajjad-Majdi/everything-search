@@ -1,7 +1,10 @@
 //! Rust Taskbar core: everything the bar needs that is not drawing.
+pub mod aiwall;
 pub mod apps;
 pub mod audio;
+pub mod bt;
 pub mod calc;
+pub mod calendar;
 pub mod datetime;
 pub mod evipc;
 pub mod fullscreen;
@@ -10,12 +13,17 @@ pub mod layout;
 pub mod media;
 pub mod meter;
 pub mod monitors;
+pub mod onoff;
 pub mod progress;
+pub mod quick;
 pub mod search;
 pub mod settings;
 pub mod taskbar;
 pub mod testdesk;
+pub mod timeir;
 pub mod tray;
 pub mod util;
+pub mod vdesk;
 pub mod winkey;
 pub mod winlist;
+pub mod wlan;

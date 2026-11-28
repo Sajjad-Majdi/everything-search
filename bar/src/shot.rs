@@ -5,6 +5,7 @@ use crate::gfx::*;
 use crate::model::*;
 use crate::theme::Theme;
 use crate::ui::*;
+use crate::pages::{draw_launcher, draw_start};
 use rtbcore::*;
 use std::collections::HashMap;
 use windows::Win32::Graphics::Direct2D::Common::*;
@@ -27,6 +28,12 @@ pub struct ShotOpts {
     pub workspaces: Vec<String>,
     /// which workspace is current
     pub ws_cur: usize,
+    /// search page scope (0 all .. 4 windows)
+    pub scope: usize,
+    /// selected item
+    pub sel: usize,
+    /// settings and motion: transp, strength, left, fold, magnify, magx (pointer x), foldk (0..1)
+    pub sets: Vec<(String, String)>,
 }
 
 fn load_picture(cv: &Canvas, path: &str, max_w: u32) -> Option<ID2D1Bitmap> {
@@ -68,6 +75,9 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
     if !found || cfg.pins.is_empty() {
         cfg.pins = default_pins(&apps);
     }
+    if cfg.start_pins.is_none() {
+        cfg.start_pins = Some(default_start_pins(&apps));
+    }
     step("apps");
     let mut m = Model::new(cfg);
     m.apps = apps;
@@ -77,16 +87,18 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
     m.fg = m.windows.first().map(|w| w.hwnd).unwrap_or(0);
     step("windows");
     m.status = read_status();
+    m.thumbs_sync = true;
     step("status");
     let mut met = meter::Meter::new();
     met.refresh(false);
     for _ in 0..12 {
         std::thread::sleep(std::time::Duration::from_millis(60));
-        let smp = met.refresh(false).clone();
+        let smp = met.refresh(true).clone();
         m.push_meter(smp);
     }
     m.clock = datetime::now();
-    m.recent = recent_files(5);
+    m.recent = recent_files(crate::pages::RECENT_N);
+    m.searches = load_searches();
     if let Some((name, v)) = &o.activity {
         let now = std::time::Instant::now();
         m.activities.push(progress::Activity { name: name.clone(), value: Some(*v), detail: String::new(), state: progress::State::Running, error: String::new(), log: String::new(), started: now, updated: now, hovered: false });
@@ -98,11 +110,38 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
     if let Some(d) = o.dark {
         m.cfg.theme = if d { ThemeMode::Dark } else { ThemeMode::Light };
     }
-    m.query = o.query.clone();
-    if !m.query.is_empty() {
-        m.run_search(true);
+    let mut mo = crate::ui::Motion::default();
+    for (k, v) in &o.sets {
+        let n: f32 = v.parse().unwrap_or(0.0);
+        match k.as_str() {
+            "transp" => m.cfg.transp = n as u8,
+            "strength" => m.cfg.strength = n as u8,
+            "left" => m.cfg.left = n as u8,
+            "fold" => m.cfg.status_fold = n > 0.0,
+            "foldk" => mo.fold = n,
+            "magnify" => m.cfg.magnify = n > 0.0,
+            "langpop" => m.lang_pop = std::time::Instant::now().checked_sub(std::time::Duration::from_millis(600)),
+            "net" => m.cfg.meter = n > 0.0,
+            "cpu" => m.cfg.meter_cpu = n > 0.0,
+            "ram" => m.cfg.meter_ram = n > 0.0,
+            "gpu" => m.cfg.meter_gpu = n > 0.0,
+            "magx" => mo.mag = Some((n * o.scale, 1.0)),
+            "desks" => m.vdesks = (1..=(n as usize).max(1)).map(|i| i.to_string()).collect(),
+            _ => {}
+        }
     }
-    let t = Theme::new(m.dark(), m.accent());
+    m.cfg.blur = m.cfg.transp > 0;
+    if m.cfg.status_fold && !o.sets.iter().any(|(k, _)| k == "foldk") {
+        mo.fold = 0.0;
+    }
+    m.query = o.query.clone();
+    m.scope = o.scope;
+    m.sel = o.sel;
+    if !m.query.is_empty() {
+        m.run_search(true, true);
+        m.sel = o.sel;
+    }
+    let t = Theme::new(m.dark(), m.accent(), m.cfg.strength, m.cfg.transp);
     let s = o.scale;
     let (w, h) = ((o.w as f32 * s).round() as u32, (o.h as f32 * s).round() as u32);
     step("search");
@@ -129,7 +168,7 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
     let mut icons = IconCache(HashMap::new());
     let monitor = None; // a shot shows every window on its one bar
     let dock = dock(&m.cfg.pins, &m.apps, &m.windows, m.fg, monitor);
-    let lay = layout_bar(&cv, &m, &dock, w as f32, h as f32, s);
+    let lay = layout_bar(&cv, &m, &dock, w as f32, h as f32, s, &mo);
     unsafe {
         cv.dc.BeginDraw();
         cv.bitmap(&back_bmp, R::new(0.0, 0.0, w as f32, h as f32), 1.0);
@@ -145,12 +184,52 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
             _ => None,
         };
         draw_bar(&cv, &t, &mut m, &mut icons, &dock, &lay, s, Some(&blurred), hover);
+        if lay.mag_on {
+            crate::ui::draw_mag(&cv, &t, &mut m, &mut icons, &dock, &lay, s);
+        }
         match o.panel.as_str() {
             "launcher" | "search" => {
                 let _ = draw_launcher(&cv, &t, &mut m, &mut icons, w as f32, h as f32, s, lay.apps_isl.y, Some(&blurred));
             }
-            "start" => {
-                let _ = draw_start(&cv, &t, &mut m, &mut icons, w as f32, s, lay.apps_isl, Some(&blurred));
+            "start" | "start-all" | "start-letters" | "start-power" | "start-menu" | "start-search" | "start-folder" | "start-folders" => {
+                if o.panel == "start-all" || o.panel == "start-letters" {
+                    m.start_view = StartView::AllApps;
+                    m.letters = o.panel == "start-letters";
+                }
+                if o.panel == "start-search" {
+                    m.start_view = StartView::Search;
+                }
+                if o.panel == "start-folder" || o.panel == "start-folders" {
+                    // in memory only: a folder made of pins 2..4 (bar.json is not written by shots)
+                    let ids: Vec<String> = m.cfg.start_pins.clone().unwrap_or_default().into_iter().skip(1).take(3).collect();
+                    if let Some(first) = ids.first() {
+                        let name = m.cfg.new_folder(first);
+                        for id in &ids[1..] {
+                            m.cfg.add_to_folder(id, &name);
+                        }
+                        let _ = m.cfg.rename_folder(&name, "Dev tools");
+                    }
+                    if o.panel == "start-folder" {
+                        m.start_view = StartView::Folder(1);
+                    }
+                }
+                // first draw lays the page out; the menus anchor to what it drew
+                let l = draw_start(&cv, &t, &mut m, &mut icons, w as f32, s, lay.apps_isl, Some(&blurred));
+                let anchor = |h: Hit| l.hits.iter().find(|(_, x)| *x == h).map(|(r, _)| *r).unwrap_or_default();
+                if o.panel == "start-power" {
+                    let r = anchor(Hit::Foot(2));
+                    m.ctx = Some(Ctx { rows: crate::live::power_rows(), anchor: r, armed: Some(4) });
+                    m.hover = Some(Hit::Ctx(0));
+                } else if o.panel == "start-menu" {
+                    let r = anchor(Hit::StartApp(1));
+                    let id = crate::pages::start_pins(&m).get(1).map(|x| x.0.clone()).unwrap_or_default();
+                    m.ctx = Some(Ctx { rows: vec![("Open".into(), g::OPEN_EXT, CtxAct::Launch(id.clone())), ("Run as administrator".into(), g::ADMIN, CtxAct::RunAdmin(id.clone())), ("Open file location".into(), g::FOLDER, CtxAct::Locate(id.clone())), (String::new(), 0, CtxAct::Separator), ("Unpin from Start".into(), g::UNPIN, CtxAct::UnpinStart(id.clone())), ("Move to front".into(), 0xE74A, CtxAct::MoveFirst(id.clone())), ("Unpin from the bar".into(), g::UNPIN, CtxAct::UnpinBar(id))], anchor: R::new(r.x + 40.0 * s, r.y + 50.0 * s, 0.0, 0.0), armed: None });
+                }
+                if m.ctx.is_some() {
+                    cv.bitmap(&back_bmp, R::new(0.0, 0.0, w as f32, h as f32), 1.0);
+                    draw_bar(&cv, &t, &mut m, &mut icons, &dock, &lay, s, Some(&blurred), Some(Hit::Start));
+                    let _ = draw_start(&cv, &t, &mut m, &mut icons, w as f32, s, lay.apps_isl, Some(&blurred));
+                }
             }
             "menu" | "preview" => {
                 // the first app with an open window (else the first app)
@@ -158,7 +237,7 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
                 let anchor = lay.hits.iter().find(|(_, x)| *x == Hit::Dock(i)).map(|(r, _)| *r).unwrap_or(lay.apps_isl);
                 if let Some(d) = dock.get(i) {
                     if o.panel == "menu" {
-                        let rows = dock_menu(d);
+                        let rows = dock_menu(d, &m);
                         let _ = draw_menu(&cv, &t, &m, &rows, anchor, w as f32, s, Some(Hit::Menu(0)));
                     } else {
                         let _ = draw_preview(&cv, &t, &mut m, &mut icons, d, anchor, w as f32, s, Some(Hit::Thumb(0)));
@@ -170,10 +249,74 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
                 let rows = ws_menu(&m);
                 let _ = draw_menu(&cv, &t, &m, &rows, anchor, w as f32, s, None);
             }
-            "settings" => {
-                let _ = draw_settings(&cv, &t, &m, w as f32, h as f32, s, None);
+            "calendar" => {
+                let (jy, jm, jd) = crate::calpage::today_jalali();
+                m.cal_month = (jy, jm);
+                m.cal_sel = (jy, jm, jd);
+                if let Some(l) = rtbcore::timeir::month(jy, jm) {
+                    m.cal_events.insert((jy, jm), l);
+                }
+                let anchor = lay.hits.iter().find(|(_, x)| *x == Hit::Clock).map(|(r, _)| *r).unwrap_or(lay.status_isl);
+                let _ = crate::calpage::draw_calendar(&cv, &t, &m, anchor, w as f32, h as f32, s, None);
             }
-            "quick" => {
+            "settings" | "settings-off" | "settings-ai" | "settings-gemini" => {
+                // off: the Settings-only window (the bar is off); ai: AI on with the free maker; gemini: own key
+                m.standalone = o.panel == "settings-off";
+                m.ai_on = matches!(o.panel.as_str(), "settings-ai" | "settings-gemini");
+                m.ai_gemini = o.panel == "settings-gemini";
+                let _ = crate::setpage::draw_settings(&cv, &t, &mut m, w as f32, h as f32, s, None);
+            }
+            "q-wifi" | "q-wifi-open" | "q-bt" | "q-sound" | "q-project" | "q-a11y" | "q-bg" => {
+                // a Quick Settings page with this PC's real data (read only)
+                let page = match o.panel.as_str() {
+                    "q-bt" => QPage::Bt,
+                    "q-sound" => QPage::Sound,
+                    "q-project" => QPage::Project,
+                    "q-a11y" => QPage::A11y,
+                    "q-bg" => QPage::Background,
+                    _ => QPage::Wifi,
+                };
+                m.qpage = page;
+                m.qdata = crate::live::q_load(page, false);
+                m.qauto = true;
+                if o.panel == "q-wifi-open" {
+                    let open = m.qdata.wifi.as_ref().and_then(|w| w.networks.iter().find(|n| !n.connected).or(w.networks.first()).map(|n| n.ssid.clone()));
+                    m.qopen = Some(open.unwrap_or_else(|| crate::qpages::HIDDEN.to_string()));
+                    m.qmsg = m.qopen.clone().map(|k| (k, "Wrong password".to_string(), true));
+                }
+                if page == QPage::Bt {
+                    m.qopen = m.qdata.bt.as_ref().and_then(|v| v.first()).map(|d| d.id.clone());
+                }
+                let _ = draw_quick(&cv, &t, &mut m, &mut icons, lay.status_isl, s, Some(&blurred));
+            }
+            "tip-quick" | "tip-clock" => {
+                let hh = if o.panel == "tip-clock" { Hit::Clock } else { Hit::Quick };
+                let anchor = lay.hits.iter().find(|(_, x)| *x == hh).map(|(r, _)| *r).unwrap_or(lay.status_isl);
+                let text = tip_text(&m, hh, &dock).unwrap_or_default();
+                let _ = draw_tip(&cv, &t, &m, &text, anchor, w as f32, s);
+            }
+            "menu-lang" | "menu-bar" | "menu-clock" => {
+                let (kind, want) = match o.panel.as_str() {
+                    "menu-lang" => (BarMenu::Lang, Some(Hit::Lang)),
+                    "menu-clock" => (BarMenu::Clock, Some(Hit::Clock)),
+                    _ => (BarMenu::Bar, None),
+                };
+                m.layouts = rtbcore::settings::keyboard_layouts();
+                let rows = bar_menu(kind, &m);
+                let anchor = want.and_then(|wh| lay.hits.iter().find(|(_, x)| *x == wh).map(|(r, _)| *r)).unwrap_or(R::new(lay.apps_isl.cx() + 200.0 * s, lay.apps_isl.y, 2.0, 2.0));
+                let _ = draw_menu(&cv, &t, &m, &rows, anchor, w as f32, s, None);
+            }
+            "quick" | "quick-ai-done" | "quick-ai-working" | "quick-ai-error" => {
+                m.ai_prompt = "Misty mountains at dawn, soft light".into();
+                m.ai = match o.panel.as_str() {
+                    "quick-ai-done" => AiState::Done(m.status.background.current.clone()),
+                    "quick-ai-working" => AiState::Working(std::time::Instant::now() - std::time::Duration::from_millis(500)),
+                    "quick-ai-error" => AiState::Failed("Add your Gemini key in Settings".into()),
+                    _ => AiState::Idle,
+                };
+                if o.panel == "quick" {
+                    m.ai_prompt.clear();
+                }
                 let _ = draw_quick(&cv, &t, &mut m, &mut icons, lay.status_isl, s, Some(&blurred));
             }
             _ => {}

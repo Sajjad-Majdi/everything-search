@@ -297,7 +297,16 @@ pub fn icons() -> Vec<TrayIcon> {
     HOST.with(|x| {
         let mut b = x.borrow_mut();
         let Some(h) = b.as_mut() else { return vec![] };
-        h.icons.retain(|t| unsafe { IsWindow(Some(HWND(t.owner as *mut _))).as_bool() });
+        // an app that died without removing its icon: drop our copy of the icon too
+        h.icons.retain(|t| {
+            let alive = unsafe { IsWindow(Some(HWND(t.owner as *mut _))).as_bool() };
+            if !alive && t.icon != 0 {
+                unsafe {
+                    let _ = DestroyIcon(HICON(t.icon as *mut _));
+                }
+            }
+            alive
+        });
         h.icons.iter().filter(|t| !t.hidden).cloned().collect()
     })
 }

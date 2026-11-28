@@ -14,8 +14,14 @@ use windows::Win32::Graphics::DirectComposition::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
+use windows::System::{DispatcherQueue, DispatcherQueueController};
+use windows::UI::Composition::Desktop::DesktopWindowTarget;
+use windows::UI::Composition::{CompositionBackdropBrush, Compositor, ContainerVisual, RectangleClip, SpriteVisual};
+use windows::Win32::Graphics::Dwm::{DWMWA_USE_HOSTBACKDROPBRUSH, DwmSetWindowAttribute};
+use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
+use windows::Win32::System::WinRT::{CreateDispatcherQueueController, DQTAT_COM_NONE, DQTYPE_THREAD_CURRENT, DispatcherQueueOptions};
 use windows::core::{Interface, PCWSTR};
-use windows_numerics::{Matrix3x2, Vector2};
+use windows_numerics::{Matrix3x2, Vector2, Vector3};
 
 static VAZIR: &[u8] = include_bytes!("../assets/Vazirmatn-Regular.ttf");
 
@@ -66,6 +72,10 @@ impl R {
     }
     pub fn inset(&self, dx: f32, dy: f32) -> R {
         R::new(self.x + dx, self.y + dy, (self.w - 2.0 * dx).max(0.0), (self.h - 2.0 * dy).max(0.0))
+    }
+    /// Whole pixels: origin rounded, size rounded (sharp edges, text and icons).
+    pub fn snap(&self) -> R {
+        R::new(self.x.round(), self.y.round(), self.w.round(), self.h.round())
     }
     pub fn d2(&self) -> D2D_RECT_F {
         D2D_RECT_F { left: self.x, top: self.y, right: self.x + self.w, bottom: self.y + self.h }
@@ -168,6 +178,13 @@ impl<'a> Canvas<'a> {
             let dc = dev.d2dev.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
             dc.SetDpi(96.0, 96.0);
             dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            // sharp small text (Sajjad: the Start page looked low resolution): grayscale text on glass cannot use
+            // ClearType, so stems are grid-fitted to whole pixels and the grayscale contrast is raised
+            if let Ok(f3) = dev.dw.cast::<IDWriteFactory3>() {
+                if let Ok(p) = f3.CreateCustomRenderingParams(1.8, 1.0, 1.0, 0.0, DWRITE_PIXEL_GEOMETRY_FLAT, DWRITE_RENDERING_MODE1_NATURAL_SYMMETRIC, DWRITE_GRID_FIT_MODE_ENABLED) {
+                    dc.SetTextRenderingParams(&p);
+                }
+            }
             let brush = dc.CreateSolidColorBrush(&C(0.0, 0.0, 0.0, 1.0).d2(), None)?;
             Ok(Canvas { dev, dc, brush, formats: RefCell::new(HashMap::new()) })
         }
@@ -237,12 +254,46 @@ impl<'a> Canvas<'a> {
 
     /// Soft shadow under a rounded shape (widening translucent layers; no blur effect needed).
     pub fn shadow(&self, r: R, rad: f32, dy: f32, spread: f32, alpha: f32) {
-        let n = 10;
+        // many thin layers, each faint: together a soft falloff (about alpha * 0.3 at the edge, nothing at `spread`)
+        let n = 20;
         for i in (0..n).rev() {
             let t = (i + 1) as f32 / n as f32;
             let e = spread * t;
-            let rr = R::new(r.x - e, r.y - e * 0.5 + dy, r.w + e * 2.0, r.h + e * 1.6);
-            self.fill_round(rr, rad + e, C(0.02, 0.04, 0.08, alpha * 0.22 * (1.0 - t) * (1.0 - t)));
+            let rr = R::new(r.x - e, r.y - e * 0.45 + dy, r.w + e * 2.0, r.h + e * 1.3);
+            self.fill_round(rr, rad + e, C(0.02, 0.04, 0.08, alpha * 0.30 * 3.0 / n as f32 * (1.0 - t) * (1.0 - t)));
+        }
+    }
+
+    /// The shadow of a rounded shape, drawn only outside it: under see-through glass nothing of it shows (a shadow
+    /// drawn under the glass made a dark middle and a light rim, Sajjad 2026-11-28).
+    pub fn shadow_outside(&self, r: R, rad: f32, dy: f32, spread: f32, alpha: f32) {
+        // no shadow asked for (a live window draws its glass only; the shade window draws the shadows)
+        if alpha <= 0.0 {
+            return;
+        }
+        unsafe {
+            let big = R::new(r.x - spread * 3.0, r.y - spread * 3.0, r.w + spread * 6.0, r.h + spread * 6.0);
+            let Ok(outer) = self.dev.d2.CreateRectangleGeometry(&big.d2()) else { return };
+            let Ok(inner) = self.dev.d2.CreateRoundedRectangleGeometry(&D2D1_ROUNDED_RECT { rect: r.d2(), radiusX: rad, radiusY: rad }) else { return };
+            let Ok(path) = self.dev.d2.CreatePathGeometry() else { return };
+            let Ok(sink) = path.Open() else { return };
+            if outer.CombineWithGeometry(&inner, D2D1_COMBINE_MODE_EXCLUDE, None, 0.25, &sink).is_err() || sink.Close().is_err() {
+                return;
+            }
+            let mut params = D2D1_LAYER_PARAMETERS {
+                contentBounds: big.d2(),
+                geometricMask: std::mem::ManuallyDrop::new(Some(path.cast().unwrap())),
+                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                maskTransform: Matrix3x2::identity(),
+                opacity: 1.0,
+                opacityBrush: std::mem::ManuallyDrop::new(None),
+                layerOptions: D2D1_LAYER_OPTIONS_NONE,
+            };
+            let rt: &ID2D1RenderTarget = &self.dc;
+            rt.PushLayer(&params, None);
+            std::mem::ManuallyDrop::drop(&mut params.geometricMask);
+            self.shadow(r, rad, dy, spread, alpha);
+            rt.PopLayer();
         }
     }
 
@@ -310,7 +361,7 @@ impl<'a> Canvas<'a> {
     pub fn clip_round(&self, r: R, rad: f32) -> bool {
         unsafe {
             let Ok(g) = self.dev.d2.CreateRoundedRectangleGeometry(&D2D1_ROUNDED_RECT { rect: r.d2(), radiusX: rad, radiusY: rad }) else { return false };
-            let params = D2D1_LAYER_PARAMETERS {
+            let mut params = D2D1_LAYER_PARAMETERS {
                 contentBounds: r.d2(),
                 geometricMask: std::mem::ManuallyDrop::new(Some(g.cast().unwrap())),
                 maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
@@ -321,6 +372,8 @@ impl<'a> Canvas<'a> {
             };
             let rt: &ID2D1RenderTarget = &self.dc;
             rt.PushLayer(&params, None);
+            // the layer holds its own reference: ours goes now (one geometry leaked per call before)
+            std::mem::ManuallyDrop::drop(&mut params.geometricMask);
             true
         }
     }
@@ -362,7 +415,8 @@ impl<'a> Canvas<'a> {
         }
         let coll = if font == Font::Fa { self.dev.fa_collection() } else { None };
         let family = match font {
-            Font::Ui => "Segoe UI Variable Text".to_string(),
+            // the "Small" optical size is drawn for small text: wider, crisper letters at 100% scale
+            Font::Ui => if size < 13.6 { "Segoe UI Variable Small" } else { "Segoe UI Variable Text" }.to_string(),
             Font::Display => "Segoe UI Variable Display".to_string(),
             Font::Icon => self.dev.icon_family.clone(),
             Font::Fa => if coll.is_some() { "Vazirmatn" } else { "Segoe UI" }.to_string(),
@@ -414,6 +468,43 @@ impl<'a> Canvas<'a> {
         // a little room above and below so Persian dots and descenders are never cut
         let rr = R::new(r.x, r.y - size * 0.3, r.w, r.h + size * 0.6);
         unsafe { self.dc.DrawText(&w, &f, &rr.d2(), self.b(c), D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL) };
+    }
+
+    /// Text that may wrap to `lines` lines inside `r` (from its top), centred; the last line ends with an ellipsis.
+    pub fn text_wrap(&self, s: &str, r: R, size: f32, weight: u32, c: C, lines: u32) {
+        if s.is_empty() || r.w <= 1.0 {
+            return;
+        }
+        let rtl = is_rtl_text(s);
+        let Some(f) = self.format(if rtl { Font::Fa } else { Font::Ui }, size, weight, Align::Center, rtl) else { return };
+        let w: Vec<u16> = s.encode_utf16().collect();
+        let line_h = (size * if rtl { 1.6 } else { 1.34 }).round();
+        unsafe {
+            let Ok(l) = self.dev.dw.CreateTextLayout(&w, &f, r.w, line_h * lines as f32) else { return };
+            let _ = l.SetWordWrapping(DWRITE_WORD_WRAPPING_EMERGENCY_BREAK);
+            let _ = l.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+            let _ = l.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, line_h, line_h * 0.78);
+            self.dc.DrawTextLayout(Vector2 { X: r.x, Y: r.y }, &l, self.b(c), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        }
+    }
+
+    /// Like `text_wrap`, with its own alignment (Persian lists: right).
+    #[allow(clippy::too_many_arguments)]
+    pub fn text_wrap_at(&self, s: &str, r: R, size: f32, weight: u32, c: C, lines: u32, align: Align) {
+        if s.is_empty() || r.w <= 1.0 {
+            return;
+        }
+        let rtl = is_rtl_text(s);
+        let Some(f) = self.format(if rtl { Font::Fa } else { Font::Ui }, size, weight, align, rtl) else { return };
+        let w: Vec<u16> = s.encode_utf16().collect();
+        let line_h = (size * if rtl { 1.6 } else { 1.34 }).round();
+        unsafe {
+            let Ok(l) = self.dev.dw.CreateTextLayout(&w, &f, r.w, line_h * lines as f32) else { return };
+            let _ = l.SetWordWrapping(DWRITE_WORD_WRAPPING_EMERGENCY_BREAK);
+            let _ = l.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+            let _ = l.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, line_h, line_h * 0.78);
+            self.dc.DrawTextLayout(Vector2 { X: r.x, Y: r.y }, &l, self.b(c), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        }
     }
 
     /// Width of a text run.
@@ -480,9 +571,16 @@ impl<'a> Canvas<'a> {
         unsafe { rt.CreateBitmap(D2D_SIZE_U { width: w, height: h }, Some(px.as_ptr() as *const _), w * 4, &props).ok() }
     }
 
+    /// Draw a bitmap into `r`, snapped to whole pixels: 1:1 when the sizes match (crisp icons), else a
+    /// high-quality resample (the shell often hands back a bigger icon than asked for).
     pub fn bitmap(&self, bmp: &ID2D1Bitmap, r: R, opacity: f32) {
-        let rt: &ID2D1RenderTarget = &self.dc;
-        unsafe { rt.DrawBitmap(bmp, Some(&r.d2()), opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None) };
+        let r = r.snap();
+        unsafe {
+            let px = bmp.GetPixelSize();
+            let same = px.width as f32 == r.w && px.height as f32 == r.h;
+            let mode = if same { D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR } else { D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC };
+            self.dc.DrawBitmap(bmp, Some(&r.d2()), opacity, mode, None, None);
+        }
     }
 
     /// Cover `r` with the bitmap (crop to fill, like CSS background-size: cover).
@@ -572,6 +670,159 @@ impl Offscreen {
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// the blurred backdrop of glass
+
+struct Comp {
+    comp: Compositor,
+    _queue: Option<DispatcherQueueController>,
+}
+
+thread_local! {
+    static COMP: RefCell<Option<Comp>> = const { RefCell::new(None) };
+}
+
+/// The thread's compositor (made once). It needs a dispatcher queue on its thread; the message loop feeds it.
+fn compositor() -> windows::core::Result<Compositor> {
+    COMP.with(|c| {
+        if let Some(c) = c.borrow().as_ref() {
+            return Ok(c.comp.clone());
+        }
+        let queue = if DispatcherQueue::GetForCurrentThread().is_ok() {
+            None
+        } else {
+            let o = DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_NONE };
+            Some(unsafe { CreateDispatcherQueueController(o) }?)
+        };
+        let comp = Compositor::new()?;
+        *c.borrow_mut() = Some(Comp { comp: comp.clone(), _queue: queue });
+        Ok(comp)
+    })
+}
+
+/// The blurred screen behind a window, shown only inside one rounded shape: the body of liquid glass.
+///
+/// DWM's own acrylic (SetWindowCompositionAttribute) cannot do this: it fills the whole window rectangle, and a
+/// window region does not clip it. Round islands then showed raw blur in their four corners, a pale outline
+/// (Sajjad, 2026-11-28). Here a Windows.UI.Composition visual holds the host backdrop brush (Windows 11 blurs
+/// it already) under the window's own picture, clipped to the shape with smooth edges. The shape moves and
+/// grows without any window call.
+pub struct Backdrop {
+    hwnd: HWND,
+    comp: Compositor,
+    target: DesktopWindowTarget,
+    root: ContainerVisual,
+    vis: SpriteVisual,
+    brush: CompositionBackdropBrush,
+    clip: RectangleClip,
+    last: Option<(R, f32, f32)>,
+}
+
+impl Backdrop {
+    /// Fails on Windows 10 (no host backdrop for desktop windows): the caller then uses DWM's acrylic.
+    pub fn new(hwnd: HWND) -> windows::core::Result<Backdrop> {
+        let comp = compositor()?;
+        unsafe {
+            let on = windows::core::BOOL(1);
+            DwmSetWindowAttribute(hwnd, DWMWA_USE_HOSTBACKDROPBRUSH, &on as *const _ as *const _, 4)?;
+            // the window's own picture is the topmost target; this one lies under it
+            let target = comp.cast::<ICompositorDesktopInterop>()?.CreateDesktopWindowTarget(hwnd, false)?;
+            let root = comp.CreateContainerVisual()?;
+            target.SetRoot(&root)?;
+            let brush = comp.CreateHostBackdropBrush()?;
+            let vis = comp.CreateSpriteVisual()?;
+            // tests: RTB_GLASS_TEST=RRGGBB paints the shape in one colour instead of the screen behind, so a
+            // capture of the window alone (which never holds the screen behind it) shows where the blur goes
+            match std::env::var("RTB_GLASS_TEST").ok().and_then(|s| u32::from_str_radix(&s, 16).ok()) {
+                Some(c) => vis.SetBrush(&comp.CreateColorBrushWithColor(windows::UI::Color { A: 255, R: (c >> 16) as u8, G: (c >> 8) as u8, B: c as u8 })?)?,
+                None => vis.SetBrush(&brush)?,
+            }
+            vis.SetIsVisible(false)?;
+            let z = Vector2 { X: 0.0, Y: 0.0 };
+            let clip = comp.CreateRectangleClipWithSidesAndRadius(0.0, 0.0, 0.0, 0.0, z, z, z, z)?;
+            vis.SetClip(&clip)?;
+            root.Children()?.InsertAtTop(&vis)?;
+            Ok(Backdrop { hwnd, comp, target, root, vis, brush, clip, last: None })
+        }
+    }
+
+    /// The glass shape in window coordinates with its corner radius (None: no blur), and how strongly it shows
+    /// (a page fading in). True when something changed: `commit` then sends it.
+    pub fn set(&mut self, shape: Option<(R, f32)>, opacity: f32) -> bool {
+        let want = shape.filter(|(r, _)| r.w > 0.0 && r.h > 0.0).map(|(r, rad)| (r, rad.min(r.w / 2.0).min(r.h / 2.0).max(0.0), opacity.clamp(0.0, 1.0)));
+        if want == self.last {
+            return false;
+        }
+        self.last = want;
+        let _ = (|| -> windows::core::Result<()> {
+            let Some((r, rad, op)) = want else { return self.vis.SetIsVisible(false) };
+            self.vis.SetOffset(Vector3 { X: r.x, Y: r.y, Z: 0.0 })?;
+            self.vis.SetSize(Vector2 { X: r.w, Y: r.h })?;
+            self.clip.SetRight(r.w)?;
+            self.clip.SetBottom(r.h)?;
+            let v = Vector2 { X: rad, Y: rad };
+            self.clip.SetTopLeftRadius(v)?;
+            self.clip.SetTopRightRadius(v)?;
+            self.clip.SetBottomRightRadius(v)?;
+            self.clip.SetBottomLeftRadius(v)?;
+            self.vis.SetOpacity(op)?;
+            self.vis.SetIsVisible(true)
+        })();
+        true
+    }
+
+    /// Send the changes to DWM now. Call it right after the window's `present`, so the shape and the picture
+    /// drawn for it reach the screen in the same frame.
+    pub fn commit(&self) {
+        let _ = self.comp.RequestCommitAsync();
+    }
+}
+
+impl Drop for Backdrop {
+    fn drop(&mut self) {
+        // the window may be gone already: every step is best effort
+        let _ = self.target.SetRoot(None);
+        let _ = self.vis.Close();
+        let _ = self.clip.Close();
+        let _ = self.brush.Close();
+        let _ = self.root.Close();
+        let _ = self.target.Close();
+        unsafe {
+            let off = windows::core::BOOL(0);
+            let _ = DwmSetWindowAttribute(self.hwnd, DWMWA_USE_HOSTBACKDROPBRUSH, &off as *const _ as *const _, 4);
+        }
+    }
+}
+
+/// False while Windows shows no transparency at all: the user turned Transparency effects off, energy saver is
+/// on, high contrast is on, or this is a remote session. DWM then paints the host backdrop solid black, so glass
+/// must draw its solid surface instead.
+pub fn blur_allowed() -> bool {
+    use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_REMOTESESSION, SPI_GETHIGHCONTRAST, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW};
+    #[repr(C)]
+    struct HighContrast {
+        size: u32,
+        flags: u32,
+        scheme: *mut u16,
+    }
+    unsafe {
+        if windows::UI::ViewManagement::UISettings::new().and_then(|s| s.AdvancedEffectsEnabled()) == Ok(false) {
+            return false;
+        }
+        let mut p = SYSTEM_POWER_STATUS::default();
+        // SystemStatusFlag 1 = battery saver / energy saver on
+        if GetSystemPowerStatus(&mut p).is_ok() && p.SystemStatusFlag == 1 {
+            return false;
+        }
+        let mut hc = HighContrast { size: size_of::<HighContrast>() as u32, flags: 0, scheme: std::ptr::null_mut() };
+        if SystemParametersInfoW(SPI_GETHIGHCONTRAST, hc.size, Some(&mut hc as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)).is_ok() && hc.flags & 1 != 0 {
+            return false;
+        }
+        GetSystemMetrics(SM_REMOTESESSION) == 0
+    }
+}
+
 /// A window's DirectComposition swap chain (premultiplied alpha: transparent where nothing is drawn).
 pub struct Swap {
     swap: IDXGISwapChain1,
@@ -626,22 +877,65 @@ impl Swap {
         }
     }
 
+    /// Make room for a `w` x `h` frame. The buffer only grows (in 64 px steps) and shrinks only when far too big:
+    /// a new buffer is empty until the next present, and a window that changes size every frame (the magnifier,
+    /// the folding status island) blinked with each one. A window shows only its own size of the buffer.
     pub fn resize(&mut self, cv: &Canvas, w: u32, h: u32) -> windows::core::Result<()> {
-        if (w.max(1), h.max(1)) == self.size {
+        let (w, h) = (w.max(1), h.max(1));
+        let fits = w <= self.size.0 && h <= self.size.1;
+        let far_too_big = self.size.0 > w * 2 + 256 || self.size.1 > h * 2 + 256;
+        if fits && !far_too_big {
             return Ok(());
         }
+        let step = |v: u32| v.div_ceil(64) * 64;
+        let (nw, nh) = (step(w), step(h));
         unsafe {
             cv.dc.SetTarget(None);
-            self.swap.ResizeBuffers(0, w.max(1), h.max(1), DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0))?;
+            self.swap.ResizeBuffers(0, nw, nh, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0))?;
         }
-        self.size = (w.max(1), h.max(1));
+        self.size = (nw, nh);
         self.bind(cv)
     }
 
     /// Show the frame (D3D11 keeps buffer 0 pointing at the current back buffer, so the binding stays valid).
-    pub fn present(&self) {
+    /// Show the frame. False when the graphics device is gone (driver update, GPU reset): everything must be
+    /// made again on a new device.
+    pub fn present(&self) -> bool {
         unsafe {
-            let _ = self.swap.Present(1, DXGI_PRESENT(0));
+            // no wait for the vertical blank: DWM composes at its own pace, and the UI thread never stalls on a
+            // present (a hidden or idle desktop can hold a vsync wait for 250 ms)
+            let hr = self.swap.Present(0, DXGI_PRESENT(0));
+            !(hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::*;
+
+    /// The backdrop visual's whole call chain, on a window that is never shown (nothing appears on the screen).
+    /// It needs Windows 11: there every call must succeed.
+    #[test]
+    fn backdrop_visual_is_made_and_shaped() {
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+            let h = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP | WS_EX_NOACTIVATE, windows::core::w!("STATIC"), windows::core::w!(""), WS_POPUP, 0, 0, 200, 80, None, None, None, None).unwrap();
+            let mut b = Backdrop::new(h).expect("backdrop visual (Windows 11)");
+            let pill = Some((R::new(0.0, 0.0, 200.0, 54.0), 18.0));
+            assert!(b.set(pill, 1.0));
+            // the same shape again is no change: nothing is sent
+            assert!(!b.set(pill, 1.0));
+            // a radius wider than the shape is cut to a full pill
+            assert!(b.set(Some((R::new(0.0, 0.0, 200.0, 20.0), 18.0)), 1.0));
+            assert_eq!(b.last, Some((R::new(0.0, 0.0, 200.0, 20.0), 10.0, 1.0)));
+            assert!(b.set(None, 1.0));
+            b.commit();
+            drop(b);
+            let _ = DestroyWindow(h);
+        }
+        // only that it answers (the answer depends on the PC's settings)
+        let _ = blur_allowed();
     }
 }

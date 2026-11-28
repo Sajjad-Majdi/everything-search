@@ -11,6 +11,48 @@ pub const EDGE: f32 = 8.0;
 pub const RAD: f32 = 18.0;
 pub const TILE: f32 = 44.0;
 pub const ICON: f32 = 28.0;
+/// Dock magnification (like macOS): the tile under the pointer grows to this size, its neighbours less, over
+/// this many tiles on each side
+pub const MAG_MAX: f32 = 1.7;
+pub const MAG_SPAN: f32 = 3.0;
+/// room above the apps island for the grown icons
+pub const MAG_ROOM: f32 = 34.0;
+/// the folded status island's handle: a hover strip at the screen's right edge
+pub const HANDLE_W: f32 = 10.0;
+/// the language pop: its width, and its times (grow, stay, go back)
+pub const LANG_POP_W: f32 = 58.0;
+pub const LANG_POP_S: (f32, f32, f32) = (0.2, 1.1, 0.3);
+
+/// How far the language pop is out (0 = in the handle .. 1 = full); 0 when there is none.
+pub fn lang_pop_k(m: &Model) -> f32 {
+    let Some(t0) = m.lang_pop else { return 0.0 };
+    let t = t0.elapsed().as_secs_f32();
+    let (a, b, c) = LANG_POP_S;
+    let e = |k: f32| 1.0 - (1.0 - k.clamp(0.0, 1.0)).powi(3);
+    if t < a {
+        e(t / a)
+    } else if t < a + b {
+        1.0
+    } else if t < a + b + c {
+        1.0 - e((t - a - b) / c)
+    } else {
+        0.0
+    }
+}
+
+/// What moves on the bar right now: the magnifier (pointer x, strength 0..1) and the status island's fold
+/// (0 folded to the clock .. 1 open).
+#[derive(Clone, Copy, Debug)]
+pub struct Motion {
+    pub mag: Option<(f32, f32)>,
+    pub fold: f32,
+}
+
+impl Default for Motion {
+    fn default() -> Self {
+        Motion { mag: None, fold: 1.0 }
+    }
+}
 
 // Segoe Fluent Icons
 pub mod g {
@@ -70,22 +112,87 @@ pub enum Hit {
     Clock,
     Activity(usize),
     // launcher
-    Field,
     Result(usize),
     StartApp(usize),
     Recent(usize),
-    Power(usize),
     AllApp(usize),
     LayoutUndo,
+    // Start page
+    StartField,
+    AllAppsBtn,
+    BackBtn,
+    /// a letter heading of All apps (opens the letter grid) / a letter in the grid
+    Letter(usize),
+    LetterPick(usize),
+    StartRecent(usize),
+    User,
+    /// footer buttons: Downloads, Settings, Power
+    Foot(usize),
+    /// a row of the in-page menu
+    Ctx(usize),
+    // search page
+    Scope(usize),
+    RecentSearch(usize),
+    /// quick action k of result i / of recent file i
+    RowAct(usize, usize),
+    /// labelled action k under the best match (an app): Run as administrator, Open file location, pins, ...
+    BestAct(usize),
+    RecentAct(usize, usize),
+    WebSearch,
+    ClearQuery,
+    /// an app inside the open Start folder / the folder's name (click to rename)
+    FolderApp(usize),
+    FolderName,
     // quick panel
     QTile(usize),
     QSlider(usize),
     QMedia(usize),
     QPower,
     QSettings,
-    QQuit,
+    /// background: picture (0) or slideshow (1); a recent picture; pick a file or folder; next picture; fit
+    QBgMode(u8),
+    QBgThumb(usize),
+    QBgPick,
+    QBgNext,
+    QBgFit,
+    /// the background row of the quick panel: opens the Background page
+    QBgOpen,
+    /// a fit chip on the Background page (Windows' position code)
+    QBgFitTo(u8),
+    /// AI wallpaper: the prompt field, Create, Set, Try again, the error line (opens Settings)
+    QAiField,
+    QAiCreate,
+    QAiSet,
+    QAiAgain,
+    QAiError,
+    /// Quick Settings: a tile's page arrow, the sound page arrow; on a page: back, the radio switch, row i,
+    /// button k of row i, "connect automatically", text field (0 key, 1 network name), the settings link, an
+    /// app's mute in the mixer, "turn on Location services"
+    QMore(usize),
+    QSoundMore,
+    QBack,
+    QPageToggle,
+    QRow(usize),
+    QBtn(usize, u8),
+    QCheck,
+    QField(u8),
+    QLink,
+    QMixMute(usize),
+    QLocation,
+    /// settings page: a text field (0 Gemini key, 1 relay address) / clear it
+    SetField(u8),
+    SetClear(u8),
     Workspace(usize),
     WsAdd,
+    /// a Windows virtual desktop (left island "Desktops"), and its "+"
+    Desk(usize),
+    DeskAdd,
+    /// the calendar page: month back / on, a day of the grid, back to today, a footer link
+    CalPrev,
+    CalNext,
+    CalDay(u8),
+    CalToday,
+    CalLink(u8),
     /// right-click menu row
     Menu(usize),
     /// settings page: (option, value)
@@ -108,6 +215,15 @@ pub struct BarLayout {
     pub divider_x: Option<f32>,
     /// the line after Start and Search
     pub lead_divider_x: Option<f32>,
+    /// magnifier: the scale of each dock tile (empty when off), and whether it is showing
+    pub mag: Vec<f32>,
+    pub mag_on: bool,
+    /// the apps island with no magnification (the place its window is made for)
+    pub apps_rest: R,
+    /// the status island is folded away: only its handle line shows
+    pub status_handle: bool,
+    /// folded, showing only a new keyboard language for a moment
+    pub lang_pop: bool,
 }
 
 impl BarLayout {
@@ -120,6 +236,37 @@ impl BarLayout {
     pub fn hit(&self, x: f32, y: f32) -> Option<Hit> {
         self.hits.iter().find(|(r, _)| r.has(x, y)).map(|(_, h)| *h)
     }
+    /// The glass plate of each island, in the order of `islands`: its rectangle and corner radius exactly as
+    /// `draw_bar` draws it (None: the island shows no glass, the folded status handle). The blur behind an
+    /// island and its shadow take their shape from here.
+    pub fn plates(&self, s: f32) -> Vec<Option<(R, f32)>> {
+        let rad = RAD * s;
+        let fit = |r: R, rad: f32| (r, rad.min(r.w / 2.0).min(r.h / 2.0));
+        let mut v = vec![];
+        if self.ws_isl.w > 0.0 {
+            v.push(Some(fit(self.ws_isl, rad)));
+        }
+        if self.apps_isl.w > 0.0 {
+            v.push(Some(fit(self.apps_isl, rad)));
+        }
+        if self.status_isl.w > 0.0 {
+            v.push(if self.status_handle { None } else { Some(fit(self.status_isl, rad)) });
+        }
+        v.extend(self.acts.iter().filter(|r| r.w > 0.0).map(|r| Some(fit(*r, r.h / 2.0))));
+        v
+    }
+}
+
+/// How far each end of the apps island can move out when the magnifier is at full strength. The tiles' growth
+/// follows a raised cosine over MAG_SPAN tiles on each side; such windows, one tile apart, always add up to
+/// MAG_SPAN, so all tiles together never grow by more than (MAG_MAX - 1) * MAG_SPAN tiles.
+pub fn mag_reach(tile: f32) -> f32 {
+    ((MAG_MAX - 1.0) * MAG_SPAN * tile / 2.0).ceil() + 2.0
+}
+
+/// The growth of one tile whose centre is `d` away from the pointer (in units of MAG_SPAN tiles), at strength k.
+fn mag_scale(d: f32, k: f32) -> f32 {
+    if d < 1.0 { 1.0 + (MAG_MAX - 1.0) * k * ((std::f32::consts::PI * d).cos() + 1.0) / 2.0 } else { 1.0 }
 }
 
 pub struct StatusParts {
@@ -131,10 +278,13 @@ pub struct StatusParts {
 fn clock_lines(m: &Model) -> (String, String) {
     let c = &m.clock;
     let month_day = c.gregorian.rsplit_once(',').map(|(a, _)| a.to_string()).unwrap_or_default();
-    (format!("{} {}", c.time, c.ampm), format!("{} · {}", c.jalali, month_day))
+    let _ = month_day;
+    // 24-hour, Persian digits; the date as year/month/day in numbers (the calendar page has the
+    // names) (Sajjad 2026-11-28)
+    (c.time24_fa.clone(), c.jalali_short.clone())
 }
 
-pub fn layout_bar(cv: &Canvas, m: &Model, dock: &[DockItem], w: f32, h: f32, s: f32) -> BarLayout {
+pub fn layout_bar(cv: &Canvas, m: &Model, dock: &[DockItem], w: f32, h: f32, s: f32, mo: &Motion) -> BarLayout {
     let mut lay = BarLayout::default();
     let ih = ISL_H * s;
     let y = h - EDGE * s - ih;
@@ -142,34 +292,69 @@ pub fn layout_bar(cv: &Canvas, m: &Model, dock: &[DockItem], w: f32, h: f32, s: 
     // status island width from its parts
     let (l1, l2) = clock_lines(m);
     let clock_w = cv.measure(&l1, 12.5 * s, 600).max(cv.measure(&l2, 11.0 * s, 400)) + 22.0 * s;
-    let meter_w = if m.cfg.meter { 128.0 * s } else { 0.0 };
+    let meter_w = meter_width(m, s);
     let tray_w = 34.0 * s;
     let lang_w = 40.0 * s;
     let cluster_w = (16.0 * 3.0 + 12.0 * 4.0) * s + if m.status.battery.present { 40.0 * s } else { 0.0 } + 16.0 * s;
     let seps = 3.0 * 7.0 * s;
-    let status_w = pad * 2.0 + tray_w + meter_w + lang_w + cluster_w + clock_w + seps;
+    // whole pixels everywhere on the bar (sharp text and icons)
+    let status_full = (pad * 2.0 + tray_w + meter_w + lang_w + cluster_w + clock_w + seps).round();
+    // folded (option): only the clock; the pointer opens it, the parts slide in from the right
     let sy = if m.cfg.status_top { EDGE * s } else { y };
-    lay.status_isl = R::new(w - EDGE * s - status_w, sy, status_w, ih);
-    // status hits
-    let mut x = lay.status_isl.x + pad;
+    let open = R::new(w - EDGE * s - status_full, sy, status_full, ih);
+    lay.status_isl = if m.cfg.status_fold {
+        // folded: only a thin handle at the screen's right edge, as tall as the strip so the corner reaches it
+        let k = mo.fold.clamp(0.0, 1.0);
+        let hw = (HANDLE_W * s).round();
+        let handle = if m.cfg.status_top { R::new(w - hw, 0.0, hw, sy + ih) } else { R::new(w - hw, sy, hw, h - sy) };
+        lay.status_handle = k < 0.04;
+        let l = |a: f32, b: f32| a + (b - a) * k;
+        let pk = lang_pop_k(m);
+        if lay.status_handle && pk > 0.0 {
+            // folded and the keyboard language changed: a small island with the new language grows from the
+            // corner, stays a moment, and goes back into the handle (Sajjad 2026-11-28)
+            lay.status_handle = false;
+            lay.lang_pop = true;
+            let pill = R::new(w - EDGE * s - LANG_POP_W * s, sy, LANG_POP_W * s, ih);
+            let l = |a: f32, b: f32| a + (b - a) * pk;
+            R::new(l(handle.x, pill.x).round(), l(handle.y, pill.y).round(), l(handle.w, pill.w).round(), l(handle.h, pill.h).round())
+        } else {
+            R::new(l(handle.x, open.x).round(), l(handle.y, open.y).round(), l(handle.w, open.w).round(), l(handle.h, open.h).round())
+        }
+    } else {
+        open
+    };
+    // status hits, placed from the right edge; a part folded out of the island is not there
+    // (the language pop holds only the language)
+    let isl_x = if lay.lang_pop { f32::MAX } else { lay.status_isl.x };
+    if lay.lang_pop {
+        let si = lay.status_isl;
+        lay.hits.push((R::new(si.x + 4.0 * s, si.y + 4.0 * s, (si.w - 8.0 * s).max(0.0), si.h - 8.0 * s), Hit::Lang));
+    }
+    let mut x = open.r() - status_full + pad + (lay.status_isl.r() - open.r()).max(0.0);
     let cell = |x: f32, cw: f32| R::new(x, sy + 4.0 * s, cw, ih - 8.0 * s);
-    lay.hits.push((cell(x, tray_w), Hit::Tray));
+    let push = |hits: &mut Vec<(R, Hit)>, r: R, hh: Hit| {
+        if r.r() > isl_x + 6.0 * s {
+            hits.push((r, hh));
+        }
+    };
+    push(&mut lay.hits, cell(x, tray_w), Hit::Tray);
     x += tray_w + 7.0 * s;
     if meter_w > 0.0 {
-        lay.hits.push((cell(x, meter_w), Hit::Meter));
+        push(&mut lay.hits, cell(x, meter_w), Hit::Meter);
         x += meter_w + 7.0 * s;
     }
-    lay.hits.push((cell(x, lang_w), Hit::Lang));
+    push(&mut lay.hits, cell(x, lang_w), Hit::Lang);
     x += lang_w + 7.0 * s;
-    lay.hits.push((cell(x, cluster_w), Hit::Quick));
+    push(&mut lay.hits, cell(x, cluster_w), Hit::Quick);
     x += cluster_w;
-    lay.hits.push((cell(x, lay.status_isl.r() - pad - x), Hit::Clock));
+    push(&mut lay.hits, cell(x, lay.status_isl.r() - pad - x), Hit::Clock);
 
     // live activities: pills left of the status island (bar row)
     let mut ax = if m.cfg.status_top { w - EDGE * s } else { lay.status_isl.x - 8.0 * s };
     for (i, a) in m.activities.iter().enumerate().take(3) {
         let label = activity_label(a);
-        let pw = (cv.measure(&label, 12.0 * s, 600) + 44.0 * s).min(220.0 * s);
+        let pw = (cv.measure(&label, 12.0 * s, 600) + 44.0 * s).min(220.0 * s).round();
         let r = R::new(ax - pw, y + 6.0 * s, pw, ih - 12.0 * s);
         lay.acts.push(r);
         lay.hits.push((r, Hit::Activity(i)));
@@ -177,16 +362,28 @@ pub fn layout_bar(cv: &Canvas, m: &Model, dock: &[DockItem], w: f32, h: f32, s: 
     }
     let right_limit = if m.cfg.status_top { ax } else { ax.min(lay.status_isl.x - 8.0 * s) };
 
-    // workspaces, far left: names as text, the current one on a plate, "+" at the end
-    let mut wx = EDGE * s + pad;
-    for (i, wsp) in m.ws.list.iter().enumerate() {
-        let ww = cv.measure(&wsp.name, 13.0 * s, 600) + 24.0 * s;
-        lay.hits.push((R::new(wx, y + 9.0 * s, ww, ih - 18.0 * s), Hit::Workspace(i)));
-        wx += ww + 2.0 * s;
+    // the left island: workspaces (names), Windows' desktops (numbers), or nothing; the current one on a plate,
+    // "+" at the end
+    if m.cfg.left < 2 {
+        let mut wx = EDGE * s + pad;
+        if m.cfg.left == 0 {
+            for (i, wsp) in m.ws.list.iter().enumerate() {
+                let ww = (cv.measure(&wsp.name, 13.0 * s, 600) + 24.0 * s).round();
+                lay.hits.push((R::new(wx, y + 9.0 * s, ww, ih - 18.0 * s), Hit::Workspace(i)));
+                wx += ww + 2.0 * s;
+            }
+            lay.hits.push((R::new(wx, y + 9.0 * s, 32.0 * s, ih - 18.0 * s), Hit::WsAdd));
+        } else {
+            for (i, d) in m.vdesks.iter().enumerate() {
+                let ww = (cv.measure(d, 13.0 * s, 600) + 22.0 * s).round().max(34.0 * s);
+                lay.hits.push((R::new(wx, y + 9.0 * s, ww, ih - 18.0 * s), Hit::Desk(i)));
+                wx += ww + 2.0 * s;
+            }
+            lay.hits.push((R::new(wx, y + 9.0 * s, 32.0 * s, ih - 18.0 * s), Hit::DeskAdd));
+        }
+        wx += 32.0 * s + pad;
+        lay.ws_isl = R::new(EDGE * s, y, wx - EDGE * s, ih);
     }
-    lay.hits.push((R::new(wx, y + 9.0 * s, 32.0 * s, ih - 18.0 * s), Hit::WsAdd));
-    wx += 32.0 * s + pad;
-    lay.ws_isl = R::new(EDGE * s, y, wx - EDGE * s, ih);
 
     // ONE centre island (Sajjad): [Start][Search icon] | pinned apps | open apps, exactly centred;
     // tiles shrink (never fold) to fit
@@ -197,7 +394,7 @@ pub fn layout_bar(cv: &Canvas, m: &Model, dock: &[DockItem], w: f32, h: f32, s: 
     let mut tile = TILE * s;
     loop {
         let aw = pad * 2.0 + lead * (tile / (TILE * s)) + n * tile + if has_div { 13.0 * s } else { 0.0 };
-        let ax0 = (w - aw) / 2.0;
+        let ax0 = ((w - aw) / 2.0).round();
         let fits = ax0 >= lay.ws_isl.r() + 8.0 * s && ax0 + aw <= right_limit;
         if fits || tile <= 30.0 * s {
             lay.apps_isl = R::new(ax0, y, aw, ih);
@@ -206,6 +403,23 @@ pub fn layout_bar(cv: &Canvas, m: &Model, dock: &[DockItem], w: f32, h: f32, s: 
         tile -= 1.0 * s;
     }
     lay.tile = tile;
+    lay.apps_rest = lay.apps_isl;
+    // magnifier (macOS Dock): tiles near the pointer grow (a cosine falloff over MAG_SPAN tiles on each side);
+    // the island widens around its centre and the icons grow upward out of it
+    let mut scales = vec![1.0f32; dock.len()];
+    if let Some((px, k)) = mo.mag.filter(|(_, k)| *k > 0.001) {
+        let mut cx = lay.apps_isl.x + pad + 2.0 * tile + if dock.is_empty() { 0.0 } else { 13.0 * s };
+        for (i, sc) in scales.iter_mut().enumerate() {
+            if has_div && i == pinned {
+                cx += 13.0 * s;
+            }
+            *sc = mag_scale((px - (cx + tile / 2.0)).abs() / (MAG_SPAN * tile), k);
+            cx += tile;
+        }
+        let extra: f32 = scales.iter().map(|v| (v - 1.0) * tile).sum();
+        lay.apps_isl = R::new((lay.apps_isl.x - extra / 2.0).round(), y, (lay.apps_isl.w + extra).round(), ih);
+        lay.mag_on = extra > 0.0;
+    }
     let ty = y + (ih - tile) / 2.0;
     let mut tx = lay.apps_isl.x + pad;
     lay.hits.push((R::new(tx, ty, tile, tile), Hit::Start));
@@ -221,9 +435,11 @@ pub fn layout_bar(cv: &Canvas, m: &Model, dock: &[DockItem], w: f32, h: f32, s: 
             lay.divider_x = Some(tx + 6.5 * s);
             tx += 13.0 * s;
         }
-        lay.hits.push((R::new(tx, ty, tile, tile), Hit::Dock(i)));
-        tx += tile;
+        let tw = tile * scales[i];
+        lay.hits.push((R::new(tx, ty, tw, tile), Hit::Dock(i)));
+        tx += tw;
     }
+    lay.mag = scales;
     lay
 }
 
@@ -239,16 +455,42 @@ pub fn activity_label(a: &rtbcore::progress::Activity) -> String {
     }
 }
 
+/// The magnifier window above the apps island: the app icons at their grown sizes, standing on the same base
+/// line as the small ones (they grow upward, like the macOS Dock). `lay` is in strip coordinates.
+pub fn draw_mag(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, dock: &[DockItem], lay: &BarLayout, s: f32) {
+    let icon_px = (ICON * s * (lay.tile / (TILE * s))).round();
+    // one sharp bitmap at the biggest size, drawn smaller for the others
+    let big = (icon_px * MAG_MAX).round() as u32;
+    for (r, h) in &lay.hits {
+        let Hit::Dock(i) = *h else { continue };
+        let Some(d) = dock.get(i) else { continue };
+        let sc = lay.mag.get(i).copied().unwrap_or(1.0);
+        let size = (icon_px * sc).round();
+        let bottom = r.cy() + icon_px / 2.0 - 2.0 * s;
+        let ir = R::new((r.cx() - size / 2.0).round(), (bottom - size).round(), size, size);
+        // an icon out of the magnifier's reach keeps its own 1:1 picture: it looks exactly as it does at rest
+        // (drawn smaller from the big picture it changed a little each time the magnifier came and went)
+        match icons.get(cv, m, &d.icon, if size == icon_px { icon_px as u32 } else { big }) {
+            Some(b) => cv.bitmap(&b, ir, 1.0),
+            None => {
+                cv.fill_round(ir, 7.0 * s * sc, t.tile);
+                cv.text(&d.name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default(), ir, 13.0 * s * sc, 600, Align::Center, t.text);
+            }
+        }
+    }
+}
+
 /// Liquid glass: soft shadow, the (blurred) backdrop, a tint, a sheen on the upper half, a light top edge.
 pub fn glass(cv: &Canvas, t: &Theme, r: R, rad: f32, s: f32, backdrop: Option<&ID2D1Image>, strong: bool, blur: bool) {
-    cv.shadow(r, rad, 6.0 * s, 16.0 * s, t.shadow);
-    if let Some(img) = backdrop {
+    cv.shadow_outside(r, rad, 3.0 * s, 20.0 * s, t.glass_shadow);
+    // Transparency Off: a solid surface, nothing of the screen behind
+    if let Some(img) = backdrop.filter(|_| blur) {
         if cv.clip_round(r, rad) {
             cv.draw_image(img);
             cv.pop_layer();
         }
     }
-    let tint = if !blur && backdrop.is_none() { t.solid } else if strong { t.glass_strong } else { t.glass };
+    let tint = if !blur { t.solid } else if strong { t.glass_strong } else { t.glass };
     cv.fill_round(r, rad, tint);
     cv.fill_round_vgrad(r, rad, t.sheen, t.sheen.a(0.0), 0.55);
     cv.stroke_round_vgrad(r, rad, t.edge_top, t.edge_bottom, 1.0_f32.max(s.floor()));
@@ -264,7 +506,9 @@ impl IconCache {
             return b.clone();
         }
         let b = m.icon(key, size).and_then(|img| cv.make_bitmap(img.w, img.h, &img.px));
-        self.0.insert(k, b.clone());
+        if b.is_some() || !key.starts_with("thumb:") {
+            self.0.insert(k, b.clone());
+        }
         b
     }
 }
@@ -296,10 +540,29 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
     let blur = m.cfg.blur;
     let rad = RAD * s;
     let hov = |h: Hit| hover == Some(h);
-    // workspaces
-    glass(cv, t, lay.ws_isl, rad, s, backdrop, false, blur);
+    // the left island (workspaces or desktops)
+    if lay.ws_isl.w > 0.0 {
+        glass(cv, t, lay.ws_isl, rad, s, backdrop, false, blur);
+    }
     for (r, h) in &lay.hits {
         match *h {
+            Hit::Desk(i) => {
+                let cur = i == m.vdesk_cur;
+                if cur {
+                    cv.fill_round(*r, 11.0 * s, t.tile.mix(t.hover, 0.5));
+                    cv.stroke_round(*r, 11.0 * s, t.tile_border, 1.0);
+                } else if hov(*h) {
+                    cv.fill_round(*r, 11.0 * s, t.hover);
+                }
+                let name = m.vdesks.get(i).cloned().unwrap_or_default();
+                cv.text_mixed(&name, *r, 13.0 * s, if cur { 600 } else { 500 }, Align::Center, if cur { t.text } else { t.text2 });
+            }
+            Hit::DeskAdd => {
+                if hov(*h) {
+                    cv.fill_round(*r, 11.0 * s, t.hover);
+                }
+                cv.glyph(g::ADD, *r, 12.0 * s, t.text2);
+            }
             Hit::Workspace(i) => {
                 let cur = i == m.ws.cur;
                 if cur {
@@ -350,9 +613,26 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
         cv.line(dx, lay.apps_isl.y + 14.0 * s, dx, lay.apps_isl.b() - 14.0 * s, t.line, 1.0);
     }
     let icon_px = (ICON * s * (lay.tile / (TILE * s))).round() as u32;
-    for (r, h) in &lay.hits {
+    let carried = m.ddrag.clone();
+    for (r0, h) in &lay.hits {
         let Hit::Dock(i) = *h else { continue };
         let d = &dock[i];
+        // tiles slide to a new place (a drag, a window that opened or closed); the magnifier moves them itself
+        let key = format!("dk:{}", d.key);
+        // (eased relative to the island: an island that glides carries its tiles at once)
+        let x0 = lay.apps_isl.x;
+        let x = if lay.mag_on {
+            m.fxb.snap(&key, r0.x - x0);
+            r0.x
+        } else {
+            x0 + m.fxb.get(&key, r0.x - x0, 0.16)
+        };
+        let rr = R::new(x, r0.y, r0.w, r0.h);
+        let r = &rr;
+        // the carried app is drawn at the pointer (below)
+        if carried.as_ref().is_some_and(|c| d.app_id.as_deref() == Some(c.0.as_str())) {
+            continue;
+        }
         if d.active {
             cv.fill_round(*r, 13.0 * s, t.accent_soft.a(t.accent_soft.3 * 0.8));
         } else if hov(*h) && m.hover_glide.is_none() {
@@ -362,11 +642,13 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
             cv.fill_round(*r, 13.0 * s, t.warn.a(0.20));
         }
         let ir = R::new(r.cx() - icon_px as f32 / 2.0, r.cy() - icon_px as f32 / 2.0 - 2.0 * s, icon_px as f32, icon_px as f32);
-        match icons.get(cv, m, &d.icon, icon_px) {
-            Some(b) => cv.bitmap(&b, ir, 1.0),
-            None => {
-                cv.fill_round(ir, 7.0 * s, t.tile);
-                cv.text(&d.name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default(), ir, 13.0 * s, 600, Align::Center, t.text);
+        if !lay.mag_on {
+            match icons.get(cv, m, &d.icon, icon_px) {
+                Some(b) => cv.bitmap(&b, ir, 1.0),
+                None => {
+                    cv.fill_round(ir, 7.0 * s, t.tile);
+                    cv.text(&d.name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default(), ir, 13.0 * s, 600, Align::Center, t.text);
+                }
             }
         }
         // marks: dim dot = open, accent pill = in front, warm = asks for attention
@@ -379,6 +661,34 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
                 cv.fill_round(R::new(r.cx() - 7.0 * s, my - 1.5 * s, 3.0 * s, 3.0 * s), 1.5 * s, c);
             }
         }
+    }
+    // the carried app: lifted under the pointer; above the bar it fades and shows a minus (dropped there it unpins)
+    if let Some((id, px, off)) = carried {
+        let found = lay.hits.iter().find_map(|(r, h)| match h {
+            Hit::Dock(i) => dock.get(*i).filter(|d| d.app_id.as_deref() == Some(id.as_str())).map(|d| (*r, d.clone())),
+            _ => None,
+        });
+        if let Some((r, d)) = found {
+            let cx = px.clamp(lay.apps_isl.x + r.w / 2.0, lay.apps_isl.r() - r.w / 2.0);
+            let rr = R::new(cx - r.w / 2.0, r.y - 2.0 * s, r.w, r.h);
+            let a = if off { 0.45 } else { 1.0 };
+            cv.fill_round(rr, 13.0 * s, t.hover.a(t.hover.3 * 1.6 * a));
+            let ir = R::new((rr.cx() - icon_px as f32 / 2.0).round(), (rr.cy() - icon_px as f32 / 2.0 - 2.0 * s).round(), icon_px as f32, icon_px as f32);
+            if let Some(b) = icons.get(cv, m, &d.icon, icon_px) {
+                cv.bitmap(&b, ir, a);
+            }
+            if off {
+                let c = (ir.r() - 1.0 * s, ir.y + 1.0 * s);
+                cv.circle(c.0, c.1, 7.0 * s, t.danger, true, 0.0);
+                cv.line(c.0 - 3.5 * s, c.1, c.0 + 3.5 * s, c.1, C(1.0, 1.0, 1.0, 1.0), 1.6 * s);
+            }
+        }
+    }
+    // a Start page app over the bar: a mark where it lands
+    if let Some(x) = m.dock_drop {
+        let mx = lay.apps_isl.x + m.fxb.get("dockdrop", x - lay.apps_isl.x, 0.12);
+        let h = lay.tile * 0.62;
+        cv.fill_round(R::new(mx - 1.5 * s, lay.apps_isl.cy() - h / 2.0, 3.0 * s, h), 1.5 * s, t.accent);
     }
     // activities
     for (i, r) in lay.acts.iter().enumerate() {
@@ -411,8 +721,19 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
     }
     // status island
     let si = lay.status_isl;
-    glass(cv, t, si, rad, s, backdrop, false, blur);
-    let sep = |x: f32| cv.line(x, si.y + 15.0 * s, x, si.b() - 15.0 * s, t.line, 1.0);
+    if lay.status_handle {
+        // folded away: a short soft line at the right edge says something is there
+        let lr = R::new(si.r() - 6.0 * s, si.y + (ISL_H * s - 30.0 * s) / 2.0, 3.0 * s, 30.0 * s);
+        cv.fill_round(lr, 1.5 * s, t.text2.a(0.55));
+        return;
+    }
+    glass(cv, t, si, rad.min(si.w / 2.0), s, backdrop, false, blur);
+    let status_clip = m.cfg.status_fold && cv.clip_round(si, rad.min(si.w / 2.0));
+    let sep = |x: f32| {
+        if x > si.x + 4.0 * s {
+            cv.line(x, si.y + 15.0 * s, x, si.b() - 15.0 * s, t.line, 1.0)
+        }
+    };
     for (r, h) in &lay.hits {
         let r = *r;
         if matches!(h, Hit::Tray | Hit::Meter | Hit::Lang | Hit::Quick | Hit::Clock) && hov(*h) {
@@ -424,31 +745,51 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
                 sep(r.r() + 3.5 * s);
             }
             Hit::Meter => {
-                let x = r.x + 8.0 * s;
+                let mut x = r.x + 8.0 * s;
                 let mt = &m.meter;
-                cv.text(&format!("↓ {}", rtbcore::meter::rate(mt.down)), R::new(x, r.cy() - 15.0 * s, 72.0 * s, 15.0 * s), 11.0 * s, 500, Align::Left, t.text);
-                cv.text(&format!("↑ {}", rtbcore::meter::rate(mt.up)), R::new(x, r.cy(), 72.0 * s, 15.0 * s), 11.0 * s, 500, Align::Left, t.text2);
-                // mini CPU graph + RAM bar
-                let gx = r.r() - 48.0 * s;
-                let gr = R::new(gx, r.cy() - 13.0 * s, 42.0 * s, 18.0 * s);
-                let n = m.cpu_hist.len();
-                if n > 1 {
-                    let pts: Vec<(f32, f32)> = m.cpu_hist.iter().enumerate().map(|(i, v)| (gr.x + gr.w * i as f32 / 29.0, gr.b() - gr.h * (v / 100.0).clamp(0.0, 1.0))).collect();
-                    cv.polyline(&pts, t.accent, 1.4 * s);
-                } else {
-                    cv.line(gr.x, gr.b(), gr.r(), gr.b(), t.accent.a(0.6), 1.2 * s);
+                if m.cfg.meter {
+                    cv.text(&format!("↓ {}", rtbcore::meter::rate(mt.down)), R::new(x, r.cy() - 15.0 * s, NET_W * s, 15.0 * s), 11.0 * s, 500, Align::Left, t.text);
+                    cv.text(&format!("↑ {}", rtbcore::meter::rate(mt.up)), R::new(x, r.cy(), NET_W * s, 15.0 * s), 11.0 * s, 500, Align::Left, t.text2);
+                    x += NET_W * s;
                 }
-                let rb = R::new(gx, r.cy() + 9.0 * s, 42.0 * s, 3.0 * s);
-                cv.fill_round(rb, 1.5 * s, t.track);
-                cv.fill_round(R::new(rb.x, rb.y, rb.w * (mt.ram / 100.0).clamp(0.0, 1.0), rb.h), 1.5 * s, t.mem);
+                // each stat: its name, its value and a short bar, so nothing on the bar is a guess
+                for (on, name, v, c) in [(m.cfg.meter_cpu, "CPU", Some(mt.cpu), t.accent), (m.cfg.meter_ram, "RAM", Some(mt.ram), t.mem), (m.cfg.meter_gpu, "GPU", mt.gpu, t.warn)] {
+                    if !on {
+                        continue;
+                    }
+                    let cw = STAT_W * s;
+                    cv.text(name, R::new(x, r.cy() - 15.0 * s, cw, 12.0 * s), 9.0 * s, 600, Align::Left, t.text3);
+                    let val = v.map(|v| format!("{:.0}%", v)).unwrap_or_else(|| "–".into());
+                    cv.text(&val, R::new(x, r.cy() - 3.0 * s, cw, 13.0 * s), 11.0 * s, 600, Align::Left, t.text);
+                    let rb = R::new(x, r.cy() + 11.0 * s, cw - 8.0 * s, 3.0 * s);
+                    cv.fill_round(rb, 1.5 * s, t.track);
+                    cv.fill_round(R::new(rb.x, rb.y, rb.w * (v.unwrap_or(0.0) / 100.0).clamp(0.0, 1.0), rb.h), 1.5 * s, c);
+                    x += cw;
+                }
                 sep(r.r() + 3.5 * s);
             }
             Hit::Lang => {
+                let draw_mark = |mark: &str, dy: f32, a: f32| {
+                    let rr = R::new(r.x, r.y + dy, r.w, r.h);
+                    if mark == "ENG" {
+                        cv.text(mark, rr, 11.0 * s, 600, Align::Center, t.text.a(a));
+                    } else {
+                        cv.text_mixed(mark, rr, 14.0 * s, 500, Align::Center, t.text.a(a));
+                    }
+                };
                 let mark = if m.status.kb_mark.is_empty() { "ENG".to_string() } else { m.status.kb_mark.clone() };
-                if mark == "ENG" {
-                    cv.text(&mark, r, 11.0 * s, 600, Align::Center, t.text);
-                } else {
-                    cv.text_mixed(&mark, r, 14.0 * s, 500, Align::Center, t.text);
+                // a change: the old mark slides up and fades, the new one rises in (180 ms)
+                match &m.kb_anim {
+                    Some((old, t0)) if t0.elapsed().as_secs_f32() < 0.18 => {
+                        let k = t0.elapsed().as_secs_f32() / 0.18;
+                        let e = 1.0 - (1.0 - k).powi(3);
+                        let d = 10.0 * s;
+                        cv.clip(r);
+                        draw_mark(old, -d * e, 1.0 - e);
+                        draw_mark(&mark, d * (1.0 - e), e);
+                        cv.unclip();
+                    }
+                    _ => draw_mark(&mark, 0.0, 1.0),
                 }
                 sep(r.r() + 3.5 * s);
             }
@@ -474,21 +815,16 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
                 sep(r.r() + 3.5 * s);
             }
             Hit::Clock => {
-                let (l1, _) = clock_lines(m);
-                cv.text(&l1, R::new(r.x, r.cy() - 16.0 * s, r.w - 10.0 * s, 16.0 * s), 12.5 * s, 600, Align::Right, t.text);
-                // second line: the Gregorian date at the right end, the Persian date (its own right-to-left run)
-                // before it, so the bidi order of the two never mixes
-                let greg = m.clock.gregorian.rsplit_once(',').map(|(a, _)| a.to_string()).unwrap_or_default();
-                let gw = cv.measure(&greg, 11.0 * s, 400);
-                let line = R::new(r.x, r.cy() + 1.0 * s, r.w - 10.0 * s, 15.0 * s);
-                cv.text(&greg, line, 11.0 * s, 400, Align::Right, t.text2);
-                let dot = R::new(line.x, line.y, line.w - gw - 4.0 * s, line.h);
-                cv.text("·", dot, 11.0 * s, 400, Align::Right, t.text3);
-                let fa = R::new(line.x, line.y, line.w - gw - 14.0 * s, line.h);
-                cv.text(&m.clock.jalali, fa, 11.0 * s, 400, Align::Right, t.text2);
+                let (l1, l2) = clock_lines(m);
+                cv.text_mixed(&l1, R::new(r.x, r.cy() - 16.0 * s, r.w - 10.0 * s, 16.0 * s), 13.0 * s, 600, Align::Right, t.text);
+                // second line: the Persian date, 1405/09/07
+                cv.text_mixed(&l2, R::new(r.x, r.cy() + 1.0 * s, r.w - 10.0 * s, 15.0 * s), 11.5 * s, 400, Align::Right, t.text2);
             }
             _ => {}
         }
+    }
+    if status_clip {
+        cv.pop_layer();
     }
 }
 
@@ -499,6 +835,8 @@ pub struct LauncherLayout {
     pub panel: R,
     pub field: R,
     pub hits: Vec<(R, Hit)>,
+    /// where the selection plate is (it glides there)
+    pub sel: Option<R>,
 }
 
 pub const POWER: [(&str, u32, &str); 5] = [("Lock", g::LOCK, "lock"), ("Sleep", g::SLEEP, "sleep"), ("Restart", g::RESTART, "restart"), ("Shut down", g::POWER, "shutdown"), ("Sign out", g::SIGNOUT, "signout")];
@@ -528,251 +866,7 @@ pub fn result_groups(m: &Model) -> Vec<(&'static str, Vec<rtbcore::search::Hit>)
     out
 }
 
-pub fn draw_launcher(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, w: f32, h: f32, s: f32, bar_top: f32, backdrop: Option<&ID2D1Image>) -> LauncherLayout {
-    let pw = (760.0 * s).min(w - 64.0 * s);
-    let px = (w - pw) / 2.0;
-    let pad = 14.0 * s;
-    let field_h = 52.0 * s;
-    let row_h = 40.0 * s;
-    // content height
-    let mut ch = pad + field_h + 10.0 * s;
-    let empty = m.query.trim().is_empty();
-    let groups = if empty { vec![] } else { result_groups(m) };
-    let top = if empty { None } else { m.results.top().cloned() };
-    let calc = if empty { None } else { m.results.calc.clone() };
-    if empty {
-        if !m.recent.is_empty() {
-            ch += 26.0 * s + m.recent.len().min(5) as f32 * row_h;
-        }
-    } else {
-        if calc.is_some() || top.is_some() {
-            ch += 72.0 * s + 8.0 * s;
-        }
-        for (_, v) in &groups {
-            ch += 24.0 * s + v.len().min(5) as f32 * row_h + 4.0 * s;
-        }
-        if groups.is_empty() && top.is_none() && calc.is_none() {
-            ch += row_h;
-        }
-        if !m.results.files_note.is_empty() {
-            ch += row_h;
-        }
-    }
-    ch += pad;
-    let ch = ch.min(h * 0.78);
-    let py = if m.cfg.launcher_center { (h * 0.16).min(h - ch - 20.0 * s) } else { bar_top - 10.0 * s - ch };
-    let panel = R::new(px, py, pw, ch);
-    let mut hits = vec![];
-    glass(cv, t, panel, 26.0 * s, s, backdrop, true, m.cfg.blur);
-    let inner_x = px + pad;
-    let inner_w = pw - pad * 2.0;
-    // field
-    let field = R::new(inner_x, py + pad, inner_w, field_h);
-    cv.fill_round(field, 16.0 * s, t.field);
-    cv.stroke_round(field, 16.0 * s, t.accent.a(0.55), 1.5 * s);
-    cv.glyph(if calc.is_some() { g::CALC } else { g::SEARCH }, R::new(field.x + 12.0 * s, field.y, 26.0 * s, field.h), 17.0 * s, t.text2);
-    let tx = R::new(field.x + 46.0 * s, field.y, field.w - 60.0 * s, field.h);
-    if empty {
-        cv.text("Search apps, files, settings", tx, 17.0 * s, 400, Align::Left, t.text3);
-    } else {
-        let rtl = is_rtl_text(&m.query);
-        cv.text(&m.query, tx, 17.0 * s, 400, if rtl { Align::Right } else { Align::Left }, t.text);
-    }
-    hits.push((field, Hit::Field));
-    if let Some(orig) = m.undo.clone().filter(|_| !empty) {
-        // the text as it was typed, with ↺ to put it back, at the field's right end
-        let label = format!("{orig}  ↺");
-        let cw = cv.measure(&label, 12.0 * s, 500) + 20.0 * s;
-        let chip = R::new(field.r() - cw - 10.0 * s, field.y + 12.0 * s, cw, field.h - 24.0 * s);
-        cv.fill_round(chip, chip.h / 2.0, t.tile);
-        cv.stroke_round(chip, chip.h / 2.0, t.tile_border, 1.0);
-        cv.text_mixed(&label, chip, 12.0 * s, 500, Align::Center, t.text2);
-        hits.push((chip, Hit::LayoutUndo));
-    }
-    let mut y = field.b() + 10.0 * s;
-    let heading = |y: f32, text: &str| cv.text(text, R::new(inner_x + 6.0 * s, y, inner_w, 22.0 * s), 11.5 * s, 600, Align::Left, t.text3);
-    if empty {
-        // the search page before typing: recent files only (the Start page has its own panel)
-        if !m.recent.is_empty() {
-            heading(y, "Recent");
-            y += 26.0 * s;
-        }
-        let recent = m.recent.clone();
-        for (i, (name, path)) in recent.iter().enumerate().take(5) {
-            let r = R::new(inner_x, y, inner_w, row_h);
-            let ir = R::new(r.x + 10.0 * s, r.cy() - 10.0 * s, 20.0 * s, 20.0 * s);
-            match icons.get(cv, m, &format!("file:{path}"), (20.0 * s) as u32) {
-                Some(b) => cv.bitmap(&b, ir, 1.0),
-                None => cv.glyph(g::DOC, ir, 15.0 * s, t.text2),
-            }
-            cv.text(name, R::new(r.x + 42.0 * s, r.y, r.w - 60.0 * s, r.h), 13.5 * s, 400, Align::Left, t.text);
-            hits.push((r, Hit::Recent(i)));
-            y += row_h;
-        }
-        return LauncherLayout { panel, field, hits };
-    }
-    // top card: calculator answer, or the best hit with its actions
-    if let Some(c) = &calc {
-        let r = R::new(inner_x, y, inner_w, 72.0 * s);
-        cv.fill_round(r, 14.0 * s, t.tile);
-        cv.stroke_round(r, 14.0 * s, t.accent.a(0.45), 1.0);
-        cv.text_mixed(&c.expr, R::new(r.x + 18.0 * s, r.y + 8.0 * s, r.w - 140.0 * s, 20.0 * s), 12.5 * s, 400, Align::Left, t.text2);
-        cv.text_mixed(&format!("= {}", c.text), R::new(r.x + 18.0 * s, r.y + 28.0 * s, r.w - 140.0 * s, 36.0 * s), 26.0 * s, 600, Align::Left, t.text);
-        action_button(cv, t, R::new(r.r() - 112.0 * s, r.cy() - 15.0 * s, 98.0 * s, 30.0 * s), "Copy  ↵", true, s);
-        hits.push((r, Hit::Result(0)));
-        y += 80.0 * s;
-    } else if let Some(top) = &top {
-        let r = R::new(inner_x, y, inner_w, 72.0 * s);
-        cv.fill_round(r, 14.0 * s, t.tile);
-        cv.stroke_round(r, 14.0 * s, if m.sel == 0 { t.accent.a(0.55) } else { t.tile_border }, 1.0);
-        let ir = R::new(r.x + 16.0 * s, r.cy() - 18.0 * s, 36.0 * s, 36.0 * s);
-        draw_hit_icon(cv, t, m, icons, top, ir, (36.0 * s) as u32, 22.0 * s);
-        cv.text_marked(&top.title, R::new(r.x + 66.0 * s, r.y + 12.0 * s, r.w - 360.0 * s, 26.0 * s), 15.5 * s, 600, t.text, t.accent, &top.matched);
-        let detail = hit_detail(m, top);
-        cv.text(&detail, R::new(r.x + 66.0 * s, r.y + 38.0 * s, r.w - 360.0 * s, 22.0 * s), 12.5 * s, 400, Align::Left, t.text2);
-        let mut acts = hit_actions(top);
-        let mut bx = r.r() - 14.0 * s;
-        let mut primary = true;
-        // a setting that is on/off shows its live switch
-        if let Some(on) = setting_state(m, &top.target).filter(|_| top.kind == "setting") {
-            acts.retain(|a| !a.starts_with("Change"));
-            let sw = R::new(bx - 46.0 * s, r.cy() - 12.0 * s, 46.0 * s, 24.0 * s);
-            cv.fill_round(sw, 12.0 * s, if on { t.accent } else { t.track });
-            let kx = if on { sw.r() - 12.0 * s } else { sw.x + 12.0 * s };
-            cv.circle(kx, sw.cy(), 8.0 * s, if on { t.on_accent } else { t.text }, true, 0.0);
-            bx = sw.x - 10.0 * s;
-            primary = false; // the switch is the main control
-        }
-        for (i, a) in acts.iter().enumerate().rev() {
-            let bw = cv.measure(a, 12.0 * s, 500) + 26.0 * s;
-            bx -= bw;
-            action_button(cv, t, R::new(bx, r.cy() - 15.0 * s, bw, 30.0 * s), a, primary && i == 0, s);
-            bx -= 8.0 * s;
-        }
-        hits.push((r, Hit::Result(0)));
-        y += 80.0 * s;
-    }
-    let mut idx = 1;
-    for (name, v) in &groups {
-        heading(y, name);
-        y += 24.0 * s;
-        for hit in v.iter().take(5) {
-            let r = R::new(inner_x, y, inner_w, row_h);
-            if y + row_h > panel.b() - pad {
-                break;
-            }
-            if m.sel == idx {
-                cv.fill_round(r, 10.0 * s, t.hover);
-                cv.fill_round(R::new(r.x + 2.0 * s, r.y + 11.0 * s, 3.0 * s, row_h - 22.0 * s), 1.5 * s, t.accent);
-            }
-            let ir = R::new(r.x + 12.0 * s, r.cy() - 10.0 * s, 20.0 * s, 20.0 * s);
-            draw_hit_icon(cv, t, m, icons, hit, ir, (20.0 * s) as u32, 15.0 * s);
-            let tw = (cv.measure(&hit.title, 13.5 * s, 400) + 4.0 * s).min(r.w * 0.55);
-            cv.text_marked(&hit.title, R::new(r.x + 44.0 * s, r.y + 9.0 * s, tw, 22.0 * s), 13.5 * s, 400, t.text, t.accent, &hit.matched);
-            cv.text(&hit_detail(m, hit), R::new(r.x + 54.0 * s + tw, r.y, r.w - tw - 70.0 * s, r.h), 12.0 * s, 400, Align::Left, t.text3);
-            hits.push((r, Hit::Result(idx)));
-            idx += 1;
-            y += row_h;
-        }
-        y += 4.0 * s;
-    }
-    if groups.is_empty() && top.is_none() && calc.is_none() {
-        cv.text("No results", R::new(inner_x + 12.0 * s, y, inner_w, row_h), 13.5 * s, 400, Align::Left, t.text2);
-    }
-    if !m.results.files_note.is_empty() {
-        let note = if m.results.files_note.contains("not running") { "Files: start Everything to search files".to_string() } else { format!("Files: {}", m.results.files_note) };
-        cv.text(&note, R::new(inner_x + 12.0 * s, panel.b() - pad - row_h, inner_w, row_h), 12.5 * s, 400, Align::Left, t.text3);
-    }
-    LauncherLayout { panel, field, hits }
-}
-
-/// Rows of the Start page's "All apps" list shown at once (two columns).
-pub const ALL_ROWS: usize = 7;
-
-/// The Start page (Start button / Win key): bottom centre, just above the bar. Pinned apps, all apps (A to Z,
-/// two columns, wheel scrolls), power buttons. Typing opens the search page.
-pub fn draw_start(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, w: f32, s: f32, island: R, backdrop: Option<&ID2D1Image>) -> LauncherLayout {
-    let pw = (680.0 * s).min(w - 32.0 * s);
-    let pad = 14.0 * s;
-    let row_h = 36.0 * s;
-    let pins: Vec<(String, String)> = m.cfg.pins.iter().filter_map(|p| m.apps.iter().find(|a| &a.id == p).map(|a| (a.id.clone(), a.name.clone()))).take(12).collect();
-    let cols = 6usize;
-    let pin_rows = pins.len().max(1).div_ceil(cols);
-    let ch = pad + 24.0 * s + pin_rows as f32 * 84.0 * s + 8.0 * s + 24.0 * s + ALL_ROWS as f32 * row_h + 14.0 * s + 48.0 * s + pad;
-    let px = (island.cx() - pw / 2.0).clamp(8.0 * s, w - pw - 8.0 * s);
-    let py = island.y - 10.0 * s - ch;
-    let panel = R::new(px, py, pw, ch);
-    let mut hits = vec![];
-    glass(cv, t, panel, 24.0 * s, s, backdrop, true, m.cfg.blur);
-    let ix = px + pad;
-    let iw = pw - 2.0 * pad;
-    let heading = |y: f32, text: &str| cv.text(text, R::new(ix + 6.0 * s, y, iw, 22.0 * s), 11.5 * s, 600, Align::Left, t.text3);
-    let mut y = py + pad;
-    heading(y, "Pinned");
-    y += 24.0 * s;
-    let cell_w = iw / cols as f32;
-    for (i, (id, name)) in pins.iter().enumerate() {
-        let r = R::new(ix + (i % cols) as f32 * cell_w, y + (i / cols) as f32 * 84.0 * s, cell_w, 80.0 * s);
-        if m.sel == i {
-            cv.fill_round(r.inset(3.0 * s, 0.0), 12.0 * s, t.hover);
-        }
-        let ir = R::new(r.cx() - 16.0 * s, r.y + 12.0 * s, 32.0 * s, 32.0 * s);
-        if let Some(b) = icons.get(cv, m, &format!("app:{id}"), (32.0 * s) as u32) {
-            cv.bitmap(&b, ir, 1.0);
-        }
-        cv.text(name, R::new(r.x + 4.0 * s, r.y + 50.0 * s, r.w - 8.0 * s, 22.0 * s), 12.0 * s, 400, Align::Center, t.text);
-        hits.push((r, Hit::StartApp(i)));
-    }
-    y += pin_rows as f32 * 84.0 * s + 8.0 * s;
-    heading(y, &format!("All apps · {}", m.apps.len()));
-    y += 24.0 * s;
-    // A to Z in two columns, row by row; the wheel moves by rows
-    let total_rows = m.apps.len().div_ceil(2);
-    let first = m.start_scroll.min(total_rows.saturating_sub(ALL_ROWS));
-    let col_w = iw / 2.0;
-    let list = R::new(ix, y, iw, ALL_ROWS as f32 * row_h);
-    cv.clip(list);
-    let apps: Vec<(String, String)> = m.apps.iter().map(|a| (a.id.clone(), a.name.clone())).collect();
-    for row in 0..ALL_ROWS {
-        for col in 0..2 {
-            let i = (first + row) * 2 + col;
-            let Some((id, name)) = apps.get(i) else { continue };
-            let r = R::new(ix + col as f32 * col_w, y + row as f32 * row_h, col_w - 4.0 * s, row_h);
-            let ir = R::new(r.x + 10.0 * s, r.cy() - 10.0 * s, 20.0 * s, 20.0 * s);
-            if let Some(b) = icons.get(cv, m, &format!("app:{id}"), (20.0 * s) as u32) {
-                cv.bitmap(&b, ir, 1.0);
-            }
-            cv.text(name, R::new(r.x + 40.0 * s, r.y, r.w - 46.0 * s, r.h), 13.0 * s, 400, Align::Left, t.text);
-            hits.push((r, Hit::AllApp(i)));
-        }
-    }
-    cv.unclip();
-    // a thin scroll mark
-    if total_rows > ALL_ROWS {
-        let track = R::new(px + pw - 7.0 * s, list.y, 3.0 * s, list.h);
-        let k = ALL_ROWS as f32 / total_rows as f32;
-        let pos = first as f32 / (total_rows - ALL_ROWS) as f32;
-        let th = (track.h * k).max(18.0 * s);
-        cv.fill_round(R::new(track.x, track.y + (track.h - th) * pos, track.w, th), 1.5 * s, t.text3.a(0.6));
-    }
-    y += list.h + 14.0 * s;
-    cv.line(ix + 6.0 * s, y - 7.0 * s, ix + iw - 6.0 * s, y - 7.0 * s, t.line, 1.0);
-    // power buttons, right aligned
-    let bw = 106.0 * s;
-    let mut bx = ix + iw - bw * POWER.len() as f32;
-    for (i, (label, gl, _)) in POWER.iter().enumerate() {
-        let r = R::new(bx + 6.0 * s, y + 4.0 * s, bw - 6.0 * s, 40.0 * s);
-        cv.fill_round(r, 12.0 * s, t.tile);
-        cv.stroke_round(r, 12.0 * s, t.tile_border, 1.0);
-        cv.glyph(*gl, R::new(r.x + 8.0 * s, r.y, 20.0 * s, r.h), 13.0 * s, if i == 3 { t.danger } else { t.text2 });
-        cv.text(label, R::new(r.x + 32.0 * s, r.y, r.w - 36.0 * s, r.h), 12.5 * s, 500, Align::Left, t.text);
-        hits.push((r, Hit::Power(i)));
-        bx += bw;
-    }
-    LauncherLayout { panel, field: R::default(), hits }
-}
-
-fn action_button(cv: &Canvas, t: &Theme, r: R, label: &str, primary: bool, s: f32) {
+pub fn action_button(cv: &Canvas, t: &Theme, r: R, label: &str, primary: bool, s: f32) {
     if primary {
         cv.fill_round(r, 10.0 * s, t.accent);
         cv.text(label, r, 12.0 * s, 600, Align::Center, t.on_accent);
@@ -783,22 +877,8 @@ fn action_button(cv: &Canvas, t: &Theme, r: R, label: &str, primary: bool, s: f3
     }
 }
 
-pub fn hit_actions(h: &rtbcore::search::Hit) -> Vec<&'static str> {
-    match h.kind {
-        "app" => vec!["Open  ↵", "Run as admin", "File location"],
-        "window" => vec!["Switch to  ↵", "Close"],
-        "file" => vec!["Open  ↵", "Open folder", "Copy path"],
-        "setting" => match rtbcore::settings::find(&h.target).map(|s| s.kind) {
-            Some(rtbcore::settings::Kind::Link) => vec!["Open ↗"],
-            _ => vec!["Change  ↵", "Settings ↗"],
-        },
-        "action" => vec!["Do it  ↵"],
-        _ => vec!["Open  ↵"],
-    }
-}
-
 /// On/off state of a toggle setting (None for other kinds).
-fn setting_state(m: &Model, id: &str) -> Option<bool> {
+pub fn setting_state(m: &Model, id: &str) -> Option<bool> {
     let st = &m.status;
     match id {
         "dark" => Some(st.dark),
@@ -810,7 +890,7 @@ fn setting_state(m: &Model, id: &str) -> Option<bool> {
     }
 }
 
-fn hit_detail(m: &Model, h: &rtbcore::search::Hit) -> String {
+pub fn hit_detail(m: &Model, h: &rtbcore::search::Hit) -> String {
     match h.kind {
         "app" => "App".into(),
         "window" => format!("Window · {}", h.detail),
@@ -833,7 +913,7 @@ fn hit_detail(m: &Model, h: &rtbcore::search::Hit) -> String {
     }
 }
 
-fn draw_hit_icon(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, h: &rtbcore::search::Hit, r: R, px: u32, gsize: f32) {
+pub fn draw_hit_icon(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, h: &rtbcore::search::Hit, r: R, px: u32, gsize: f32) {
     let key = match h.kind {
         "app" => Some(format!("app:{}", h.target)),
         "file" => Some(format!("file:{}", h.target)),
@@ -878,6 +958,8 @@ fn draw_hit_icon(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, h
 // quick panel
 
 pub struct Tile {
+    /// the page its arrow opens
+    pub page: Option<QPage>,
     pub name: &'static str,
     pub glyph: u32,
     pub on: bool,
@@ -888,20 +970,313 @@ pub struct Tile {
 
 pub fn quick_tiles(m: &Model) -> Vec<Tile> {
     let st = &m.status;
+    let q = &st.quick;
     let v2 = st.vpns.iter().find(|v| v.id == "v2rayn");
     let ws = st.vpns.iter().find(|v| v.id == "windscribe");
+    let onoff = |b: bool| if b { "On".to_string() } else { "Off".to_string() };
     let mut v = vec![
-        Tile { name: "Wi-Fi", glyph: g::WIFI[3], on: st.wifi_radio == Some(true), detail: if st.wifi_radio == Some(true) { if st.wifi_ssid.is_empty() { "Not connected".into() } else { st.wifi_ssid.clone() } } else { "Off".into() }, link: false, enabled: st.wifi_radio.is_some() },
-        Tile { name: "Bluetooth", glyph: g::BLUETOOTH, on: st.bt_radio == Some(true), detail: if st.bt_radio == Some(true) { "On".into() } else { "Off".into() }, link: false, enabled: st.bt_radio.is_some() },
-        Tile { name: "Dark mode", glyph: g::COLOR, on: st.dark, detail: if st.dark { "On".into() } else { "Off".into() }, link: false, enabled: true },
-        Tile { name: "Proxy", glyph: g::SHIELD, on: st.proxy_on, detail: if st.proxy_on { format!("v2rayN · {}", st.proxy_server) } else { "Off".into() }, link: false, enabled: v2.is_some_and(|v| v.installed_running) || !st.proxy_server.is_empty() },
+        Tile { page: Some(QPage::Wifi), name: "Wi-Fi", glyph: g::WIFI[3], on: st.wifi_radio == Some(true), detail: if st.wifi_radio == Some(true) { if st.wifi_ssid.is_empty() { "Not connected".into() } else { st.wifi_ssid.clone() } } else { "Off".into() }, link: false, enabled: st.wifi_radio.is_some() },
+        Tile { page: Some(QPage::Bt), name: "Bluetooth", glyph: g::BLUETOOTH, on: st.bt_radio == Some(true), detail: onoff(st.bt_radio == Some(true)), link: false, enabled: st.bt_radio.is_some() },
     ];
+    if let Some(a) = q.airplane {
+        v.push(Tile { page: None, name: "Airplane mode", glyph: 0xE709, on: a, detail: onoff(a), link: false, enabled: true });
+    }
+    if let Some(e) = q.energy_saver {
+        // Windows has no switch for others: the tile opens its page
+        v.push(Tile { page: None, name: "Energy saver", glyph: 0xEBB5, on: e, detail: onoff(e), link: true, enabled: true });
+    }
+    v.push(Tile { page: Some(QPage::A11y), name: "Accessibility", glyph: 0xE776, on: false, detail: "Magnifier, Narrator…".into(), link: false, enabled: true });
+    if let Some(h) = q.hotspot {
+        v.push(Tile { page: None, name: "Mobile hotspot", glyph: 0xE704, on: h, detail: onoff(h), link: false, enabled: true });
+    }
+    v.push(Tile { page: None, name: "Night light", glyph: g::MOON, on: q.night_light == Some(true), detail: q.night_light.map(onoff).unwrap_or_else(|| "Settings".into()), link: true, enabled: true });
+    v.push(Tile { page: Some(QPage::Project), name: "Project", glyph: 0xEBC6, on: false, detail: match m.qdata.project.as_deref() { Some("duplicate") => "Duplicate".into(), Some("extend") => "Extend".into(), Some("second") => "Second screen".into(), _ => "PC screen only".into() }, link: false, enabled: true });
+    v.push(Tile { page: None, name: "Cast", glyph: 0xEC15, on: false, detail: "Wireless display".into(), link: true, enabled: true });
+    v.push(Tile { page: None, name: "Dark mode", glyph: g::COLOR, on: st.dark, detail: onoff(st.dark), link: false, enabled: true });
+    v.push(Tile { page: None, name: "Proxy", glyph: g::SHIELD, on: st.proxy_on, detail: if st.proxy_on { format!("v2rayN · {}", st.proxy_server) } else { "Off".into() }, link: false, enabled: v2.is_some_and(|v| v.installed_running) || !st.proxy_server.is_empty() });
     if let Some(w) = ws {
         // read-only (hub rule): shows the state, never toggles
-        v.push(Tile { name: "Windscribe", glyph: g::VPN, on: w.connected, detail: if w.connected { "Connected".into() } else if w.installed_running { "Off".into() } else { "Not running".into() }, link: false, enabled: false });
+        v.push(Tile { page: None, name: "Windscribe", glyph: g::VPN, on: w.connected, detail: if w.connected { "Connected".into() } else if w.installed_running { "Off".into() } else { "Not running".into() }, link: false, enabled: false });
     }
-    v.push(Tile { name: "Night light", glyph: g::MOON, on: false, detail: "Settings ↗".into(), link: true, enabled: true });
     v
+}
+
+/// Height of the quick panel's background row.
+pub const BG_ROW: f32 = 66.0;
+pub const FIT_NAMES: [&str; 6] = ["Center", "Tile", "Stretch", "Fit", "Fill", "Span"];
+
+/// The two thumbnail sizes the bar loads (pixels wide): small (rows, recent tiles) and the Background page's preview.
+pub fn thumb_px(big: bool, s: f32) -> u32 {
+    (if big { (crate::qpages::PAGE_W - 28.0) * s } else { 64.0 * s }).round() as u32
+}
+
+/// A wallpaper thumbnail filling `r` (cut to its shape), from one of the two loaded sizes.
+fn wall_thumb(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, path: &str, r: R, rad: f32, s: f32) {
+    cv.fill_round(r, rad, t.tile);
+    if !path.is_empty() {
+        let n = thumb_px(r.w > 100.0 * s, s);
+        if let Some(b) = icons.get(cv, m, &format!("thumb:{path}"), n) {
+            if cv.clip_round(r, rad) {
+                // the thumbnail is 16:10: cover the frame, centred
+                let (w, h) = if r.w / r.h > 1.6 { (r.w, r.w / 1.6) } else { (r.h * 1.6, r.h) };
+                cv.bitmap(&b, R::new(r.cx() - w / 2.0, r.cy() - h / 2.0, w, h), 1.0);
+                cv.pop_layer();
+            }
+        }
+    }
+    cv.stroke_round(r, rad, t.tile_border, 1.0);
+}
+
+/// The quick panel's background row (Sajjad 2026-11-28: one row, the options on their own page): the picture now,
+/// what it is, and the way to the Background page.
+#[allow(clippy::too_many_arguments)]
+fn draw_bg_row(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, ix: f32, iw: f32, y0: f32, hits: &mut Vec<(R, Hit)>, s: f32) -> f32 {
+    let bg = m.status.background.clone();
+    let r = R::new(ix, (y0 + 6.0 * s).round(), iw, (54.0 * s).round());
+    let hk = m.fx.get("qbg", if m.hover == Some(Hit::QBgOpen) || m.pressed == Some(Hit::QBgOpen) { 1.0 } else { 0.0 }, 0.12);
+    cv.fill_round(r, 14.0 * s, t.tile);
+    if hk > 0.001 {
+        cv.fill_round(r, 14.0 * s, t.hover.a(t.hover.3 * hk));
+    }
+    cv.stroke_round(r, 14.0 * s, t.tile_border, 1.0);
+    let th = R::new(r.x + 8.0 * s, r.y + 8.0 * s, (60.0 * s).round(), r.h - 16.0 * s).snap();
+    wall_thumb(cv, t, m, icons, &bg.current, th, 8.0 * s, s);
+    let tx = th.r() + 12.0 * s;
+    let tw = r.r() - tx - 34.0 * s;
+    cv.text("Background", R::new(tx, r.y + 9.0 * s, tw, 19.0 * s), 13.0 * s, 600, Align::Left, t.text);
+    let detail = if bg.slideshow {
+        let f = std::path::Path::new(&bg.folder).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+        if f.is_empty() { "Slideshow".to_string() } else { format!("Slideshow · {f}") }
+    } else {
+        format!("Picture · {}", FIT_NAMES.get(bg.position as usize).copied().unwrap_or("Fill"))
+    };
+    cv.text_mixed(&detail, R::new(tx, r.y + 28.0 * s, tw, 17.0 * s), 11.5 * s, 400, Align::Left, t.text2);
+    cv.glyph(g::CHEVRON_RIGHT, R::new(r.r() - 30.0 * s, r.y, 22.0 * s, r.h), 10.0 * s, t.text2);
+    hits.push((r, Hit::QBgOpen));
+    y0 + BG_ROW * s
+}
+
+/// The fit choices in the page's order: (label, Windows' position code).
+const FIT_ORDER: [(&str, u8); 6] = [("Fill", 4), ("Fit", 3), ("Stretch", 2), ("Span", 5), ("Center", 0), ("Tile", 1)];
+
+/// Height of the Background page's body (`iw` in pixels).
+pub fn bg_page_h(m: &Model, iw: f32, s: f32) -> f32 {
+    let preview = (iw * 9.0 / 16.0).round();
+    let pick = if m.status.background.slideshow { 56.0 * s } else { 26.0 * s + (((iw - 32.0 * s) / 5.0).floor() * 0.625).round() };
+    preview + pick + (8.0 + 14.0 + 36.0 + 16.0 + 16.0 + 26.0 + 2.0 * 40.0 + 12.0 + 20.0 + ai_h(m) + 8.0 + 8.0) * s
+}
+
+/// A small heading on the Background page.
+fn bg_head(cv: &Canvas, t: &Theme, text: &str, ix: f32, y: f32, iw: f32, s: f32) {
+    cv.text(text, R::new(ix + 2.0 * s, y, iw, 20.0 * s), 12.0 * s, 600, Align::Left, t.text2);
+}
+
+/// The Background page: a big preview of the picture now (with Next for a slideshow), Picture or Slideshow, the
+/// recent pictures or the slideshow's folder, how the picture fits, and AI pictures.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_bg_page(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, ix: f32, iw: f32, y: &mut f32, hits: &mut Vec<(R, Hit)>, s: f32) {
+    let bg = m.status.background.clone();
+    *y += 8.0 * s;
+    // 1. the preview
+    let pv = R::new(ix, *y, iw, (iw * 9.0 / 16.0).round()).snap();
+    wall_thumb(cv, t, m, icons, &bg.current, pv, 14.0 * s, s);
+    if bg.slideshow {
+        let nb = R::new(pv.r() - 46.0 * s, pv.b() - 46.0 * s, 36.0 * s, 36.0 * s).snap();
+        let hk = m.fx.get("bgnext", if m.hover == Some(Hit::QBgNext) || m.pressed == Some(Hit::QBgNext) { 1.0 } else { 0.0 }, 0.12);
+        cv.circle(nb.cx(), nb.cy(), (18.0 + 1.5 * hk) * s, C(0.0, 0.0, 0.0, 0.45 + 0.2 * hk), true, 0.0);
+        cv.glyph(g::NEXT, nb, 12.0 * s, C(1.0, 1.0, 1.0, 1.0));
+        hits.push((nb, Hit::QBgNext));
+    }
+    *y = pv.b() + 14.0 * s;
+    // 2. Picture or Slideshow: the mark slides between the halves
+    let seg = R::new(ix, *y, iw, (36.0 * s).round());
+    cv.fill_round(seg, 12.0 * s, t.tile);
+    cv.stroke_round(seg, 12.0 * s, t.tile_border, 1.0);
+    let half = (seg.w - 6.0 * s) / 2.0;
+    let mk = m.fx.get("bgmode", if bg.slideshow { 1.0 } else { 0.0 }, 0.22);
+    cv.fill_round(R::new(seg.x + 3.0 * s + half * mk, seg.y + 3.0 * s, half, seg.h - 6.0 * s), 9.0 * s, t.accent);
+    for (k, (name, gl)) in [("Picture", 0xEB9Fu32), ("Slideshow", 0xE786u32)].iter().enumerate() {
+        let r = R::new(seg.x + 3.0 * s + k as f32 * half, seg.y + 3.0 * s, half, seg.h - 6.0 * s);
+        let on = (k as f32 - mk).abs() < 0.5;
+        let hk = m.fx.get(&format!("bgm:{k}"), if !on && m.hover == Some(Hit::QBgMode(k as u8)) { 1.0 } else { 0.0 }, 0.12);
+        if hk > 0.001 {
+            cv.fill_round(r, 9.0 * s, t.hover.a(t.hover.3 * hk));
+        }
+        let fg = if on { t.on_accent } else { t.text };
+        let lw = cv.measure(name, 12.5 * s, 600) + 22.0 * s;
+        let lx = r.cx() - lw / 2.0;
+        cv.glyph(*gl, R::new(lx, r.y, 16.0 * s, r.h), 12.0 * s, fg);
+        cv.text(name, R::new(lx + 22.0 * s, r.y, lw, r.h), 12.5 * s, 600, Align::Left, fg);
+        hits.push((r, Hit::QBgMode(k as u8)));
+    }
+    *y = seg.b() + 16.0 * s;
+    // 3. the recent pictures and Browse, or the slideshow's folder
+    if bg.slideshow {
+        let r = R::new(ix, *y, iw, (56.0 * s).round());
+        let folder = std::path::Path::new(&bg.folder).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+        cv.fill_round(r, 12.0 * s, t.tile);
+        cv.stroke_round(r, 12.0 * s, t.tile_border, 1.0);
+        cv.glyph(g::FOLDER, R::new(r.x + 12.0 * s, r.y, 24.0 * s, r.h), 16.0 * s, t.accent);
+        cv.text_mixed(if folder.is_empty() { "No folder" } else { &folder }, R::new(r.x + 46.0 * s, r.y + 9.0 * s, r.w - 150.0 * s, 20.0 * s), 13.0 * s, 600, Align::Left, t.text);
+        cv.text("Slideshow folder", R::new(r.x + 46.0 * s, r.y + 29.0 * s, r.w - 150.0 * s, 17.0 * s), 11.5 * s, 400, Align::Left, t.text3);
+        let cb = R::new(r.r() - 96.0 * s, r.cy() - 15.0 * s, 86.0 * s, 30.0 * s).snap();
+        let hk = m.fx.get("bgpick", if m.hover == Some(Hit::QBgPick) || m.pressed == Some(Hit::QBgPick) { 1.0 } else { 0.0 }, 0.12);
+        cv.fill_round(cb, 9.0 * s, t.field);
+        if hk > 0.001 {
+            cv.fill_round(cb, 9.0 * s, t.hover.a(t.hover.3 * hk));
+        }
+        cv.stroke_round(cb, 9.0 * s, t.tile_border, 1.0);
+        cv.text("Change", cb, 12.0 * s, 500, Align::Center, t.text);
+        hits.push((cb, Hit::QBgPick));
+        *y = r.b() + 16.0 * s;
+    } else {
+        bg_head(cv, t, "Recent pictures", ix, *y, iw, s);
+        *y += 26.0 * s;
+        let tw = ((iw - 32.0 * s) / 5.0).floor();
+        let th = (tw * 0.625).round();
+        for i in 0..5 {
+            let r = R::new(ix + i as f32 * (tw + 8.0 * s), *y, tw, th).snap();
+            let hit = if i < 4 { Hit::QBgThumb(i) } else { Hit::QBgPick };
+            let hk = m.fx.get(&format!("bgt:{i}"), if m.hover == Some(hit) || m.pressed == Some(hit) { 1.0 } else { 0.0 }, 0.12);
+            if i < 4 {
+                // fewer than four recent pictures: the Browse tile still sits at the end
+                let Some(p) = bg.history.get(i) else { continue };
+                let rr = r.inset(-1.5 * s * hk, -1.5 * s * hk);
+                wall_thumb(cv, t, m, icons, p, rr, 8.0 * s, s);
+                if p.eq_ignore_ascii_case(&bg.current) {
+                    cv.stroke_round(r.inset(-3.0 * s, -3.0 * s), 10.0 * s, t.accent, (2.0 * s).round());
+                }
+            } else {
+                // Browse: Windows' picker
+                cv.fill_round(r, 8.0 * s, t.field);
+                if hk > 0.001 {
+                    cv.fill_round(r, 8.0 * s, t.hover.a(t.hover.3 * hk));
+                }
+                cv.stroke_round(r, 8.0 * s, t.tile_border, 1.0);
+                cv.glyph(g::FOLDER, R::new(r.x, r.y + 2.0 * s, r.w, r.h * 0.55), 13.0 * s, t.text);
+                cv.text("Browse", R::new(r.x, r.y + r.h * 0.5, r.w, r.h * 0.42), 10.5 * s, 500, Align::Center, t.text2);
+            }
+            hits.push((r, hit));
+        }
+        *y += th + 16.0 * s;
+    }
+    // 4. how the picture fits: six chips, the one in use filled
+    bg_head(cv, t, "Fit", ix, *y, iw, s);
+    *y += 26.0 * s;
+    let cw = (iw - 16.0 * s) / 3.0;
+    for (k, (name, code)) in FIT_ORDER.iter().enumerate() {
+        let r = R::new(ix + (k % 3) as f32 * (cw + 8.0 * s), *y + (k / 3) as f32 * 40.0 * s, cw, 32.0 * s).snap();
+        let on = bg.position == *code as u32;
+        let hit = Hit::QBgFitTo(*code);
+        let ok = m.fx.get(&format!("bgf:{code}"), if on { 1.0 } else { 0.0 }, 0.18);
+        let hk = m.fx.get(&format!("bgfh:{code}"), if m.hover == Some(hit) || m.pressed == Some(hit) { 1.0 } else { 0.0 }, 0.12);
+        cv.fill_round(r, 10.0 * s, t.tile.mix(t.accent, ok));
+        if hk > 0.001 && !on {
+            cv.fill_round(r, 10.0 * s, t.hover.a(t.hover.3 * hk));
+        }
+        if ok < 0.999 {
+            cv.stroke_round(r, 10.0 * s, t.tile_border.a(t.tile_border.3 * (1.0 - ok)), 1.0);
+        }
+        cv.text(name, r, 12.5 * s, if on { 600 } else { 500 }, Align::Center, t.text.mix(t.on_accent, ok));
+        hits.push((r, hit));
+    }
+    *y += 2.0 * 40.0 * s + 12.0 * s;
+    // 5. a new picture made from a sentence
+    bg_head(cv, t, "Create with AI", ix, *y, iw, s);
+    *y += 20.0 * s;
+    draw_ai(cv, t, m, icons, ix, iw, *y, hits, s);
+    *y += (ai_h(m) + 8.0) * s;
+}
+
+/// Height of the AI wallpaper part (at 100%).
+pub fn ai_h(m: &Model) -> f32 {
+    46.0 + match m.ai {
+        AiState::Done(_) => 82.0,
+        AiState::Failed(_) => 24.0,
+        _ => 0.0,
+    }
+}
+
+/// "Create with AI": a prompt field and Create; while working a light runs along the button; then the picture
+/// with Set and Try again, or one short line saying what went wrong.
+#[allow(clippy::too_many_arguments)]
+fn draw_ai(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, ix: f32, iw: f32, y0: f32, hits: &mut Vec<(R, Hit)>, s: f32) {
+    let y = (y0 + 6.0 * s).round();
+    let fh = (34.0 * s).round();
+    let bw = (92.0 * s).round();
+    let field = R::new(ix, y, iw - bw - 8.0 * s, fh);
+    let editing = matches!(m.edit, Some((EditField::AiPrompt, _)));
+    cv.fill_round(field, 10.0 * s, t.field);
+    cv.stroke_round(field, 10.0 * s, if editing { t.accent.a(0.7) } else { t.field_border }, 1.0);
+    cv.glyph(0xE7E7, R::new(field.x + 8.0 * s, field.y, 20.0 * s, field.h), 12.0 * s, t.accent);
+    let text = match &m.edit {
+        Some((EditField::AiPrompt, b)) => b.clone(),
+        _ => m.ai_prompt.clone(),
+    };
+    let tr = R::new(field.x + 34.0 * s, field.y, field.w - 42.0 * s, field.h);
+    if text.is_empty() {
+        cv.text("Describe a new wallpaper", tr, 12.5 * s, 400, Align::Left, t.text3);
+    } else {
+        let rtl = is_rtl_text(&text);
+        cv.text(&text, tr, 12.5 * s, 400, if rtl { Align::Right } else { Align::Left }, t.text);
+    }
+    if editing && m.caret {
+        let tw = cv.measure(&text, 12.5 * s, 400).min(tr.w);
+        let cx = if is_rtl_text(&text) { tr.r() - tw - 2.0 * s } else if text.is_empty() { tr.x - 2.0 * s } else { tr.x + tw + 1.0 * s };
+        cv.fill(R::new(cx.round(), (field.cy() - 8.0 * s).round(), (1.0 * s).round().max(1.0), (16.0 * s).round()), t.accent);
+    }
+    hits.push((field, Hit::QAiField));
+    let b = R::new(field.r() + 8.0 * s, y, bw, fh).snap();
+    match m.ai {
+        AiState::Working(t0) => {
+            cv.fill_round(b, 10.0 * s, t.accent.a(0.35));
+            // a soft light runs along the button while the picture is made
+            let k = (t0.elapsed().as_secs_f32() / 1.4).fract();
+            if cv.clip_round(b, 10.0 * s) {
+                let lx = b.x - 30.0 * s + (b.w + 60.0 * s) * k;
+                cv.fill_round(R::new(lx - 20.0 * s, b.y, 40.0 * s, b.h), 10.0 * s, t.accent.a(0.45));
+                cv.pop_layer();
+            }
+            cv.text("Creating", b, 12.5 * s, 600, Align::Center, t.text);
+        }
+        _ => {
+            action_button(cv, t, b, "Create", true, s);
+            if m.pressed == Some(Hit::QAiCreate) {
+                cv.fill_round(b, 10.0 * s, t.hover);
+            }
+            hits.push((b, Hit::QAiCreate));
+        }
+    }
+    let y2 = y + fh + 8.0 * s;
+    match m.ai.clone() {
+        AiState::Done(path) => {
+            let pw = (128.0 * s).round();
+            let ph = (pw * 9.0 / 16.0).round();
+            let pr = R::new(ix, y2 + 2.0 * s, pw, ph).snap();
+            cv.fill_round(pr, 8.0 * s, t.tile);
+            if let Some(bm) = icons.get(cv, m, &format!("thumb:{path}"), pw as u32) {
+                if cv.clip_round(pr, 8.0 * s) {
+                    // the thumbnail is 16:10: centred in the 16:9 frame
+                    let th = (pw * 5.0 / 8.0).round();
+                    cv.bitmap(&bm, R::new(pr.x, pr.cy() - th / 2.0, pw, th), 1.0);
+                    cv.pop_layer();
+                }
+            }
+            cv.stroke_round(pr, 8.0 * s, t.tile_border, 1.0);
+            let sb = R::new(pr.r() + 12.0 * s, pr.y + 4.0 * s, 96.0 * s, 30.0 * s).snap();
+            action_button(cv, t, sb, "Set", true, s);
+            hits.push((sb, Hit::QAiSet));
+            let ab = R::new(sb.x, sb.b() + 8.0 * s, 96.0 * s, 30.0 * s).snap();
+            action_button(cv, t, ab, "Try again", false, s);
+            hits.push((ab, Hit::QAiAgain));
+        }
+        AiState::Failed(e) => {
+            let r = R::new(ix + 2.0 * s, y2, iw, 20.0 * s);
+            cv.text(&e, r, 12.0 * s, 500, Align::Left, t.danger);
+            hits.push((r, Hit::QAiError));
+        }
+        _ => {}
+    }
 }
 
 pub struct QuickLayout {
@@ -911,6 +1286,9 @@ pub struct QuickLayout {
 }
 
 pub fn draw_quick(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, anchor: R, s: f32, backdrop: Option<&ID2D1Image>) -> QuickLayout {
+    if m.qpage != QPage::None {
+        return crate::qpages::draw_qpage(cv, t, m, icons, anchor, s, backdrop);
+    }
     let pw = 372.0 * s;
     let pad = 14.0 * s;
     let tiles = quick_tiles(m);
@@ -918,7 +1296,7 @@ pub fn draw_quick(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, 
     let tile_h = 70.0 * s;
     let has_media = m.status.media.as_ref().is_some_and(|t| !t.title.is_empty());
     let sliders = if m.status.brightness.is_some() { 2 } else { 1 };
-    let ph = pad + 34.0 * s + rows as f32 * (tile_h + 8.0 * s) + 6.0 * s + sliders as f32 * 40.0 * s + if has_media { 82.0 * s } else { 0.0 } + pad;
+    let ph = pad + 34.0 * s + rows as f32 * (tile_h + 8.0 * s) + 6.0 * s + sliders as f32 * 40.0 * s + BG_ROW * s + if has_media { 82.0 * s } else { 0.0 } + pad;
     let px = anchor.r() - pw;
     let py = if anchor.y < 200.0 { anchor.b() + 10.0 * s } else { anchor.y - 10.0 * s - ph };
     let panel = R::new(px, py, pw, ph);
@@ -934,10 +1312,14 @@ pub fn draw_quick(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, 
         let left = b.seconds_left.map(rtbcore::settings::format_duration).map(|d| format!(" · {d}")).unwrap_or_else(|| if b.on_ac { " · Plugged in".into() } else { String::new() });
         cv.text(&format!("{}%{left}", b.percent), R::new(ix + 30.0 * s, y, iw - 120.0 * s, 26.0 * s), 12.5 * s, 500, Align::Left, t.text);
     }
-    // Quit Rust Taskbar (the Windows taskbar comes back), the bar's settings, power
-    for (i, (gl, hit)) in [(g::QUIT, Hit::QQuit), (g::SETTINGS, Hit::QSettings), (g::POWER, Hit::QPower)].iter().enumerate() {
-        let r = R::new(ix + iw - (3 - i) as f32 * 34.0 * s, y - 2.0 * s, 30.0 * s, 30.0 * s);
+    // the bar's settings (Quit is there), power
+    for (i, (gl, hit)) in [(g::SETTINGS, Hit::QSettings), (g::POWER, Hit::QPower)].iter().enumerate() {
+        let r = R::new(ix + iw - (2 - i) as f32 * 34.0 * s, y - 2.0 * s, 30.0 * s, 30.0 * s);
+        let hk = m.fx.get(&format!("qtop:{i}"), if m.hover == Some(*hit) || m.pressed == Some(*hit) { 1.0 } else { 0.0 }, 0.12);
         cv.fill_round(r, 15.0 * s, t.tile);
+        if hk > 0.001 {
+            cv.fill_round(r, 15.0 * s, t.hover.a(t.hover.3 * hk));
+        }
         cv.stroke_round(r, 15.0 * s, t.tile_border, 1.0);
         cv.glyph(*gl, r, 13.0 * s, t.text2);
         hits.push((r, *hit));
@@ -945,32 +1327,59 @@ pub fn draw_quick(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, 
     y += 34.0 * s;
     let tw = (iw - 16.0 * s) / 3.0;
     for (i, tl) in tiles.iter().enumerate() {
-        let r = R::new(ix + (i % 3) as f32 * (tw + 8.0 * s), y + (i / 3) as f32 * (tile_h + 8.0 * s), tw, tile_h);
-        let (bg, fg, fg2) = if tl.on && tl.enabled { (t.accent, t.on_accent, t.on_accent.a(0.8)) } else if tl.on { (t.accent.a(0.45), t.on_accent, t.on_accent.a(0.8)) } else { (t.tile, if tl.enabled { t.text } else { t.text2 }, t.text3) };
+        let r0 = R::new(ix + (i % 3) as f32 * (tw + 8.0 * s), y + (i / 3) as f32 * (tile_h + 8.0 * s), tw, tile_h);
+        // motion: a switch fades between off and on (200 ms), the pointer lightens a tile (120 ms), a press sinks it
+        let onk = m.fx.get(&format!("qon:{}", tl.name), if tl.on { 1.0 } else { 0.0 }, 0.2);
+        let hk = m.fx.get(&format!("qhv:{i}"), if matches!(m.hover, Some(Hit::QTile(j)) | Some(Hit::QMore(j)) if j == i) { 1.0 } else { 0.0 }, 0.12);
+        let pk = m.fx.get(&format!("qpr:{i}"), if matches!(m.pressed, Some(Hit::QTile(j)) | Some(Hit::QMore(j)) if j == i) { 1.0 } else { 0.0 }, 0.08);
+        let r = r0.inset(r0.w * 0.025 * pk, r0.h * 0.04 * pk);
+        let on_bg = if tl.enabled { t.accent } else { t.accent.a(0.45) };
+        let bg = t.tile.mix(on_bg, onk);
+        let fg = (if tl.enabled { t.text } else { t.text2 }).mix(t.on_accent, onk);
+        let fg2 = t.text3.mix(t.on_accent.a(0.8), onk);
         cv.fill_round(r, 12.0 * s, bg);
-        if !tl.on {
-            cv.stroke_round(r, 12.0 * s, t.tile_border, 1.0);
+        if hk > 0.001 && tl.enabled {
+            cv.fill_round(r, 12.0 * s, t.hover.a(t.hover.3 * hk));
+        }
+        if onk < 0.999 {
+            cv.stroke_round(r, 12.0 * s, t.tile_border.a(t.tile_border.3 * (1.0 - onk)), 1.0);
         }
         cv.glyph(tl.glyph, R::new(r.x + 10.0 * s, r.y + 8.0 * s, 20.0 * s, 20.0 * s), 14.0 * s, fg);
         if tl.link {
             cv.glyph(g::OPEN_EXT, R::new(r.r() - 26.0 * s, r.y + 8.0 * s, 18.0 * s, 18.0 * s), 10.0 * s, fg2);
         }
-        cv.text(tl.name, R::new(r.x + 12.0 * s, r.y + 32.0 * s, r.w - 18.0 * s, 18.0 * s), 12.5 * s, 600, Align::Left, fg);
-        cv.text(&tl.detail, R::new(r.x + 12.0 * s, r.y + 49.0 * s, r.w - 18.0 * s, 16.0 * s), 11.0 * s, 400, Align::Left, fg2);
-        hits.push((r, Hit::QTile(i)));
+        if tl.page.is_some() {
+            // the right part opens the tile's page, like Windows
+            let ar = R::new(r.r() - 26.0 * s, r.y, 26.0 * s, r.h);
+            cv.line(ar.x, r.y + 12.0 * s, ar.x, r.b() - 12.0 * s, fg2.a(0.35), 1.0);
+            if m.hover == Some(Hit::QMore(i)) {
+                cv.fill_round(ar.inset(2.0 * s, 4.0 * s), 8.0 * s, t.hover);
+            }
+            cv.glyph(g::CHEVRON_RIGHT, ar, 10.0 * s, fg);
+            hits.push((ar, Hit::QMore(i)));
+        }
+        let tw = if tl.page.is_some() { r.w - 40.0 * s } else { r.w - 18.0 * s };
+        // a long name gets a smaller size rather than "…"
+        let ns = if cv.measure(tl.name, 12.5 * s, 600) > tw { 11.0 * s } else { 12.5 * s };
+        cv.text(tl.name, R::new(r.x + 12.0 * s, r.y + 32.0 * s, tw + 4.0 * s, 18.0 * s), ns, 600, Align::Left, fg);
+        cv.text(&tl.detail, R::new(r.x + 12.0 * s, r.y + 49.0 * s, tw, 16.0 * s), 11.0 * s, 400, Align::Left, fg2);
+        hits.push((r0, Hit::QTile(i)));
     }
     y += rows as f32 * (tile_h + 8.0 * s) + 6.0 * s;
     let mut srs = vec![];
+    let knob: Vec<f32> = (0..2).map(|k| m.fx.get(&format!("qsl:{k}"), if m.hover == Some(Hit::QSlider(k)) || m.pressed == Some(Hit::QSlider(k)) { 1.0 } else { 0.0 }, 0.12)).collect();
+    let sound_k = m.fx.get("qsm", if m.hover == Some(Hit::QSoundMore) { 1.0 } else { 0.0 }, 0.12);
     let mut slider = |y: f32, gl: u32, v: u32, idx: usize| {
+        let kr = 9.0 + 2.0 * knob[idx.min(1)];
         cv.glyph(gl, R::new(ix, y, 24.0 * s, 32.0 * s), 15.0 * s, t.text);
-        let tr = R::new(ix + 36.0 * s, y + 14.0 * s, iw - 84.0 * s, 4.0 * s);
+        let tr = R::new(ix + 36.0 * s, y + 14.0 * s, iw - 104.0 * s, 4.0 * s);
         cv.fill_round(tr, 2.0 * s, t.track);
         let fx = tr.w * (v.min(100) as f32 / 100.0);
         cv.fill_round(R::new(tr.x, tr.y, fx, tr.h), 2.0 * s, t.accent);
-        cv.circle(tr.x + fx, tr.cy(), 9.0 * s, if t.dark { crate::gfx::C::hex(0x2A323C) } else { crate::gfx::C::hex(0xF3F6F9) }, true, 0.0);
-        cv.circle(tr.x + fx, tr.cy(), 9.0 * s, t.tile_border, false, 1.0);
-        cv.circle(tr.x + fx, tr.cy(), 4.5 * s, t.accent, true, 0.0);
-        cv.text(&v.to_string(), R::new(tr.r() + 12.0 * s, y, 36.0 * s, 32.0 * s), 12.5 * s, 500, Align::Right, t.text2);
+        cv.circle(tr.x + fx, tr.cy(), kr * s, if t.dark { crate::gfx::C::hex(0x2A323C) } else { crate::gfx::C::hex(0xF3F6F9) }, true, 0.0);
+        cv.circle(tr.x + fx, tr.cy(), kr * s, t.tile_border, false, 1.0);
+        cv.circle(tr.x + fx, tr.cy(), (kr - 4.5) * s, t.accent, true, 0.0);
+        cv.text(&v.to_string(), R::new(tr.r() + 8.0 * s, y, 36.0 * s, 32.0 * s), 12.5 * s, 500, Align::Right, t.text2);
         let hr = R::new(tr.x - 8.0 * s, y, tr.w + 16.0 * s, 32.0 * s);
         hits.push((hr, Hit::QSlider(idx)));
         srs.push(tr);
@@ -981,7 +1390,17 @@ pub fn draw_quick(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, 
     }
     let vol_glyph = if m.status.muted { g::MUTE } else { g::VOL[3] };
     slider(y, vol_glyph, m.status.volume, 1);
+    {
+        // output device, mixer: the sound page
+        let ar = R::new(ix + iw - 20.0 * s, y, 20.0 * s, 32.0 * s);
+        if sound_k > 0.001 {
+            cv.fill_round(ar.inset(-4.0 * s, 2.0 * s), 8.0 * s, t.hover.a(t.hover.3 * sound_k));
+        }
+        cv.glyph(g::CHEVRON_RIGHT, ar, 10.0 * s, t.text2);
+        hits.push((ar.inset(-4.0 * s, 0.0), Hit::QSoundMore));
+    }
     y += 40.0 * s;
+    y = draw_bg_row(cv, t, m, icons, ix, iw, y, &mut hits, s);
     if has_media {
         let tr = m.status.media.clone().unwrap_or_default();
         let r = R::new(ix, y + 4.0 * s, iw, 70.0 * s);
@@ -1003,8 +1422,11 @@ pub fn draw_quick(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, 
         let playing = tr.status == "playing";
         for (i, gl) in [g::PREV, if playing { g::PAUSE } else { g::PLAY }, g::NEXT].iter().enumerate() {
             let br = R::new(r.r() - 118.0 * s + i as f32 * 36.0 * s, r.cy() - 16.0 * s, 32.0 * s, 32.0 * s);
+            let hk = m.fx.get(&format!("qmd:{i}"), if m.hover == Some(Hit::QMedia(i)) || m.pressed == Some(Hit::QMedia(i)) { 1.0 } else { 0.0 }, 0.12);
             if i == 1 {
-                cv.circle(br.cx(), br.cy(), 16.0 * s, t.accent, true, 0.0);
+                cv.circle(br.cx(), br.cy(), (16.0 + 1.5 * hk) * s, t.accent, true, 0.0);
+            } else if hk > 0.001 {
+                cv.circle(br.cx(), br.cy(), 16.0 * s, t.hover.a(t.hover.3 * hk), true, 0.0);
             }
             cv.glyph(*gl, br, 13.0 * s, if i == 1 { t.on_accent } else { t.text });
             hits.push((br, Hit::QMedia(i)));
@@ -1025,30 +1447,134 @@ pub enum MenuAct {
     CloseAll,
     NewWorkspace,
     DeleteWorkspace,
+    /// Windows' virtual desktops (left island "Desktops")
+    NewDesk,
+    CloseDesk,
+    TaskView,
+    /// switch the input language to this layout (HKL)
+    Lang(isize),
+    /// open a Windows page or URI
+    Uri(&'static str),
+    /// start a program (true: as administrator)
+    Run(&'static str, bool),
+    /// the Start page with its power menu open
+    PowerMenu,
+    /// jump list item i of the dock menu's app
+    OpenRecent(usize),
+    TaskManager,
+    ShowDesktop,
+    BarSettings,
+}
+
+/// Menus of the bar itself: the language list, the empty bar, the clock.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum BarMenu {
+    Lang,
+    Bar,
+    Clock,
+    /// right-click on Start: the Win+X list
+    Start,
+    /// right-click on network / volume / battery
+    Status,
+}
+
+pub fn bar_menu(kind: BarMenu, m: &Model) -> Vec<(String, u32, MenuAct)> {
+    match kind {
+        BarMenu::Lang => {
+            let mut v: Vec<(String, u32, MenuAct)> = m
+                .layouts
+                .iter()
+                .map(|(hkl, lang, name)| {
+                    // the exact layout of the app in front (two layouts of one language both have one mark)
+                    let cur = if m.kb_hkl != 0 { *hkl == m.kb_hkl } else { rtbcore::settings::lang_mark(*lang) == m.status.kb_mark };
+                    (format!("{name}  ·  {}", rtbcore::settings::lang_mark(*lang)), if cur { g::CHECK } else { 0x20 }, MenuAct::Lang(*hkl))
+                })
+                .collect();
+            v.push(("More keyboard settings".into(), g::SETTINGS, MenuAct::Uri("ms-settings:keyboard")));
+            v
+        }
+        BarMenu::Bar => vec![
+            ("Task Manager".into(), 0xE9D9, MenuAct::TaskManager),
+            ("Show desktop".into(), 0xE7F4, MenuAct::ShowDesktop),
+            ("Rust Taskbar settings".into(), g::SETTINGS, MenuAct::BarSettings),
+        ],
+        // only what people really use from Windows' Win+X list
+        BarMenu::Start => vec![
+            ("Installed apps".into(), g::APPS, MenuAct::Uri("ms-settings:appsfeatures")),
+            ("Device Manager".into(), 0xE772, MenuAct::Run("devmgmt.msc", false)),
+            ("Network settings".into(), g::GLOBE, MenuAct::Uri("ms-settings:network")),
+            ("Terminal".into(), 0xE756, MenuAct::Run("wt.exe", false)),
+            ("Terminal (Admin)".into(), g::ADMIN, MenuAct::Run("wt.exe", true)),
+            ("Task Manager".into(), 0xE9D9, MenuAct::TaskManager),
+            ("Settings".into(), g::SETTINGS, MenuAct::Uri("ms-settings:")),
+            ("File Explorer".into(), g::FOLDER, MenuAct::Run("explorer.exe", false)),
+            ("Run".into(), 0xE7AC, MenuAct::Uri("shell:::{2559a1f3-21d7-11d4-bdaf-00c04f60b9f0}")),
+            ("Shut down or sign out".into(), g::POWER, MenuAct::PowerMenu),
+        ],
+        BarMenu::Status => vec![
+            ("Network and internet settings".into(), g::GLOBE, MenuAct::Uri("ms-settings:network")),
+            ("Sound settings".into(), g::VOL[3], MenuAct::Uri("ms-settings:sound")),
+            ("Volume mixer".into(), g::VOL[2], MenuAct::Uri("ms-settings:apps-volume")),
+            ("Power and battery".into(), 0xEBB5, MenuAct::Uri("ms-settings:batterysaver")),
+            ("Rust Taskbar settings".into(), g::SETTINGS, MenuAct::BarSettings),
+        ],
+        BarMenu::Clock => vec![
+            ("Notifications".into(), 0xEA8F, MenuAct::Uri("ms-actioncenter:")),
+            ("Adjust date and time".into(), 0xE787, MenuAct::Uri("ms-settings:dateandtime")),
+            ("Notification settings".into(), g::SETTINGS, MenuAct::Uri("ms-settings:notifications")),
+        ],
+    }
+}
+
+/// The live meter's parts: internet speed, then one column per stat.
+const NET_W: f32 = 70.0;
+const STAT_W: f32 = 38.0;
+
+/// The live meter's width (0 = off).
+pub fn meter_width(m: &Model, s: f32) -> f32 {
+    let n = [m.cfg.meter_cpu, m.cfg.meter_ram, m.cfg.meter_gpu].iter().filter(|b| **b).count() as f32;
+    let w = if m.cfg.meter { NET_W } else { 0.0 } + n * STAT_W;
+    if w == 0.0 { 0.0 } else { (w + 12.0) * s }
 }
 
 /// The rows of a dock item's menu.
-pub fn dock_menu(d: &DockItem) -> Vec<(String, u32, MenuAct)> {
+pub fn dock_menu(d: &DockItem, m: &Model) -> Vec<(String, u32, MenuAct)> {
     let mut v = vec![];
+    // the jump list's recent files first, like Windows
+    for (i, (name, _)) in m.jump.iter().enumerate().take(6) {
+        v.push((name.clone(), g::DOC, MenuAct::OpenRecent(i)));
+    }
     if d.app_id.is_some() {
-        v.push(("New window".to_string(), g::NEW_WINDOW, MenuAct::NewWindow));
+        // Windows shows the app's name here; it opens one more window
+        v.push((if d.name.is_empty() { "New window".to_string() } else { d.name.clone() }, g::NEW_WINDOW, MenuAct::NewWindow));
         if d.pinned {
             v.push(("Unpin from the bar".to_string(), g::UNPIN, MenuAct::Unpin));
         } else {
             v.push(("Pin to the bar".to_string(), g::PIN, MenuAct::Pin));
         }
-        v.push(("Run as administrator".to_string(), g::ADMIN, MenuAct::RunAdmin));
+        // a Store app cannot be run as administrator
+        if m.apps.iter().any(|a| Some(&a.id) == d.app_id.as_ref() && !a.path.is_empty()) {
+            v.push(("Run as administrator".to_string(), g::ADMIN, MenuAct::RunAdmin));
+        }
     }
-    match d.windows.len() {
-        0 => {}
-        1 => v.push(("Close window".to_string(), g::CLOSE, MenuAct::CloseAll)),
-        n => v.push((format!("Close all {n} windows"), g::CLOSE, MenuAct::CloseAll)),
+    // Windows' own name: it ends the app (Sajjad 2026-11-28)
+    if !d.windows.is_empty() {
+        v.push(("End task".to_string(), g::CLOSE, MenuAct::CloseAll));
     }
     v
 }
 
 /// The rows of a workspace's menu.
 pub fn ws_menu(m: &Model) -> Vec<(String, u32, MenuAct)> {
+    if m.cfg.left == 1 {
+        // a Windows desktop: the same things Task View offers
+        let mut v = vec![("New desktop".to_string(), g::ADD, MenuAct::NewDesk)];
+        if m.vdesks.len() > 1 {
+            v.push(("Close desktop (windows move on)".to_string(), g::CLOSE, MenuAct::CloseDesk));
+        }
+        v.push(("Task view".to_string(), 0xE7C4, MenuAct::TaskView));
+        return v;
+    }
     let mut v = vec![("New workspace".to_string(), g::ADD, MenuAct::NewWorkspace)];
     if m.ws.list.len() > 1 {
         v.push(("Delete (windows stay)".to_string(), g::DELETE, MenuAct::DeleteWorkspace));
@@ -1056,14 +1582,59 @@ pub fn ws_menu(m: &Model) -> Vec<(String, u32, MenuAct)> {
     v
 }
 
+/// The tooltip text of a bar item (Windows shows one on every taskbar item).
+pub fn tip_text(m: &Model, hit: Hit, dock: &[DockItem]) -> Option<String> {
+    let st = &m.status;
+    Some(match hit {
+        Hit::Start => "Start".into(),
+        Hit::Desk(i) => format!("Desktop {}\nRight-click: new, close, Task view", i + 1),
+        Hit::DeskAdd => "New desktop".into(),
+        Hit::Search => "Search".into(),
+        Hit::Dock(d) => dock.get(d).filter(|x| x.windows.is_empty())?.name.clone(),
+        Hit::Lang => {
+            let name = m.layouts.iter().find(|(_, l, _)| rtbcore::settings::lang_mark(*l) == st.kb_mark).map(|x| x.2.clone()).unwrap_or_else(|| st.kb_mark.clone());
+            format!("{name}\nClick for the language list")
+        }
+        Hit::Quick => {
+            let net = if !st.wifi_ssid.is_empty() { format!("{} · Connected", st.wifi_ssid) } else if st.online { "Network · Connected".into() } else { "Not connected".into() };
+            let mut v = vec![net, format!("Volume: {}%{}", st.volume, if st.muted { " (muted)" } else { "" })];
+            if st.battery.present {
+                v.push(format!("Battery: {}%{}", st.battery.percent, if st.battery.charging { ", charging" } else if st.battery.on_ac { ", plugged in" } else { "" }));
+            }
+            v.join("\n")
+        }
+        Hit::Clock => format!("{}\n{}", m.clock.gregorian_long, m.clock.jalali_long),
+        Hit::Meter => "Network, CPU and memory\nClick for Task Manager".into(),
+        Hit::Tray => "Show hidden icons".into(),
+        _ => return None,
+    })
+}
+
+/// A tooltip above `anchor` (the bar item under the pointer).
+pub fn draw_tip(cv: &Canvas, t: &Theme, m: &Model, text: &str, anchor: R, w: f32, s: f32) -> R {
+    let lines: Vec<&str> = text.lines().collect();
+    let tw = lines.iter().map(|l| cv.measure(l, 12.0 * s, 400)).fold(0.0f32, f32::max);
+    let (pw, ph) = ((tw + 24.0 * s).round(), (lines.len() as f32 * 18.0 * s + 14.0 * s).round());
+    let px = (anchor.cx() - pw / 2.0).clamp(8.0 * s, w - pw - 8.0 * s).round();
+    let py = if anchor.y - 10.0 * s - ph < 4.0 * s { anchor.b() + 10.0 * s } else { anchor.y - 10.0 * s - ph }.round();
+    let r = R::new(px, py, pw, ph);
+    glass(cv, t, r, 8.0 * s, s, None, true, m.cfg.blur);
+    for (i, l) in lines.iter().enumerate() {
+        cv.text_mixed(l, R::new(px + 12.0 * s, py + 7.0 * s + i as f32 * 18.0 * s, pw - 20.0 * s, 18.0 * s), 12.0 * s, if i == 0 { 500 } else { 400 }, Align::Left, if i == 0 { t.text } else { t.text2 });
+    }
+    r
+}
+
 /// A small glass menu rising from `anchor`.
 pub fn draw_menu(cv: &Canvas, t: &Theme, m: &Model, rows: &[(String, u32, MenuAct)], anchor: R, w: f32, s: f32, hover: Option<Hit>) -> (R, Vec<(R, Hit)>) {
-    let pw = 236.0 * s;
+    // as wide as the longest row needs (language names can be long)
+    let longest = rows.iter().map(|(l, _, _)| cv.measure(l, 13.0 * s, 500)).fold(0.0f32, f32::max);
+    let pw = (236.0 * s).max(longest + 64.0 * s).min(420.0 * s);
     let rh = 36.0 * s;
     let pad = 6.0 * s;
     let ph = pad * 2.0 + rows.len().max(1) as f32 * rh;
     let px = (anchor.cx() - pw / 2.0).clamp(8.0 * s, w - pw - 8.0 * s);
-    let py = anchor.y - 12.0 * s - ph;
+    let py = (anchor.y - 12.0 * s - ph).max(8.0 * s);
     let panel = R::new(px, py, pw, ph);
     glass(cv, t, panel, 14.0 * s, s, None, true, m.cfg.blur);
     let mut hits = vec![];
@@ -1073,6 +1644,7 @@ pub fn draw_menu(cv: &Canvas, t: &Theme, m: &Model, rows: &[(String, u32, MenuAc
             cv.fill_round(r, 9.0 * s, t.hover);
         }
         let c = if matches!(act, MenuAct::CloseAll | MenuAct::DeleteWorkspace) { t.danger } else { t.text };
+        let c = if *gl == g::CHECK { t.accent } else { c };
         cv.glyph(*gl, R::new(r.x + 8.0 * s, r.y, 20.0 * s, r.h), 13.0 * s, c);
         cv.text(label, R::new(r.x + 36.0 * s, r.y, r.w - 40.0 * s, r.h), 13.0 * s, 500, Align::Left, c);
         hits.push((r, Hit::Menu(i)));
@@ -1081,99 +1653,6 @@ pub fn draw_menu(cv: &Canvas, t: &Theme, m: &Model, rows: &[(String, u32, MenuAc
 }
 
 pub const ACCENTS: [u32; 6] = [0x4CC2FF, 0x8C9BFF, 0x5ED0A0, 0xF2B84B, 0xFF7A90, 0xC48BFF];
-
-/// The bar's own settings page (centre of the screen).
-pub fn draw_settings(cv: &Canvas, t: &Theme, m: &Model, w: f32, h: f32, s: f32, hover: Option<Hit>) -> (R, Vec<(R, Hit)>) {
-    let pw = 560.0 * s;
-    let rh = 52.0 * s;
-    let pad = 18.0 * s;
-    let rows = 7.0;
-    let ph = pad + 34.0 * s + rows * rh + 14.0 * s + 44.0 * s + pad;
-    let panel = R::new((w - pw) / 2.0, (h - ph) / 2.0 - 40.0 * s, pw, ph);
-    glass(cv, t, panel, 24.0 * s, s, None, true, m.cfg.blur);
-    let mut hits = vec![];
-    let ix = panel.x + pad;
-    let iw = pw - 2.0 * pad;
-    cv.text("Rust Taskbar settings", R::new(ix, panel.y + pad, iw, 26.0 * s), 16.0 * s, 600, Align::Left, t.text);
-    let mut y = panel.y + pad + 34.0 * s;
-    let label = |y: f32, text: &str| cv.text(text, R::new(ix, y, 200.0 * s, rh), 13.5 * s, 500, Align::Left, t.text);
-    // segmented control
-    let seg = |hits: &mut Vec<(R, Hit)>, y: f32, opt: u8, items: &[&str], cur: usize| {
-        let sw = 104.0 * s;
-        let total = sw * items.len() as f32;
-        let r0 = R::new(ix + iw - total, y + 10.0 * s, total, rh - 20.0 * s);
-        cv.fill_round(r0, 10.0 * s, t.tile);
-        cv.stroke_round(r0, 10.0 * s, t.tile_border, 1.0);
-        for (k, it) in items.iter().enumerate() {
-            let r = R::new(r0.x + k as f32 * sw, r0.y, sw, r0.h).inset(2.0 * s, 2.0 * s);
-            if k == cur {
-                cv.fill_round(r, 8.0 * s, t.accent);
-            } else if hover == Some(Hit::SetOpt(opt, k as u8)) {
-                cv.fill_round(r, 8.0 * s, t.hover);
-            }
-            cv.text(it, r, 12.5 * s, 500, Align::Center, if k == cur { t.on_accent } else { t.text });
-            hits.push((r, Hit::SetOpt(opt, k as u8)));
-        }
-    };
-    let switch = |hits: &mut Vec<(R, Hit)>, y: f32, opt: u8, on: bool| {
-        let r = R::new(ix + iw - 46.0 * s, y + (rh - 24.0 * s) / 2.0, 46.0 * s, 24.0 * s);
-        cv.fill_round(r, 12.0 * s, if on { t.accent } else { t.track });
-        cv.circle(if on { r.r() - 12.0 * s } else { r.x + 12.0 * s }, r.cy(), 8.0 * s, if on { t.on_accent } else { t.text }, true, 0.0);
-        hits.push((R::new(ix, y, iw, rh), Hit::SetOpt(opt, 0)));
-    };
-    let theme_i = match m.cfg.theme {
-        ThemeMode::Auto => 0,
-        ThemeMode::Dark => 1,
-        ThemeMode::Light => 2,
-    };
-    label(y, "Theme");
-    seg(&mut hits, y, 0, &["Windows", "Dark", "Light"], theme_i);
-    y += rh;
-    label(y, "Accent colour");
-    {
-        let d = 26.0 * s;
-        let mut x = ix + iw - (ACCENTS.len() + 1) as f32 * (d + 10.0 * s);
-        // Windows' own accent first
-        let win = m.status.accent.unwrap_or(0x4CC2FF);
-        for (k, col) in std::iter::once(win).chain(ACCENTS.iter().copied()).enumerate() {
-            let r = R::new(x, y + (rh - d) / 2.0, d, d);
-            let cur = if k == 0 { m.cfg.accent.is_none() } else { m.cfg.accent == Some(col) };
-            cv.circle(r.cx(), r.cy(), d / 2.0, crate::gfx::C::hex(col), true, 0.0);
-            if k == 0 {
-                cv.glyph(0xE770, r, 11.0 * s, crate::gfx::C::hex(0xFFFFFF).a(0.9));
-            }
-            if cur {
-                cv.circle(r.cx(), r.cy(), d / 2.0 + 3.0 * s, t.text, false, 2.0 * s);
-            }
-            hits.push((r, Hit::SetOpt(1, k as u8)));
-            x += d + 10.0 * s;
-        }
-    }
-    y += rh;
-    label(y, "Live meter (net, CPU, RAM)");
-    switch(&mut hits, y, 2, m.cfg.meter);
-    y += rh;
-    label(y, "GPU in the meter");
-    switch(&mut hits, y, 3, m.cfg.meter_gpu);
-    y += rh;
-    label(y, "Search page");
-    seg(&mut hits, y, 4, &["Centre", "Bottom"], if m.cfg.launcher_center { 0 } else { 1 });
-    y += rh;
-    label(y, "Status area");
-    seg(&mut hits, y, 5, &["Bottom right", "Top right"], if m.cfg.status_top { 1 } else { 0 });
-    y += rh;
-    label(y, "Glass blur");
-    switch(&mut hits, y, 6, m.cfg.blur);
-    y += rh + 14.0 * s;
-    cv.line(ix, y - 7.0 * s, ix + iw, y - 7.0 * s, t.line, 1.0);
-    let q = R::new(ix + iw - 190.0 * s, y, 190.0 * s, 40.0 * s);
-    cv.fill_round(q, 12.0 * s, if hover == Some(Hit::QQuit) { t.danger.a(0.25) } else { t.tile });
-    cv.stroke_round(q, 12.0 * s, t.tile_border, 1.0);
-    cv.glyph(g::QUIT, R::new(q.x + 10.0 * s, q.y, 20.0 * s, q.h), 12.0 * s, t.danger);
-    cv.text("Quit Rust Taskbar", R::new(q.x + 36.0 * s, q.y, q.w - 40.0 * s, q.h), 13.0 * s, 500, Align::Left, t.text);
-    hits.push((q, Hit::QQuit));
-    (panel, hits)
-}
 
 pub const THUMB_W: f32 = 220.0;
 pub const THUMB_H: f32 = 132.0;
@@ -1224,6 +1703,38 @@ pub fn draw_preview(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn magnifier_never_outgrows_its_window() {
+        // any pointer place, any gap between the tile groups: the island's ends stay inside mag_reach
+        let tile = 44.0f32;
+        for gap in [0.0f32, 13.0, 40.0] {
+            for n in 1..=18usize {
+                for step in 0..400 {
+                    let px = -200.0 + step as f32 * 3.1;
+                    let extra: f32 = (0..n).map(|i| {
+                        let c = i as f32 * tile + tile / 2.0 + if i >= n / 2 { gap } else { 0.0 };
+                        (mag_scale((px - c).abs() / (MAG_SPAN * tile), 1.0) - 1.0) * tile
+                    }).sum();
+                    assert!(extra / 2.0 + 1.0 <= mag_reach(tile), "n {n} px {px} extra {extra}");
+                }
+            }
+        }
+    }
+    #[test]
+    fn plates_follow_the_islands() {
+        let mut l = BarLayout { apps_isl: R::new(700.0, 8.0, 400.0, 54.0), status_isl: R::new(1400.0, 8.0, 500.0, 54.0), ..Default::default() };
+        l.acts.push(R::new(1200.0, 14.0, 150.0, 42.0));
+        assert_eq!(l.plates(1.0).len(), l.islands().len());
+        assert_eq!(l.plates(1.0)[0], Some((l.apps_isl, 18.0)));
+        assert_eq!(l.plates(1.0)[2], Some((l.acts[0], 21.0)));
+        // the folded handle draws no glass
+        l.status_handle = true;
+        assert_eq!(l.plates(1.0)[1], None);
+        // a narrow island never gets a radius wider than itself
+        l.status_handle = false;
+        l.status_isl.w = 20.0;
+        assert_eq!(l.plates(1.0)[1], Some((l.status_isl, 10.0)));
+    }
     #[test]
     fn activity_labels() {
         let now = std::time::Instant::now();

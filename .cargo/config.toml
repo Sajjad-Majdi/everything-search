@@ -6,3 +6,7 @@ registry = "sparse+https://mirrors.tuna.tsinghua.edu.cn/crates.io-index/"
 
 [net]
 git-fetch-with-cli = true
+
+# tests one at a time: WinRT / COM tests (Bluetooth, Wi-Fi, radios) block each other in parallel (a run took 13 min instead of 4 s)
+[env]
+RUST_TEST_THREADS = "1"

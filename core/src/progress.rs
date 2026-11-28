@@ -258,6 +258,25 @@ pub fn serve(store: Arc<Mutex<Activities>>, stop: Arc<AtomicBool>, on_change: im
     }
 }
 
+/// Stop the serving thread for good: wake it, and cancel a read that a silent client holds open (a connected
+/// client that sends nothing would block ReadFile, and so the bar's quit, forever).
+pub fn stop_thread(t: std::thread::JoinHandle<()>) {
+    use std::os::windows::io::AsRawHandle;
+    wake();
+    for _ in 0..40 {
+        if t.is_finished() {
+            break;
+        }
+        unsafe {
+            let _ = windows::Win32::System::IO::CancelSynchronousIo(HANDLE(t.as_raw_handle()));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    if t.is_finished() {
+        let _ = t.join();
+    }
+}
+
 /// Wake a serving thread so it sees `stop`.
 pub fn wake() {
     let name = pipe_name();

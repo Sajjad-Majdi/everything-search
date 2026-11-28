@@ -406,6 +406,8 @@ unsafe extern "system" fn shell_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             0x8006 => set_attention(target, true), // HSHELL_FLASH
             4 | 0x8004 => set_attention(target, false), // HSHELL_WINDOWACTIVATED / RUDEAPPACTIVATED
             6 => recheck(HWND(target as *mut _)), // HSHELL_REDRAW: title changed
+            // HSHELL_LANGUAGE: the input language changed; listeners read the new layout at once
+            8 => emit(Change::Foreground(unsafe { GetForegroundWindow() }.0 as isize)),
             _ => {}
         }
         return LRESULT(0);

@@ -153,10 +153,11 @@ pub fn tray_windows(t: &Target) -> Vec<HWND> {
         for _ in 0..64 {
             match unsafe { FindWindowExW(None, after, PCWSTR(cw.as_ptr()), PCWSTR::null()) } {
                 Ok(h) if !h.is_invalid() => {
-                    // our own tray host also has the class Shell_TrayWnd: never hide or count it
+                    // the bar's own tray host also has the class Shell_TrayWnd: never hide or count it, from the
+                    // bar itself or from rtb.exe / rtb-guard.exe
                     let mut pid = 0u32;
                     unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
-                    if pid != std::process::id() {
+                    if pid != std::process::id() && !is_bar_process(pid) {
                         out.push(h);
                     }
                     after = Some(h);
@@ -166,6 +167,26 @@ pub fn tray_windows(t: &Target) -> Vec<HWND> {
         }
     }
     out
+}
+
+/// Is `pid` a running Rust Taskbar bar (its tray host must never be taken for Explorer's taskbar)?
+fn is_bar_process(pid: u32) -> bool {
+    let p = process_path(pid);
+    std::path::Path::new(&p).file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("RustTaskbar.exe"))
+}
+
+/// An appbar call with a time limit. SHAppBarMessage goes to the topmost "Shell_TrayWnd" and waits for it; when
+/// that window hangs, the caller (the bar's quit, the guard, `rtb restore-taskbar`) must not hang with it.
+fn appbar_call(msg: u32, state: u32, tray: Option<HWND>) -> Option<u32> {
+    let tray = tray.map(|h| h.0 as isize);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use windows::Win32::UI::Shell::*;
+        let mut d = APPBARDATA { cbSize: size_of::<APPBARDATA>() as u32, hWnd: tray.map(|h| HWND(h as *mut _)).unwrap_or_default(), lParam: LPARAM(state as isize), ..Default::default() };
+        let r = unsafe { SHAppBarMessage(msg, &mut d) } as u32;
+        let _ = tx.send(r);
+    });
+    rx.recv_timeout(Duration::from_secs(2)).ok()
 }
 
 fn visible(h: HWND) -> bool {
@@ -261,9 +282,7 @@ pub fn appbar_state(t: &Target) -> u32 {
     if !t.is_real() {
         return FAKE_ABSTATE.load(Ordering::SeqCst);
     }
-    use windows::Win32::UI::Shell::*;
-    let mut d = APPBARDATA { cbSize: size_of::<APPBARDATA>() as u32, ..Default::default() };
-    unsafe { SHAppBarMessage(ABM_GETSTATE, &mut d) as u32 }
+    appbar_call(windows::Win32::UI::Shell::ABM_GETSTATE, 0, None).unwrap_or(0)
 }
 
 /// Set it (a fake target only records it).
@@ -272,11 +291,9 @@ pub fn set_appbar_state(t: &Target, state: u32) {
         FAKE_ABSTATE.store(state, Ordering::SeqCst);
         return;
     }
-    use windows::Win32::UI::Shell::*;
     let tray = tray_windows(t).into_iter().find(|&h| class_name(h) == "Shell_TrayWnd");
-    let mut d = APPBARDATA { cbSize: size_of::<APPBARDATA>() as u32, hWnd: tray.unwrap_or_default(), lParam: LPARAM(state as isize), ..Default::default() };
-    unsafe {
-        SHAppBarMessage(ABM_SETSTATE, &mut d);
+    if appbar_call(windows::Win32::UI::Shell::ABM_SETSTATE, state, tray).is_none() {
+        log("appbar: no answer in 2 s (the topmost Shell_TrayWnd hangs)");
     }
 }
 
@@ -317,7 +334,10 @@ pub fn hide(t: &Target, owner_pid: u32) -> Res<Value> {
     let mut st = State::load(t);
     if !st.hidden {
         st.saved = monitors::list().iter().map(|m| (m.rect, m.work)).collect();
-        st.orig_abstate = Some(appbar_state(t));
+        // an old state that never got back (see restore) is still the true original
+        if st.orig_abstate.is_none() {
+            st.orig_abstate = Some(appbar_state(t));
+        }
         st.simulated.clear();
     }
     st.hidden = true;
@@ -354,12 +374,14 @@ pub fn restore(t: &Target, dry: bool) -> Res<Value> {
         return Ok(report);
     }
     let shown_hidden = show_hidden_windows();
-    if st.hidden {
-        if let Some(orig) = st.orig_abstate {
-            set_appbar_state(t, orig);
-        }
-    }
+    // the taskbar first (nothing can block it), then its auto-hide state
     show_all(&to_show, true, Duration::from_millis(500));
+    let mut abstate_back = true;
+    if let Some(orig) = st.orig_abstate {
+        set_appbar_state(t, orig);
+        // checked: when the call did not arrive, the old state stays on record for the next restore
+        abstate_back = !t.is_real() || appbar_state(t) & ABS_AUTOHIDE == orig & ABS_AUTOHIDE;
+    }
     let mut errs = vec![];
     for (_, w) in &plan {
         if let Err(e) = set_work_area(w) {
@@ -367,7 +389,9 @@ pub fn restore(t: &Target, dry: bool) -> Res<Value> {
         }
     }
     st.hidden = false;
-    st.orig_abstate = None;
+    if abstate_back {
+        st.orig_abstate = None;
+    }
     st.simulated.clear();
     st.save(t)?;
     let mut r = report;
@@ -452,7 +476,10 @@ fn spawn(cmd: &str, flags: windows::Win32::System::Threading::PROCESS_CREATION_F
 pub fn spawn_guard(t: &Target, owner_pid: u32) -> Res<u32> {
     use windows::Win32::System::Threading::*;
     let exe = guard_exe().ok_or("rtb-guard.exe is missing next to this program")?;
-    let cmd = format!("\"{}\" --detach --owner {owner_pid} --target {} --data \"{}\"", exe.display(), t.id(), data_dir().display());
+    // a folder that ends in "\" would turn the closing quote into \" and break the command line
+    let data = data_dir().display().to_string();
+    let data = data.trim_end_matches('\\');
+    let cmd = format!("\"{}\" --detach --owner {owner_pid} --target {} --data \"{data}\"", exe.display(), t.id());
     let pi = spawn(&cmd, CREATE_NO_WINDOW)?;
     unsafe {
         let _ = CloseHandle(pi.hThread);
@@ -698,11 +725,13 @@ pub fn hold(o: HoldOpts) -> Res<()> {
             prev(p);
         }));
         let _ = windows::Win32::System::Console::SetConsoleCtrlHandler(Some(ctrl_handler), true);
+        // the guard first: a crash right after the hide is undone too (it restores nothing while nothing is
+        // hidden)
+        start_guard_watch(&o.target);
         if let Err(e) = hide(&o.target, std::process::id()) {
             let _ = DestroyWindow(h);
             return Err(e);
         }
-        start_guard_watch(&o.target);
         SetTimer(Some(h), T_POLL, o.poll_ms.max(100), None);
         log(&format!("owner: holding {}", o.target.id()));
         let mut msg = MSG::default();

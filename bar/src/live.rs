@@ -1,11 +1,14 @@
 //! The running bar: one window per monitor (shaped to its islands), the launcher and quick panel windows, the
 //! taskbar owner thread, the tray host, the progress pipe, window events and a 1 s tick.
 //!
-//! Every window is drawn by Direct2D into a DirectComposition swap chain (premultiplied alpha) and shaped with a
-//! window region (clicks between islands go to the windows below). The glass blur behind is DWM's acrylic
-//! (SetWindowCompositionAttribute); our tint, sheen and light edge are drawn on top.
+//! Every window is drawn by Direct2D into a DirectComposition swap chain (premultiplied alpha). One window per
+//! island and per page: clicks between them go to the windows below. The glass blur behind is a backdrop visual
+//! clipped to the glass's own rounded shape (gfx::Backdrop); our tint, sheen and light edge are drawn on top.
+//! On Windows 10 the blur is DWM's acrylic (SetWindowCompositionAttribute) over the whole window rectangle, with
+//! a rounded window region.
 use crate::gfx::*;
 use crate::model::*;
+use crate::pages::*;
 use crate::theme::Theme;
 use crate::ui::*;
 use rtbcore::settings::Mode;
@@ -26,14 +29,151 @@ const WM_APPS: u32 = WM_APP + 11;
 const WM_ACTS: u32 = WM_APP + 12;
 const WM_WINS: u32 = WM_APP + 13;
 const WM_WINKEY: u32 = WM_APP + 14;
+const WM_RECENT: u32 = WM_APP + 15;
+const WM_ICONS: u32 = WM_APP + 16;
+const WM_FILES: u32 = WM_APP + 17;
+const WM_AIWALL: u32 = WM_APP + 18;
+/// the open Quick Settings page's data (or an action's answer) is ready
+const WM_QDATA: u32 = WM_APP + 19;
+/// Windows' virtual desktops changed (registry watcher)
+const WM_VDESK: u32 = WM_APP + 22;
+/// time.ir's occasions arrived (calendar page)
+const WM_CALDATA: u32 = WM_APP + 23;
+
+/// Work for the quick worker: read a page's data (bool: Bluetooth also looks for nearby devices), or run a change
+/// for row `key` and read the page again.
+enum QJob {
+    Load(QPage, bool),
+    Act(QPage, String, Box<dyn FnOnce() -> Result<String, String> + Send>),
+    /// an app's volume (and mute) in the mixer: only the newest of a drag is applied
+    Mix(u32, u32, bool),
+}
+type QSlot = Arc<Mutex<Option<(QPage, QData, Option<(String, String, bool)>)>>>;
+
+pub fn q_load(p: QPage, nearby: bool) -> QData {
+    let mut d = QData { loaded: true, displays: monitors::list().len(), ..Default::default() };
+    match p {
+        QPage::Wifi => d.wifi = Some(rtbcore::wlan::state()),
+        QPage::Bt => d.bt = Some(rtbcore::bt::devices(nearby).unwrap_or_default()),
+        QPage::Sound => {
+            // the default device first; a short list like Windows (virtual mixers add many devices)
+            let short = |mut v: Vec<audio::Device>, n: usize| {
+                v.sort_by_key(|d| !d.default);
+                v.truncate(n);
+                v
+            };
+            // all of them: the page scrolls
+            d.outputs = short(audio::outputs().unwrap_or_default(), 32);
+            d.inputs = short(audio::inputs().unwrap_or_default(), 32);
+            d.sessions = audio::sessions().unwrap_or_default();
+            d.sessions.truncate(16);
+        }
+        QPage::Project => d.project = rtbcore::quick::project_mode(),
+        QPage::A11y => d.a11y = rtbcore::quick::a11y(),
+        QPage::Background | QPage::None => {}
+    }
+    // the Project tile shows the mode on the tiles too
+    if p != QPage::Project {
+        d.project = rtbcore::quick::project_mode();
+    }
+    d
+}
+
+/// One long-lived thread (COM stays up) runs every Quick Settings read and change, one after the other; only the
+/// newest page read of a burst is run.
+fn q_worker(rx: std::sync::mpsc::Receiver<QJob>, slot: QSlot) {
+    let _c = util::Com::init();
+    let post = || {
+        let h = HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _);
+        unsafe {
+            let _ = PostMessageW(Some(h), WM_QDATA, WPARAM(0), LPARAM(0));
+        }
+    };
+    let put = |v: (QPage, QData, Option<(String, String, bool)>)| {
+        if let Ok(mut s) = slot.lock() {
+            *s = Some(v);
+        }
+        post();
+    };
+    let mut queued: std::collections::VecDeque<QJob> = Default::default();
+    loop {
+        let Some(mut job) = queued.pop_front().or_else(|| rx.recv().ok()) else { break };
+        // a burst of reads or of one app's volume: only the last one (any other job waits its turn)
+        loop {
+            let same = |a: &QJob, b: &QJob| matches!((a, b), (QJob::Load(..), QJob::Load(..))) || matches!((a, b), (QJob::Mix(x, ..), QJob::Mix(y, ..)) if x == y);
+            match rx.try_recv() {
+                Ok(next) if queued.is_empty() && same(&job, &next) => job = next,
+                Ok(next) => queued.push_back(next),
+                Err(_) => break,
+            }
+        }
+        // a panic in a read or change never stops the page (it shows the error)
+        let job = match job {
+            QJob::Act(p, key, f) => QJob::Act(p, key, Box::new(move || std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| Err("Something went wrong".into())))),
+            other => other,
+        };
+        match job {
+            QJob::Mix(pid, level, mute) => {
+                let _ = audio::set_session_volume(pid, level, Mode::Apply);
+                let _ = audio::set_session_mute(pid, mute, Mode::Apply);
+            }
+            QJob::Load(p, nearby) => {
+                let load = |p, n| std::panic::catch_unwind(|| q_load(p, n)).unwrap_or_default();
+                let mut first = load(p, false);
+                // Bluetooth "Add device": the page knows the search runs until the second answer
+                first.bt_scanning = p == QPage::Bt && nearby;
+                put((p, first, None));
+                if p == QPage::Wifi {
+                    // a fresh scan, read again when it has had time
+                    let _ = rtbcore::wlan::scan();
+                    std::thread::sleep(std::time::Duration::from_millis(2500));
+                    put((p, q_load(p, false), None));
+                }
+                if p == QPage::Bt && nearby {
+                    put((p, load(p, true), None));
+                }
+            }
+            QJob::Act(p, key, f) => {
+                let r = f();
+                let msg = match r {
+                    Ok(t) => (key, t, false),
+                    Err(e) => (key, e, true),
+                };
+                taskbar::log(&format!("quick page {p:?}: {} {}", if msg.2 { "failed" } else { "done" }, msg.1));
+                put((p, std::panic::catch_unwind(|| q_load(p, false)).unwrap_or_default(), Some(msg)));
+            }
+        }
+    }
+}
 /// quit cleanly (also sent by `rtb quit` to the window of class RustTaskbarMain)
 pub const WM_RTB_QUIT: u32 = WM_APP + 20;
+/// `RustTaskbar.exe --settings` while the bar runs: open the Settings page
+pub const WM_RTB_SETTINGS: u32 = WM_APP + 21;
 const MAIN_CLASS: &str = "RustTaskbarMain";
 const T_TICK: usize = 1;
 const T_QUIT: usize = 2;
 const T_ANIM: usize = 3;
 const T_PREVIEW: usize = 4;
 const T_PREVIEW_CLOSE: usize = 5;
+const T_SELFTEST: usize = 6;
+const T_CARET: usize = 7;
+const T_SETTING: usize = 8;
+const T_AIWORK: usize = 9;
+/// the language mark follows the foreground window's layout (a ~1 us check, so the mark changes at once)
+const T_LANG: usize = 10;
+/// a tooltip shows after the pointer rests 600 ms on a bar item
+const T_TIP: usize = 11;
+/// a folded status island checks every 400 ms whether the pointer left it (then it folds again)
+const T_FOLD: usize = 12;
+
+/// An eased move from one value to another (cubic ease-out): the value now, and whether it still runs.
+fn ease_val(a: &(f32, f32, std::time::Instant), dur: f32) -> (f32, bool) {
+    let k = (a.2.elapsed().as_secs_f32() / dur).min(1.0);
+    let e = 1.0 - (1.0 - k).powi(3);
+    (a.0 + (a.1 - a.0) * e, k < 1.0)
+}
+const MAG_S: f32 = 0.16;
+const FOLD_S: f32 = 0.22;
 
 /// Run the 60 fps animation timer (stops itself when nothing moves).
 fn start_anim() {
@@ -68,8 +208,32 @@ fn thumbnail(dst: HWND, src: HWND, r: R) -> Option<isize> {
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const BAR_CLASS: &str = "RustTaskbarBar";
 const PANEL_CLASS: &str = "RustTaskbarPanel";
+/// the magnifier: a window above the apps island that only shows the grown icons (the pointer passes through)
+const MAG_CLASS: &str = "RustTaskbarMag";
+/// the islands' shadows: one window per bar under the islands, shaped to thin rings around them (its region), so
+/// it never covers anything but the shadow itself; the pointer passes through it
+const SHADE_CLASS: &str = "RustTaskbarShade";
 
 static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
+/// How the bar was started (its own arguments, without --settings) and its Run value name: the on/off switch
+/// writes them back as the autostart command.
+static LAUNCH: std::sync::OnceLock<(Vec<String>, String)> = std::sync::OnceLock::new();
+
+/// The on/off switch: off = no autostart and quit (the taskbar comes back); on = autostart and start the bar.
+fn switch_bar(on: bool) {
+    let (args, name) = LAUNCH.get().cloned().unwrap_or_else(|| (vec!["--real-taskbar".into(), "--win-key".into()], rtbcore::onoff::DEFAULT_RUN_NAME.into()));
+    let exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+    if on {
+        let cmd = rtbcore::onoff::command_line(&exe, &args);
+        let r = rtbcore::onoff::set_autostart(&name, Some(&cmd));
+        let started = std::process::Command::new(&exe).args(&args).spawn().is_ok();
+        taskbar::log(&format!("switch on: autostart {name} {r:?}, bar started {started}"));
+    } else {
+        let r = rtbcore::onoff::set_autostart(&name, None);
+        taskbar::log(&format!("switch off: autostart {name} removed {r:?}"));
+    }
+    unsafe { PostQuitMessage(0) };
+}
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum PanelKind {
@@ -84,6 +248,12 @@ enum PanelKind {
     Settings,
     /// window previews of dock item i (never takes the focus)
     Preview(usize),
+    /// a menu of the bar itself (language list, empty bar, clock)
+    BarMenu(BarMenu),
+    /// the tooltip of a bar item (never takes the focus)
+    Tip(Hit),
+    /// the calendar page (a click on the clock)
+    Calendar,
 }
 
 struct Surface {
@@ -91,14 +261,18 @@ struct Surface {
     cv: Canvas<'static>,
     swap: Option<Swap>,
     icons: IconCache,
+    /// the blurred screen behind this window's glass, shaped like the glass (None: DWM's acrylic fills the
+    /// whole window instead, or the window shows no glass)
+    glass: Option<Backdrop>,
 }
 
-/// One island = one window of exactly its size (DWM's acrylic ignores window regions: a strip-wide window
-/// blurred the gaps between islands too).
+/// One island = one window (a strip-wide window would take the clicks between the islands).
 struct Island {
     surf: Surface,
-    /// in strip coordinates
+    /// the window, in strip coordinates
     rect: R,
+    /// the window region set now: None = not set yet, Some(None) = the whole window, Some(Some(..)) = that part
+    rgn: Option<Option<(i32, i32, i32, i32)>>,
 }
 
 struct Bar {
@@ -114,6 +288,18 @@ struct Bar {
     glide: Option<(R, R, std::time::Instant)>,
     /// a dock item waiting for its preview (hover delay)
     preview_wait: Option<usize>,
+    /// magnifier: pointer x (strip), strength move (from, to, start); its window
+    mag_x: f32,
+    mag: (f32, f32, std::time::Instant),
+    magwin: Option<Island>,
+    /// the islands' shadow window, and what its region was made for (its place, the islands at rest, whether
+    /// the magnifier is on)
+    shade: Option<Island>,
+    shade_key: Option<(R, Vec<R>, bool)>,
+    /// the status island's fold (0 folded .. 1 open): from, to, start
+    fold: (f32, f32, std::time::Instant),
+    /// a motion of this bar is running (one more frame after it ends)
+    moving: bool,
 }
 
 struct Panel {
@@ -125,7 +311,6 @@ struct Panel {
     rect: R,
     hits: Vec<(R, Hit)>,
     hover: Option<Hit>,
-    power_armed: Option<usize>,
     sliders: Vec<R>,
     drag: Option<usize>,
     /// opening time (motion)
@@ -134,7 +319,18 @@ struct Panel {
     /// DWM thumbnails in a preview, and the frames they were made for
     thumbs: Vec<isize>,
     thumbs_for: Vec<(R, isize)>,
+    /// the selection plate: where it was last drawn, for which selection, and its glide (from, to, start)
+    sel_rect: Option<R>,
+    sel_key: (usize, usize, usize),
+    /// the dock item a tile menu or preview was opened for
+    item_key: Option<String>,
+    glide: Option<(R, R, std::time::Instant)>,
+    /// closing: the page sinks and fades for CLOSE_S, then the window goes
+    out: Option<std::time::Instant>,
 }
+
+/// How long a closing page fades (Windows' flyouts take about as long).
+const CLOSE_S: f32 = 0.11;
 
 struct App {
     dev: &'static Dev,
@@ -146,10 +342,49 @@ struct App {
     acts: Arc<Mutex<progress::Activities>>,
     status_slot: Arc<Mutex<Option<Status>>>,
     apps_slot: Arc<Mutex<Option<Vec<rtbcore::apps::App>>>>,
+    recent_slot: Arc<Mutex<Option<Vec<Recent>>>>,
+    /// file search requests (search generation, text, how many) and the answer of the newest one
+    files_tx: std::sync::mpsc::Sender<(u64, String, usize)>,
+    files_slot: Arc<Mutex<Option<(u64, Result<(u32, Vec<search::Hit>), String>)>>>,
+    /// a brightness drag applies at most every 120 ms (a WMI call each); the last value applies on release
+    bright_at: Option<std::time::Instant>,
+    /// the AI wallpaper's answer (a saved picture, or one short line)
+    ai_slot: Arc<Mutex<Option<Result<String, String>>>>,
+    /// the graphics device is gone: everything is made again on the next tick
+    device_lost: bool,
+    /// when the apps list was last read (it is read again when a page opens, at most once a minute)
+    apps_at: Option<std::time::Instant>,
+    /// a settings broadcast waiting for its debounce timer
+    setting_due: bool,
+    /// the first half of a character outside the BMP (emoji) typed as two WM_CHARs
+    high_surrogate: Option<u16>,
+    /// app icons read ahead on a worker (cache key, picture)
+    icon_slot: Arc<Mutex<Vec<(String, Option<rtbcore::icons::Image>)>>>,
     meter: meter::Meter,
     last_minute: String,
     no_layout_fix: bool,
     tray_on: bool,
+    /// next self-test step (RTB_SELFTEST)
+    selftest_i: usize,
+    /// where the empty-bar menu was asked for (bar coordinates)
+    menu_at: R,
+    /// the app window the language list switches (the foreground window when the list opened)
+    lang_target: isize,
+    /// the quick worker (Quick Settings pages) and its answers
+    q_tx: std::sync::mpsc::Sender<QJob>,
+    q_slot: QSlot,
+    /// ticks since the open page was read
+    q_age: u32,
+    /// a page that is fading out (its window takes no input meanwhile)
+    closing: Option<Panel>,
+    /// a pinned app being dragged to a new place on the bar: (bar, app id, start x, moved yet)
+    drag_pin: Option<(usize, String, f32, bool)>,
+    /// the bar item whose tooltip waits for T_TIP
+    tip_wait: Option<(usize, Hit)>,
+    /// the settings sliders moved: repaint everything on the next motion frame
+    look_dirty: bool,
+    /// when time.ir last failed (no new try for 10 minutes)
+    cal_fail: Option<std::time::Instant>,
 }
 
 thread_local! {
@@ -206,18 +441,113 @@ fn set_region(h: HWND, rects: &[(i32, i32, i32, i32)], rad: i32) {
             let _ = DeleteObject(one.into());
         }
         // the system owns the region after this call
-        SetWindowRgn(h, Some(rgn), true);
+        SetWindowRgn(h, Some(rgn), false);
     }
 }
 
 fn surface(dev: &'static Dev, hwnd: HWND, w: i32, h: i32) -> Option<Surface> {
     let cv = Canvas::new(dev).ok()?;
     let swap = Swap::new(dev, &cv, hwnd, w as u32, h as u32).ok();
-    Some(Surface { hwnd, cv, swap, icons: IconCache(HashMap::new()) })
+    Some(Surface { hwnd, cv, swap, icons: IconCache(HashMap::new()), glass: None })
+}
+
+/// Glass gets its blur from a backdrop visual shaped like it (Windows 11). Off when bar.json says
+/// "old_glass": true, and after the visual could not be made once: then DWM's acrylic is used.
+static HOST_GLASS: AtomicBool = AtomicBool::new(true);
+
+/// The surface of a window that shows glass, with the blur behind it: a backdrop visual shaped like the glass,
+/// or (`shaped` false, Windows 10, or the visual failed) DWM's acrylic over the whole window rectangle.
+fn glass_surface(dev: &'static Dev, hwnd: HWND, blur: bool, shaped: bool) -> Option<Surface> {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    let mut surf = surface(dev, hwnd, 1, 1)?;
+    if shaped && HOST_GLASS.load(Ordering::SeqCst) {
+        match Backdrop::new(hwnd) {
+            Ok(b) => {
+                surf.glass = Some(b);
+                if !SAID.swap(true, Ordering::SeqCst) {
+                    taskbar::log("glass: backdrop visual (blur shaped like the glass)");
+                }
+            }
+            Err(e) => {
+                HOST_GLASS.store(false, Ordering::SeqCst);
+                taskbar::log(&format!("glass: no backdrop visual ({}); DWM acrylic from now on", e.message()));
+            }
+        }
+    }
+    if surf.glass.is_none() {
+        set_acrylic(hwnd, blur);
+    }
+    Some(surf)
+}
+
+fn destroy_panel(p: Panel) {
+    unsafe {
+        for th in p.thumbs {
+            let _ = windows::Win32::Graphics::Dwm::DwmUnregisterThumbnail(th);
+        }
+        let _ = DestroyWindow(p.surf.hwnd);
+    }
+}
+
+/// Bring a page to the front with the keyboard focus, also when another app holds the foreground (the Win key
+/// and the bar's no-activate islands do not give this process the right to take it).
+fn force_foreground(h: HWND) {
+    use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    unsafe {
+        // a click on our island already gives the right to take the foreground
+        if SetForegroundWindow(h).as_bool() && GetForegroundWindow() == h {
+            let _ = SetFocus(Some(h));
+            return;
+        }
+        // the Win key does not: join the input of the app in front for a moment, but never a hung app's (its
+        // deactivate messages would then wait, and the bar with them)
+        let fg = GetForegroundWindow();
+        let me = GetCurrentThreadId();
+        let other = if fg.0.is_null() || IsHungAppWindow(fg).as_bool() { 0 } else { GetWindowThreadProcessId(fg, None) };
+        let attach = other != 0 && other != me && AttachThreadInput(me, other, true).as_bool();
+        let _ = SetForegroundWindow(h);
+        let _ = BringWindowToTop(h);
+        let _ = SetFocus(Some(h));
+        if attach {
+            let _ = AttachThreadInput(me, other, false);
+        }
+    }
+}
+
+/// Start an app on a worker: ShellExecute can take a while, and the UI thread must stay free.
+fn launch_bg(id: &str) {
+    let id = id.to_string();
+    std::thread::spawn(move || {
+        let _c = util::Com::init();
+        let _ = apps::launch(&id, false);
+    });
+}
+
+/// Run a setting change on a worker (radios take 1-3 s), then read the status again and repaint.
+fn on_worker(slot: Arc<Mutex<Option<Status>>>, f: impl FnOnce() + Send + 'static) {
+    std::thread::spawn(move || {
+        let _c = util::Com::init();
+        f();
+        let st = read_status();
+        if let Ok(mut s) = slot.lock() {
+            *s = Some(st);
+        }
+        let h = HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _);
+        unsafe {
+            let _ = PostMessageW(Some(h), WM_STATUS, WPARAM(0), LPARAM(0));
+        }
+    });
 }
 
 fn bar_theme(m: &Model) -> Theme {
-    Theme::new(m.dark(), m.accent())
+    // no blur (Transparency 0 %, or Windows shows no transparency now): the solid look
+    Theme::new(m.dark(), m.accent(), m.cfg.strength, if m.cfg.blur { m.cfg.transp } else { 0 })
+}
+
+/// Whether glass may blur now: the user's Transparency is above 0 and Windows itself shows transparency (with
+/// DWM's acrylic nothing is asked: it has its own rules).
+fn blur_now(transp: u8) -> bool {
+    transp > 0 && (!HOST_GLASS.load(Ordering::SeqCst) || blur_allowed())
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -226,6 +556,11 @@ fn bar_theme(m: &Model) -> Theme {
 impl App {
     fn destroy_bars(&mut self) {
         for b in self.bars.drain(..) {
+            for w in [b.magwin, b.shade].into_iter().flatten() {
+                unsafe {
+                    let _ = DestroyWindow(w.surf.hwnd);
+                }
+            }
             for i in b.isl {
                 unsafe {
                     let _ = DestroyWindow(i.surf.hwnd);
@@ -242,18 +577,33 @@ impl App {
             let (x, w) = (mon.rect.left, mon.rect.right - mon.rect.left);
             // the status island at the top (option) needs the whole height
             let (y, h) = if self.m.cfg.status_top { (mon.rect.top, mon.rect.bottom - mon.rect.top) } else { (mon.rect.bottom - strip, strip) };
-            self.bars.push(Bar { isl: vec![], mon, origin: (x, y), size: (w, h), lay: BarLayout::default(), dock: vec![], hover: None, hidden_for_fullscreen: false, glide: None, preview_wait: None });
+            self.bars.push(Bar { isl: vec![], mon, origin: (x, y), size: (w, h), lay: BarLayout::default(), dock: vec![], hover: None, hidden_for_fullscreen: false, glide: None, preview_wait: None, mag_x: 0.0, mag: (0.0, 0.0, std::time::Instant::now()), magwin: None, shade: None, shade_key: None, fold: (0.0, 0.0, std::time::Instant::now()), moving: false });
         }
     }
 
     fn paint_bar(&mut self, i: usize) {
+        if self.m.standalone {
+            return;
+        }
         let t = bar_theme(&self.m);
         let Some(b) = self.bars.get_mut(i) else { return };
         let s = b.mon.scale();
         let monitor = if monitors::list().len() > 1 { Some(b.mon.handle) } else { None };
+        let old_keys: Vec<String> = b.dock.iter().map(|d| d.key.clone()).collect();
+        let mut lost = false;
         b.dock = dock(&self.m.cfg.pins, &self.m.apps, &self.m.windows, self.m.fg, monitor);
+        // the tiles moved (a window opened or closed): the hover follows the pointer, not the old index
+        let moved = b.dock.iter().map(|d| &d.key).ne(old_keys.iter());
+        if moved && matches!(b.hover, Some(Hit::Dock(_))) {
+            b.hover = None;
+            b.glide = None;
+        }
         let (w, h) = (b.size.0 as f32, b.size.1 as f32);
-        let lay = layout_bar(&self.meas, &self.m, &b.dock, w, h, s);
+        let mo = Motion {
+            mag: if self.m.cfg.magnify { Some((b.mag_x, ease_val(&b.mag, MAG_S).0)) } else { None },
+            fold: ease_val(&b.fold, FOLD_S).0,
+        };
+        let lay = layout_bar(&self.meas, &self.m, &b.dock, w, h, s, &mo);
         // motion: the hover plate glides between tiles in 120 ms
         self.m.hover_glide = match b.glide {
             Some((from, to, t0)) => {
@@ -268,33 +618,72 @@ impl App {
             }
             None => None,
         };
-        let rects: Vec<R> = lay.islands().iter().map(|r| R::new(r.x.floor(), r.y.floor(), r.w.ceil(), r.h.ceil())).collect();
-        // one window per island: add, remove, move and resize to match the layout
-        while b.isl.len() > rects.len() {
+        let pills: Vec<R> = lay.islands().iter().map(|r| R::new(r.x.floor(), r.y.floor(), r.w.ceil(), r.h.ceil())).collect();
+        let plates = lay.plates(s);
+        let apps_k = lay.islands().iter().position(|r| *r == lay.apps_isl);
+        // a live window draws its glass only: the shade window below draws the islands' shadows
+        let t_glass = Theme { glass_shadow: 0.0, ..t };
+        let blur = self.m.cfg.blur;
+        let show = if b.hidden_for_fullscreen { SWP_HIDEWINDOW } else { SWP_SHOWWINDOW };
+        // one window per island: add and remove to match the layout
+        while b.isl.len() > pills.len() {
             if let Some(i) = b.isl.pop() {
                 unsafe {
                     let _ = DestroyWindow(i.surf.hwnd);
                 }
             }
         }
-        while b.isl.len() < rects.len() {
+        // only a new window changes the stacking order. A window that moves or grows keeps its place: putting
+        // an island on top again each frame hid the magnifier's icons behind it until the magnifier window was
+        // raised a few milliseconds later (the blink, Sajjad 2026-11-28)
+        let mut restack = false;
+        while b.isl.len() < pills.len() {
             let Some(hwnd) = create_window(BAR_CLASS, WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, 0, 0, 1, 1) else { break };
-            set_acrylic(hwnd, self.m.cfg.blur);
-            let Some(surf) = surface(self.dev, hwnd, 1, 1) else { break };
-            b.isl.push(Island { surf, rect: R::default() });
+            let Some(surf) = glass_surface(self.dev, hwnd, blur, true) else { break };
+            b.isl.push(Island { surf, rect: R::default(), rgn: None });
+            restack = true;
         }
         for (k, isl) in b.isl.iter_mut().enumerate() {
-            let r = rects[k];
-            if r != isl.rect {
-                isl.rect = r;
+            let pill = pills[k];
+            let glassy = isl.surf.glass.is_some();
+            // the apps island's window: with a backdrop visual the glass may be smaller than its window, so the
+            // window is made once for the widest magnified island plus the room the icons grow into. While the
+            // magnifier works nothing about the window changes: a window call and the picture drawn for it reach
+            // the screen in different frames, and that shows as a jump
+            let roomy = glassy && self.m.cfg.magnify && Some(k) == apps_k;
+            let win = if roomy {
+                let (reach, room, a) = (mag_reach(lay.tile), (MAG_ROOM * s).ceil(), lay.apps_rest);
+                R::new((a.x - reach).floor(), (a.y - room).floor(), (a.w + 2.0 * reach).ceil(), (a.h + room).ceil())
+            } else {
+                pill
+            };
+            let moved_win = win != isl.rect;
+            if moved_win {
+                isl.rect = win;
                 unsafe {
-                    let _ = SetWindowPos(isl.surf.hwnd, Some(HWND_TOPMOST), b.origin.0 + r.x as i32, b.origin.1 + r.y as i32, r.w as i32, r.h as i32, SWP_NOACTIVATE | if b.hidden_for_fullscreen { SWP_HIDEWINDOW } else { SWP_SHOWWINDOW });
+                    let _ = SetWindowPos(isl.surf.hwnd, None, b.origin.0 + win.x as i32, b.origin.1 + win.y as i32, win.w as i32, win.h as i32, SWP_NOACTIVATE | SWP_NOZORDER | show);
                 }
                 if let Some(sw) = isl.surf.swap.as_mut() {
-                    let _ = sw.resize(&isl.surf.cv, r.w as u32, r.h as u32);
+                    let _ = sw.resize(&isl.surf.cv, win.w as u32, win.h as u32);
                 }
-                // pills are fully round
-                set_region(isl.surf.hwnd, &[(0, 0, r.w as i32, r.h as i32)], r.h.min(RAD * 2.0 * s) as i32);
+            }
+            if glassy {
+                // no rounded region: a region cuts our picture with a hard stepped edge. Only the roomy apps
+                // window gets one, a plain rectangle: at rest it takes the pointer on the island alone; while
+                // the magnifier is on, on all of itself. It changes when the magnifier starts and ends, never
+                // in between
+                let want = if roomy && !lay.mag_on { Some(((pill.x - win.x) as i32, (pill.y - win.y) as i32, (pill.r() - win.x) as i32, (pill.b() - win.y) as i32)) } else { None };
+                if isl.rgn != Some(want) {
+                    isl.rgn = Some(want);
+                    unsafe {
+                        // the system owns the region after this call
+                        SetWindowRgn(isl.surf.hwnd, want.map(|(x0, y0, x1, y1)| CreateRectRgn(x0, y0, x1, y1)), false);
+                    }
+                }
+            } else if moved_win {
+                // DWM's acrylic: pills are fully round (a thin handle too)
+                let rad = if win.w <= (HANDLE_W * s).ceil() + 1.0 { 0 } else { win.h.min(win.w).min(RAD * 2.0 * s) as i32 };
+                set_region(isl.surf.hwnd, &[(0, 0, win.w as i32, win.h as i32)], rad);
             }
             let cv = &isl.surf.cv;
             unsafe {
@@ -302,17 +691,252 @@ impl App {
                 cv.offset(0.0, 0.0);
                 cv.clear(C(0.0, 0.0, 0.0, 0.0));
             }
-            cv.offset(-r.x, -r.y);
-            draw_bar(cv, &t, &mut self.m, &mut isl.surf.icons, &b.dock, &lay, s, None, b.hover);
+            cv.offset(-win.x, -win.y);
+            // this island only: the window may be wider than it, and every other island has its own window
+            cv.clip(pill);
+            draw_bar(cv, &t_glass, &mut self.m, &mut isl.surf.icons, &b.dock, &lay, s, None, b.hover);
+            cv.unclip();
+            // the grown icons, in the same picture as the island under them: one present shows both
+            if roomy && lay.mag_on {
+                draw_mag(cv, &t_glass, &mut self.m, &mut isl.surf.icons, &b.dock, &lay, s);
+            }
             cv.offset(0.0, 0.0);
-            unsafe {
-                let _ = cv.dc.EndDraw(None, None);
+            let drawn = unsafe { cv.dc.EndDraw(None, None) };
+            if drawn.is_err_and(|e| e.code() == windows::Win32::Foundation::D2DERR_RECREATE_TARGET) {
+                lost = true;
             }
             if let Some(sw) = &isl.surf.swap {
-                sw.present();
+                lost |= !sw.present();
+            }
+            // the blur behind the glass takes the plate's own shape (after the present, so both go together)
+            if let Some(g) = isl.surf.glass.as_mut() {
+                let shape = plates.get(k).copied().flatten().filter(|_| blur).map(|(r, rad)| (R::new(r.x - win.x, r.y - win.y, r.w, r.h), rad));
+                if g.set(shape, 1.0) {
+                    g.commit();
+                }
+            }
+        }
+        // the shadows: a soft shadow under every island, in one window below them all
+        let shadows: Vec<(R, f32)> = plates.iter().flatten().copied().collect();
+        if !b.hidden_for_fullscreen && !shadows.is_empty() {
+            if b.shade.is_none() {
+                if let Some(hwnd) = create_window(SHADE_CLASS, WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT, 0, 0, 1, 1) {
+                    if let Some(surf) = surface(self.dev, hwnd, 1, 1) {
+                        b.shade = Some(Island { surf, rect: R::default(), rgn: None });
+                        restack = true;
+                    }
+                }
+            }
+            if let Some(sh) = b.shade.as_mut() {
+                // its place: around the island windows (not the plates), so it stays put while the magnifier
+                // widens the apps island inside its window
+                let mg = (24.0 * s).ceil();
+                let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+                for (k, isl) in b.isl.iter().enumerate() {
+                    if plates.get(k).copied().flatten().is_none() {
+                        continue;
+                    }
+                    x0 = x0.min(isl.rect.x);
+                    y0 = y0.min(isl.rect.y);
+                    x1 = x1.max(isl.rect.r());
+                    y1 = y1.max(isl.rect.b());
+                }
+                let r = R::new((x0 - mg).floor(), (y0 - mg).floor(), (x1 - x0 + 2.0 * mg).ceil(), (y1 - y0 + 2.0 * mg).ceil());
+                if r != sh.rect {
+                    let first = sh.rect == R::default();
+                    sh.rect = r;
+                    unsafe {
+                        let _ = SetWindowPos(sh.surf.hwnd, None, b.origin.0 + r.x as i32, b.origin.1 + r.y as i32, r.w as i32, r.h as i32, SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW);
+                    }
+                    if let Some(sw) = sh.surf.swap.as_mut() {
+                        let _ = sw.resize(&sh.surf.cv, r.w as u32, r.h as u32);
+                    }
+                    // shown again after a full-screen app: back under the islands
+                    restack |= first;
+                }
+                // the window covers only rings around the islands: everything else on the screen stays
+                // clickable. The rings are made for the islands at rest; while the magnifier is on, the apps
+                // island's ring reaches as far as the island can grow. So the region changes when the magnifier
+                // starts and ends, not with every frame of it
+                let spread = 20.0 * s;
+                let (mut rest, mut apps_at) = (vec![], None);
+                for (k, pill) in pills.iter().enumerate() {
+                    if plates.get(k).copied().flatten().is_none() {
+                        continue;
+                    }
+                    if Some(k) == apps_k {
+                        apps_at = Some(rest.len());
+                        let a = lay.apps_rest;
+                        rest.push(R::new(a.x.floor(), a.y.floor(), a.w.ceil(), a.h.ceil()));
+                    } else {
+                        rest.push(*pill);
+                    }
+                }
+                let key = (r, rest, lay.mag_on);
+                if b.shade_key.as_ref() != Some(&key) {
+                    unsafe {
+                        let rgn = CreateRectRgn(0, 0, 0, 0);
+                        for (k, ir) in key.1.iter().enumerate() {
+                            let o = R::new(ir.x - r.x, ir.y - r.y, ir.w, ir.h);
+                            let rad = (RAD * s).min(o.h / 2.0) as i32 * 2;
+                            let grow = if key.2 && Some(k) == apps_at { mag_reach(lay.tile) } else { 0.0 };
+                            let outer = CreateRoundRectRgn((o.x - grow - spread) as i32, (o.y - spread * 0.5) as i32, (o.r() + grow + spread) as i32, (o.b() + spread * 1.4) as i32, rad + spread as i32, rad + spread as i32);
+                            let inner = CreateRoundRectRgn(o.x as i32 + 1, o.y as i32 + 1, o.r() as i32, o.b() as i32, rad, rad);
+                            let _ = CombineRgn(Some(outer), Some(outer), Some(inner), RGN_DIFF);
+                            let _ = CombineRgn(Some(rgn), Some(rgn), Some(outer), RGN_OR);
+                            let _ = DeleteObject(outer.into());
+                            let _ = DeleteObject(inner.into());
+                        }
+                        SetWindowRgn(sh.surf.hwnd, Some(rgn), false);
+                    }
+                    b.shade_key = Some(key);
+                }
+                let cv = &sh.surf.cv;
+                unsafe {
+                    cv.dc.BeginDraw();
+                    cv.offset(0.0, 0.0);
+                    cv.clear(C(0.0, 0.0, 0.0, 0.0));
+                }
+                cv.offset(-r.x, -r.y);
+                for (pr, rad) in &shadows {
+                    cv.shadow_outside(*pr, *rad, 3.0 * s, spread, t.shadow);
+                }
+                cv.offset(0.0, 0.0);
+                let drawn = unsafe { cv.dc.EndDraw(None, None) };
+                if drawn.is_err_and(|e| e.code() == windows::Win32::Foundation::D2DERR_RECREATE_TARGET) {
+                    lost = true;
+                }
+                if let Some(sw) = &sh.surf.swap {
+                    lost |= !sw.present();
+                }
+                // under every island: the shadow goes to the top, then each island above it again (only when
+                // a window is new)
+                if restack {
+                    unsafe {
+                        let _ = SetWindowPos(sh.surf.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
+                        for isl in &b.isl {
+                            let _ = SetWindowPos(isl.surf.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
+                        }
+                    }
+                }
+            }
+        } else if let Some(sh) = b.shade.as_mut() {
+            if sh.rect != R::default() {
+                sh.rect = R::default();
+                b.shade_key = None;
+                unsafe {
+                    let _ = ShowWindow(sh.surf.hwnd, SW_HIDE);
+                }
+            }
+        }
+        // the magnifier window: only with DWM's acrylic, where the apps island's window must be exactly the
+        // island (the acrylic fills the window). Above the island while icons are grown, hidden otherwise
+        let own_mag_window = apps_k.and_then(|k| b.isl.get(k)).is_some_and(|isl| isl.surf.glass.is_none());
+        if lay.mag_on && own_mag_window && !b.hidden_for_fullscreen {
+            if b.magwin.is_none() {
+                if let Some(hwnd) = create_window(MAG_CLASS, WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT, 0, 0, 1, 1) {
+                    if let Some(surf) = surface(self.dev, hwnd, 1, 1) {
+                        b.magwin = Some(Island { surf, rect: R::default(), rgn: None });
+                    }
+                }
+            }
+            if let Some(mw) = b.magwin.as_mut() {
+                let room = (MAG_ROOM * s).ceil();
+                let a = lay.apps_isl;
+                let r = R::new(a.x.floor(), (a.y - room).floor(), a.w.ceil(), (a.h + room).ceil());
+                if r != mw.rect {
+                    // to the top when it shows; after that it keeps its place above the islands
+                    let first = mw.rect == R::default();
+                    mw.rect = r;
+                    unsafe {
+                        let _ = SetWindowPos(mw.surf.hwnd, Some(HWND_TOPMOST), b.origin.0 + r.x as i32, b.origin.1 + r.y as i32, r.w as i32, r.h as i32, SWP_NOACTIVATE | SWP_SHOWWINDOW | if first { SET_WINDOW_POS_FLAGS(0) } else { SWP_NOZORDER });
+                    }
+                    if let Some(sw) = mw.surf.swap.as_mut() {
+                        let _ = sw.resize(&mw.surf.cv, r.w as u32, r.h as u32);
+                    }
+                }
+                if restack {
+                    unsafe {
+                        let _ = SetWindowPos(mw.surf.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+                    }
+                }
+                unsafe {
+                    let rgn = CreateRectRgn(0, (r.h - lay.apps_isl.h) as i32, r.w as i32, r.h as i32);
+                    let icon = (ICON * s * (lay.tile / (TILE * s))).round();
+                    for (hr, hh) in &lay.hits {
+                        if let Hit::Dock(i) = hh {
+                            let sz = icon * lay.mag.get(*i).copied().unwrap_or(1.0);
+                            let bottom = hr.cy() + icon / 2.0 - 2.0 * s;
+                            let one = CreateRectRgn((hr.cx() - sz / 2.0 - r.x) as i32 - 2, (bottom - sz - r.y) as i32 - 2, (hr.cx() + sz / 2.0 - r.x) as i32 + 2, (bottom - r.y) as i32 + 2);
+                            let _ = CombineRgn(Some(rgn), Some(rgn), Some(one), RGN_OR);
+                            let _ = DeleteObject(one.into());
+                        }
+                    }
+                    SetWindowRgn(mw.surf.hwnd, Some(rgn), false);
+                }
+                let cv = &mw.surf.cv;
+                unsafe {
+                    cv.dc.BeginDraw();
+                    cv.offset(0.0, 0.0);
+                    cv.clear(C(0.0, 0.0, 0.0, 0.0));
+                }
+                cv.offset(-r.x, -r.y);
+                draw_mag(cv, &t, &mut self.m, &mut mw.surf.icons, &b.dock, &lay, s);
+                cv.offset(0.0, 0.0);
+                let drawn = unsafe { cv.dc.EndDraw(None, None) };
+                if drawn.is_err_and(|e| e.code() == windows::Win32::Foundation::D2DERR_RECREATE_TARGET) {
+                    lost = true;
+                }
+                if let Some(sw) = &mw.surf.swap {
+                    lost |= !sw.present();
+                }
+            }
+        } else if let Some(mw) = b.magwin.as_mut() {
+            if mw.rect != R::default() {
+                mw.rect = R::default();
+                unsafe {
+                    let _ = ShowWindow(mw.surf.hwnd, SW_HIDE);
+                }
             }
         }
         b.lay = lay;
+        if lost {
+            self.device_lost = true;
+        }
+        // a tile's menu or preview belongs to that app: when the tiles moved under it, it closes (its index now
+        // points at another app, and "Close window" would close the wrong one)
+        // tiles began to slide in this frame: the motion timer paints the rest
+        if self.m.fxb.running() {
+            start_anim();
+        }
+        if moved {
+            let stale = self.panel.as_ref().is_some_and(|p| {
+                p.bar == i
+                    && match p.kind {
+                        PanelKind::Menu(d) | PanelKind::Preview(d) => self.bars[i].dock.get(d).map(|x| &x.key) != p.item_key.as_ref(),
+                        _ => false,
+                    }
+            });
+            if stale {
+                self.close_panel();
+            }
+        }
+    }
+
+    /// Blur on or off, from the Transparency setting and from Windows itself (Transparency effects, energy
+    /// saver). A backdrop visual follows at the next paint; DWM's acrylic is switched here. True when it changed.
+    fn blur_changed(&mut self) -> bool {
+        let on = blur_now(self.m.cfg.transp);
+        if on == self.m.cfg.blur {
+            return false;
+        }
+        self.m.cfg.blur = on;
+        for s in self.bars.iter().flat_map(|b| b.isl.iter().map(|i| &i.surf)).chain(self.panel.iter().map(|p| &p.surf)) {
+            if s.glass.is_none() {
+                set_acrylic(s.hwnd, on);
+            }
+        }
+        true
     }
 
     fn paint_all(&mut self) {
@@ -323,57 +947,349 @@ impl App {
     }
 
     fn open_panel(&mut self, kind: PanelKind, bar: usize) {
-        self.close_panel();
+        let t_open = std::time::Instant::now();
+        self.drop_drag_state();
+        if kind == PanelKind::Settings && self.kind() != Some(PanelKind::Settings) {
+            self.m.set_scroll = 0.0;
+        }
+        self.open_panel_inner(kind, bar);
+        // how long a page takes from the click (or key) to its first frame on screen
+        if std::env::var("RTB_SELFTEST").is_ok() || std::env::var("RTB_TRACE_OPEN").is_ok() {
+            selftest_log(&format!("open {kind:?}: {:.1} ms", t_open.elapsed().as_secs_f64() * 1000.0));
+        }
+    }
+
+    fn open_panel_inner(&mut self, kind: PanelKind, bar: usize) {
         let Some(b) = self.bars.get(bar) else { return };
         let mon = b.mon.clone();
-        let (x, y, w, h) = (mon.rect.left, mon.rect.top, mon.rect.right - mon.rect.left, mon.rect.bottom - mon.rect.top);
+        let (x, y) = (mon.rect.left, mon.rect.top);
         // the window is made tiny and hidden; the first paint measures the panel and sizes the window to it,
         // so the blur behind covers the panel only (Sajjad: nothing else on the screen may blur)
-        let _ = (w, h);
-        let ex = if matches!(kind, PanelKind::Preview(_)) { WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE } else { WS_EX_TOOLWINDOW | WS_EX_TOPMOST };
+        let ex = if matches!(kind, PanelKind::Preview(_) | PanelKind::Tip(_)) { WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT } else { WS_EX_TOOLWINDOW | WS_EX_TOPMOST };
         let Some(hwnd) = create_window(PANEL_CLASS, ex, x, y, 1, 1) else { return };
-        set_acrylic(hwnd, self.m.cfg.blur);
-        round_corners(hwnd);
-        let Some(surf) = surface(self.dev, hwnd, 1, 1) else { return };
+        // window previews keep DWM's acrylic: DWM draws its live thumbnails into that window, and whether they
+        // lie above a backdrop visual was never seen on a real screen
+        let Some(surf) = glass_surface(self.dev, hwnd, self.m.cfg.blur, !matches!(kind, PanelKind::Preview(_))) else {
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+            return;
+        };
+        if surf.glass.is_none() {
+            // DWM's acrylic fills the window: its rounded corners come from DWM too
+            round_corners(hwnd);
+        }
+        let item_key = match kind {
+            PanelKind::Menu(d) | PanelKind::Preview(d) => self.bars.get(bar).and_then(|b| b.dock.get(d)).map(|x| x.key.clone()),
+            _ => None,
+        };
+        // the old page goes only now: the focus never falls back to another app in between (a page opened from
+        // another page used to lose the focus and close itself)
+        let old = self.panel.take();
+        let m = &mut self.m;
+        m.hover = None;
+        m.pressed = None;
+        m.plate = None;
+        m.ctx = None;
+        m.armed = None;
+        m.caret = true;
+        m.renaming = None;
+        m.edit = None;
+        if matches!(kind, PanelKind::Quick | PanelKind::Settings) {
+            m.ai_on = rtbcore::aiwall::enabled();
+            m.ai_key = rtbcore::aiwall::has_key();
+            m.ai_gemini = rtbcore::aiwall::use_gemini();
+        }
         if kind == PanelKind::Start {
-            self.m.sel = 0;
-            self.m.start_scroll = 0;
+            m.sel = 0;
+            m.query.clear();
+            m.undo = None;
+            m.scope = 0;
+            m.results = search::Results::default();
+            m.searches = load_searches();
+            m.prev_view = StartView::Home;
+            m.start_view = StartView::Home;
+            m.view_t0 = None;
+            m.all_scroll = 0.0;
+            m.all_target = 0.0;
+            m.letters = false;
         }
         if kind == PanelKind::Launcher {
-            self.m.query.clear();
-            self.m.results = search::Results::default();
-            self.m.sel = 0;
-            self.m.recent = recent_files(5);
+            m.query.clear();
+            m.undo = None;
+            m.scope = 0;
+            m.results = search::Results::default();
+            m.sel = 0;
+            m.searches = load_searches();
             self.no_layout_fix = false;
         }
-        self.panel = Some(Panel { kind, surf, bar, origin: (x, y), rect: R::default(), hits: vec![], hover: None, power_armed: None, sliders: vec![], drag: None, born: std::time::Instant::now(), rise: 0, thumbs: vec![], thumbs_for: vec![] });
+        if matches!(kind, PanelKind::Quick | PanelKind::Settings) {
+            let main = HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _);
+            unsafe {
+                SetTimer(Some(main), T_CARET, 530, None);
+            }
+        }
+        if kind == PanelKind::Quick {
+            self.load_thumbs();
+            m_reset_qpage(&mut self.m);
+            let _ = self.q_tx.send(QJob::Load(QPage::Project, false));
+        }
+        if matches!(kind, PanelKind::Start | PanelKind::Launcher) {
+            self.load_recent();
+            if self.apps_at.is_none_or(|t| t.elapsed().as_secs() >= 60) {
+                self.apps_at = Some(std::time::Instant::now());
+                let slot = self.apps_slot.clone();
+                std::thread::spawn(move || {
+                    let _c = util::Com::init();
+                    if let Ok(v) = apps::list() {
+                        if !v.is_empty() {
+                            if let Ok(mut s) = slot.lock() {
+                                *s = Some(v);
+                            }
+                            let h = HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _);
+                            unsafe {
+                                let _ = PostMessageW(Some(h), WM_APPS, WPARAM(0), LPARAM(0));
+                            }
+                        }
+                    }
+                });
+            }
+            let main = HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _);
+            unsafe {
+                SetTimer(Some(main), T_CARET, 530, None);
+            }
+        }
+        self.panel = Some(Panel { kind, surf, bar, origin: (x, y), rect: R::default(), hits: vec![], hover: None, sliders: vec![], drag: None, born: std::time::Instant::now(), rise: 0, thumbs: vec![], thumbs_for: vec![], sel_rect: None, sel_key: (usize::MAX, 0, 0), glide: None, item_key, out: None });
         self.paint_panel();
         unsafe {
-            if matches!(kind, PanelKind::Preview(_)) {
+            if matches!(kind, PanelKind::Tip(_)) {
+                let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE);
+            } else if matches!(kind, PanelKind::Preview(_)) {
                 let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE);
                 let main = HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _);
                 SetTimer(Some(main), T_PREVIEW_CLOSE, 250, None);
             } else {
                 let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
-                let _ = SetForegroundWindow(hwnd);
-                let _ = SetFocus(Some(hwnd));
+                force_foreground(hwnd);
             }
         }
+        if let Some(p) = old {
+            destroy_panel(p);
+        }
+    }
+
+    /// Read every app's icon at the sizes the pages use, on a worker: the pages then never wait for the shell
+    /// (opening All apps used to stall while ~30 icons were read one by one).
+    fn prefetch_icons(&self) {
+        // the Start page's pins and the bar's first: the first Start page then opens without waiting for icons
+        let mut ids: Vec<String> = start_pins(&self.m).into_iter().map(|(id, _)| id).filter(|id| !id.starts_with(FOLDER)).collect();
+        ids.extend(self.m.cfg.pins.iter().cloned());
+        for a in &self.m.apps {
+            ids.push(a.id.clone());
+        }
+        let mut seen = std::collections::HashSet::new();
+        ids.retain(|id| seen.insert(id.clone()));
+        let scales: Vec<f32> = self.bars.iter().map(|b| b.mon.scale()).collect();
+        let mut sizes: Vec<u32> = vec![];
+        for s in scales.iter().copied().chain(std::iter::once(1.0)) {
+            for px in [20.0, 24.0, 32.0] {
+                let n = (px * s).round() as u32;
+                if !sizes.contains(&n) {
+                    sizes.push(n);
+                }
+            }
+        }
+        let slot = self.icon_slot.clone();
+        std::thread::spawn(move || {
+            let _c = util::Com::init();
+            let mut batch = vec![];
+            for (i, id) in ids.iter().enumerate() {
+                for &n in &sizes {
+                    let key = format!("{n}|app:{id}");
+                    batch.push((key, rtbcore::icons::shell_icon(&format!("shell:AppsFolder\\{id}"), n)));
+                }
+                // hand over in parts so the first icons are there soon
+                if i % 20 == 19 || i + 1 == ids.len() {
+                    if let Ok(mut v) = slot.lock() {
+                        v.append(&mut batch);
+                    }
+                    let h = HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _);
+                    unsafe {
+                        let _ = PostMessageW(Some(h), WM_ICONS, WPARAM(0), LPARAM(0));
+                    }
+                }
+            }
+        });
+    }
+
+    /// Make an AI wallpaper for this monitor from the prompt (on a worker; a light runs along Create meanwhile).
+    fn ai_create(&mut self) {
+        if let Some((EditField::AiPrompt, b)) = self.m.edit.take() {
+            self.m.ai_prompt = b;
+        }
+        if matches!(self.m.ai, AiState::Working(_)) {
+            return;
+        }
+        if !self.m.ai_on || (self.m.ai_gemini && !self.m.ai_key) {
+            self.m.ai = AiState::Failed(if !self.m.ai_on { "Turn on AI wallpapers in Settings".into() } else { "Add your Gemini key in Settings".into() });
+            return;
+        }
+        if self.m.ai_prompt.trim().is_empty() {
+            self.m.ai = AiState::Failed("Type what the picture should show".into());
+            return;
+        }
+        let bar = self.panel.as_ref().map(|p| p.bar).unwrap_or(0);
+        let Some(mon) = self.bars.get(bar).map(|b| b.mon.rect) else { return };
+        let (w, h) = ((mon.right - mon.left).max(1) as u32, (mon.bottom - mon.top).max(1) as u32);
+        let prompt = self.m.ai_prompt.clone();
+        self.m.ai = AiState::Working(std::time::Instant::now());
+        let slot = self.ai_slot.clone();
+        let icons = self.icon_slot.clone();
+        let tw: Vec<u32> = self.bars.iter().map(|b| (128.0 * b.mon.scale()).round() as u32).collect();
+        std::thread::spawn(move || {
+            let _c = util::Com::init();
+            let r = rtbcore::aiwall::generate(&prompt, w, h, false);
+            if let Ok(p) = &r {
+                // its preview, read here too
+                let mut batch = vec![];
+                for n in tw {
+                    batch.push((format!("{n}|thumb:{p}"), rtbcore::icons::picture_thumb(p, n, n * 5 / 8)));
+                }
+                if let Ok(mut v) = icons.lock() {
+                    v.append(&mut batch);
+                }
+            }
+            if let Ok(mut s) = slot.lock() {
+                *s = Some(r);
+            }
+            let hw = HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _);
+            unsafe {
+                let _ = PostMessageW(Some(hw), WM_ICONS, WPARAM(0), LPARAM(0));
+                let _ = PostMessageW(Some(hw), WM_AIWALL, WPARAM(0), LPARAM(0));
+            }
+        });
+        let main = HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _);
+        unsafe {
+            SetTimer(Some(main), T_AIWORK, 60, None);
+        }
+    }
+
+    /// Enter in a text field: keep what was typed (the AI prompt starts a picture).
+    fn commit_edit(&mut self) {
+        let Some((f, b)) = self.m.edit.take() else { return };
+        match f {
+            EditField::AiPrompt => {
+                self.m.ai_prompt = b;
+                self.ai_create();
+            }
+            EditField::Key => {
+                if !b.trim().is_empty() {
+                    match rtbcore::aiwall::set_key(&b) {
+                        Ok(()) => self.m.ai_key = true,
+                        Err(e) => taskbar::log(&format!("gemini key: {e}")),
+                    }
+                }
+            }
+            EditField::WifiPass => self.m.qpass = b,
+            EditField::WifiSsid => self.m.qssid = b,
+            EditField::Relay => {
+                let (_, header) = rtbcore::aiwall::relay_saved();
+                if let Err(e) = rtbcore::aiwall::set_relay(&b, &header, None) {
+                    taskbar::log(&format!("relay: {e}"));
+                }
+            }
+        }
+    }
+
+    /// Read the background pictures' thumbnails on a worker (a 4K picture takes ~50 ms to decode).
+    fn load_thumbs(&self) {
+        let bg = &self.m.status.background;
+        let mut paths: Vec<String> = bg.history.iter().take(4).cloned().collect();
+        if !bg.current.is_empty() {
+            paths.push(bg.current.clone());
+        }
+        // the small size (rows, recent tiles) for every picture, the page's preview size too for the current one
+        let sizes: Vec<u32> = self.bars.iter().flat_map(|b| [crate::ui::thumb_px(false, b.mon.scale()), crate::ui::thumb_px(true, b.mon.scale())]).collect();
+        let current = bg.current.clone();
+        let have: Vec<String> = self.m.icons.keys().cloned().collect();
+        let slot = self.icon_slot.clone();
+        std::thread::spawn(move || {
+            let _c = util::Com::init();
+            let mut batch = vec![];
+            for p in &paths {
+                for (k, &n) in sizes.iter().enumerate() {
+                    if k % 2 == 1 && *p != current {
+                        continue;
+                    }
+                    let key = format!("{n}|thumb:{p}");
+                    if !have.contains(&key) {
+                        batch.push((key, rtbcore::icons::picture_thumb(p, n, n * 5 / 8)));
+                    }
+                }
+            }
+            if batch.is_empty() {
+                return;
+            }
+            if let Ok(mut v) = slot.lock() {
+                v.append(&mut batch);
+            }
+            let h = HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _);
+            unsafe {
+                let _ = PostMessageW(Some(h), WM_ICONS, WPARAM(0), LPARAM(0));
+            }
+        });
+    }
+
+    /// Read the recent files on a worker (Everything can take a moment); the page repaints when they arrive.
+    fn load_recent(&self) {
+        let slot = self.recent_slot.clone();
+        std::thread::spawn(move || {
+            let _c = util::Com::init();
+            let v = recent_files(RECENT_N);
+            if let Ok(mut s) = slot.lock() {
+                *s = Some(v);
+            }
+            let h = HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _);
+            unsafe {
+                let _ = PostMessageW(Some(h), WM_RECENT, WPARAM(0), LPARAM(0));
+            }
+        });
     }
 
     fn close_panel(&mut self) {
-        if let Some(p) = self.panel.take() {
-            unsafe {
-                for th in p.thumbs {
-                    let _ = windows::Win32::Graphics::Dwm::DwmUnregisterThumbnail(th);
+        self.commit_rename();
+        self.drop_drag_state();
+        if self.kind() == Some(PanelKind::Settings) && self.panel.as_ref().is_some_and(|p| p.drag.is_some()) {
+            self.m.cfg.save();
+        }
+        if let Some(mut p) = self.panel.take() {
+            if matches!(p.kind, PanelKind::Preview(_) | PanelKind::Tip(_)) || self.m.standalone || self.device_lost {
+                destroy_panel(p);
+            } else {
+                // it sinks and fades out; clicks go nowhere meanwhile
+                if let Some(old) = self.closing.take() {
+                    destroy_panel(old);
                 }
-                let _ = DestroyWindow(p.surf.hwnd);
+                unsafe {
+                    let _ = EnableWindow(p.surf.hwnd, false);
+                }
+                p.out = Some(std::time::Instant::now());
+                self.closing = Some(p);
+                start_anim();
+            }
+            // the Settings-only window ends with its page
+            if self.m.standalone {
+                unsafe { PostQuitMessage(0) };
             }
         }
+        self.m.ctx = None;
+        self.m.hover = None;
+        self.m.pressed = None;
     }
 
     fn paint_panel(&mut self) {
-        let t = bar_theme(&self.m);
+        // a page's window is exactly its glass: no shadow of its own fits in it
+        let t = Theme { glass_shadow: 0.0, ..bar_theme(&self.m) };
         let Some(p) = self.panel.as_mut() else { return };
         let Some(b) = self.bars.get(p.bar) else { return };
         let s = b.mon.scale();
@@ -382,9 +1298,56 @@ impl App {
         let off_y = (b.origin.1 - p.origin.1) as f32;
         let shift = |r: R| R::new(r.x, r.y + off_y, r.w, r.h);
         let hit_rect = |want: Hit| b.lay.hits.iter().find(|(_, x)| *x == want).map(|(r, _)| shift(*r));
+        // the in-page menu opened or closed since the last frame: its motion starts
+        let now = std::time::Instant::now();
+        match (&self.m.ctx, self.m.ctx_last.is_some()) {
+            (Some(c), had) => {
+                if !had {
+                    self.m.ctx_t0 = Some(now);
+                    self.m.ctx_out = None;
+                    start_anim();
+                }
+                self.m.ctx_last = Some(c.clone());
+            }
+            (None, true) => {
+                self.m.ctx_out = self.m.ctx_last.take().map(|c| (c, now));
+                start_anim();
+            }
+            (None, false) => {}
+        }
+        if self.m.ctx_out.as_ref().is_some_and(|(_, t)| t.elapsed().as_secs_f32() > 0.2) {
+            self.m.ctx_out = None;
+        }
         // motion: a panel rises 10 px and fades in over 170 ms
         let k = (p.born.elapsed().as_secs_f32() / 0.17).min(1.0);
-        let ease = 1.0 - (1.0 - k).powi(3);
+        let mut ease = 1.0 - (1.0 - k).powi(3);
+        // the blur behind the page comes and goes with the page (a page that only changes keeps it)
+        let mut glass_op = ease;
+        if let Some(t0) = p.out {
+            // closing: the reverse, faster
+            let ko = (t0.elapsed().as_secs_f32() / CLOSE_S).min(1.0);
+            ease = (1.0 - ko).powi(2);
+            glass_op = ease;
+        } else if let (PanelKind::Quick, Some(t0)) = (p.kind, self.m.qpage_t0) {
+            // a Quick Settings page that just changed fades in
+            let kq = (t0.elapsed().as_secs_f32() / 0.14).min(1.0);
+            ease = ease.min(0.3 + 0.7 * (1.0 - (1.0 - kq).powi(3)));
+        }
+        // the selection plate glides 90 ms to a new item
+        self.m.plate = match p.glide {
+            Some((from, to, t0)) => {
+                let k = (t0.elapsed().as_secs_f32() / 0.09).min(1.0);
+                let e = 1.0 - (1.0 - k).powi(3);
+                if k >= 1.0 {
+                    p.glide = None;
+                    None
+                } else {
+                    Some(R::new(from.x + (to.x - from.x) * e, from.y + (to.y - from.y) * e, from.w + (to.w - from.w) * e, from.h + (to.h - from.h) * e))
+                }
+            }
+            None => None,
+        };
+        let shown_plate = self.m.plate;
         let cv = &p.surf.cv;
         let (ox, oy) = (p.rect.x, p.rect.y);
         unsafe {
@@ -395,38 +1358,66 @@ impl App {
         let layer = p.rect.w > 0.0 && ease < 1.0 && cv.push_opacity(R::new(0.0, 0.0, p.rect.w, p.rect.h), ease);
         cv.offset(-ox, -oy);
         let mut frames = vec![];
+        let mut new_sel: Option<R> = None;
         let (panel_r, hits, sliders) = match p.kind {
             PanelKind::Launcher => {
                 let l = draw_launcher(cv, &t, &mut self.m, &mut p.surf.icons, w, h, s, shift(b.lay.apps_isl).y, None);
+                new_sel = l.sel;
                 (l.panel, l.hits, vec![])
             }
             PanelKind::Start => {
                 let l = draw_start(cv, &t, &mut self.m, &mut p.surf.icons, w, s, shift(b.lay.apps_isl), None);
+                new_sel = l.sel;
                 (l.panel, l.hits, vec![])
             }
             PanelKind::Quick => {
+                self.m.scr_h = (b.mon.rect.bottom - b.mon.rect.top) as f32;
                 let q = draw_quick(cv, &t, &mut self.m, &mut p.surf.icons, shift(b.lay.status_isl), s, None);
-                (q.panel, q.hits, q.sliders)
+                let (_, mut v) = draw_ctx(cv, &t, &self.m, q.panel, s);
+                v.extend(q.hits);
+                (q.panel, v, q.sliders)
             }
             PanelKind::Tray => {
                 let anchor = hit_rect(Hit::Tray).unwrap_or(shift(b.lay.status_isl));
                 draw_tray(cv, &t, &mut self.m, &mut p.surf.icons, anchor, s)
             }
             PanelKind::Menu(i) => {
-                let rows = b.dock.get(i).map(dock_menu).unwrap_or_default();
+                let rows = b.dock.get(i).map(|d| dock_menu(d, &self.m)).unwrap_or_default();
                 let anchor = hit_rect(Hit::Dock(i)).unwrap_or(shift(b.lay.apps_isl));
                 let (r, hs) = draw_menu(cv, &t, &self.m, &rows, anchor, w, s, p.hover);
                 (r, hs, vec![])
             }
             PanelKind::WsMenu(i) => {
                 let rows = ws_menu(&self.m);
-                let anchor = hit_rect(Hit::Workspace(i)).unwrap_or(shift(b.lay.ws_isl));
+                let anchor = hit_rect(Hit::Workspace(i)).or_else(|| hit_rect(Hit::Desk(i))).unwrap_or(shift(b.lay.ws_isl));
                 let (r, hs) = draw_menu(cv, &t, &self.m, &rows, anchor, w, s, p.hover);
                 (r, hs, vec![])
             }
-            PanelKind::Settings => {
-                let (r, hs) = draw_settings(cv, &t, &self.m, w, h, s, p.hover);
+            PanelKind::Tip(hh) => {
+                let anchor = hit_rect(hh).unwrap_or(shift(b.lay.status_isl));
+                let text = tip_text(&self.m, hh, &b.dock).unwrap_or_default();
+                (draw_tip(cv, &t, &self.m, &text, anchor, w, s), vec![], vec![])
+            }
+            PanelKind::BarMenu(k) => {
+                let rows = bar_menu(k, &self.m);
+                let anchor = match k {
+                    BarMenu::Lang => hit_rect(Hit::Lang),
+                    BarMenu::Clock => hit_rect(Hit::Clock),
+                    BarMenu::Start => hit_rect(Hit::Start),
+                    BarMenu::Status => hit_rect(Hit::Quick),
+                    BarMenu::Bar => None,
+                }
+                .unwrap_or(shift(self.menu_at));
+                let (r, hs) = draw_menu(cv, &t, &self.m, &rows, anchor, w, s, p.hover);
                 (r, hs, vec![])
+            }
+            PanelKind::Calendar => {
+                let anchor = hit_rect(Hit::Clock).unwrap_or(shift(b.lay.status_isl));
+                let (r, hs) = crate::calpage::draw_calendar(cv, &t, &self.m, anchor, w, h, s, p.hover);
+                (r, hs, vec![])
+            }
+            PanelKind::Settings => {
+                crate::setpage::draw_settings(cv, &t, &mut self.m, w, h, s, p.hover)
             }
             PanelKind::Preview(i) => {
                 let d = b.dock.get(i).cloned().unwrap_or_default();
@@ -436,42 +1427,61 @@ impl App {
                 (r, hs, vec![])
             }
         };
-        if let Some(i) = p.power_armed {
-            if let Some((r, _)) = hits.iter().find(|(_, h)| *h == Hit::Power(i)) {
-                cv.fill_round(*r, 12.0 * s, t.danger);
-                cv.text(&format!("{}?", POWER[i].0), *r, 12.5 * s, 600, Align::Center, C::hex(0xFFF4F4));
-            }
-        }
         cv.offset(0.0, 0.0);
         if layer {
             cv.pop_layer();
         }
-        unsafe {
-            let _ = cv.dc.EndDraw(None, None);
+        let drawn = unsafe { cv.dc.EndDraw(None, None) };
+        if drawn.is_err_and(|e| e.code() == windows::Win32::Foundation::D2DERR_RECREATE_TARGET) {
+            self.device_lost = true;
         }
         p.hits = hits;
         p.sliders = sliders;
+        // a new selection (not the same one moved by scrolling) makes the plate glide from where it was
+        let key = (self.m.sel, self.m.start_view.code(), self.m.scope);
+        let mut again = false;
+        if key != p.sel_key {
+            if let (Some(from), Some(to), true) = (shown_plate.or(p.sel_rect), new_sel, p.sel_key.0 != usize::MAX && p.sel_key.1 == key.1 && p.sel_key.2 == key.2) {
+                if from != to {
+                    // draw again at once from the old place (no one-frame jump to the new one)
+                    p.glide = Some((from, to, std::time::Instant::now()));
+                    again = true;
+                    start_anim();
+                }
+            }
+            p.sel_key = key;
+        }
+        p.sel_rect = new_sel;
         // the window follows the panel: same place, same size, rounded like it
         let want = R::new(panel_r.x.floor(), panel_r.y.floor(), panel_r.w.ceil(), panel_r.h.ceil());
         let (mx, my) = (b.mon.rect.left, b.mon.rect.top);
         let rise = ((1.0 - ease) * 10.0 * s).round() as i32;
+        // the page's corner radius, as its glass is drawn
+        let rad = match p.kind {
+            PanelKind::Launcher => 26.0,
+            PanelKind::Start | PanelKind::Settings => 24.0,
+            PanelKind::Quick | PanelKind::Calendar => 20.0,
+            PanelKind::Preview(_) => 16.0,
+            PanelKind::Tray | PanelKind::Menu(_) | PanelKind::WsMenu(_) | PanelKind::BarMenu(_) => 14.0,
+            PanelKind::Tip(_) => 8.0,
+        } * s;
         if want != p.rect {
             p.rect = want;
-            let rad = match p.kind {
-                PanelKind::Launcher => 26.0,
-                PanelKind::Start | PanelKind::Settings => 24.0,
-                PanelKind::Quick => 20.0,
-                PanelKind::Preview(_) => 16.0,
-                PanelKind::Tray | PanelKind::Menu(_) | PanelKind::WsMenu(_) => 14.0,
-            } * s;
             unsafe {
                 let _ = SetWindowPos(p.surf.hwnd, None, mx + want.x as i32, my + want.y as i32 + rise, want.w as i32, want.h as i32, SWP_NOZORDER | SWP_NOACTIVATE);
             }
             if let Some(sw) = p.surf.swap.as_mut() {
                 let _ = sw.resize(&p.surf.cv, want.w as u32, want.h as u32);
             }
-            set_region(p.surf.hwnd, &[(0, 0, want.w as i32, want.h as i32)], (rad * 2.0) as i32);
+            if p.surf.glass.is_none() {
+                // DWM's acrylic: a rounded region (a backdrop visual has the page's own smooth shape)
+                set_region(p.surf.hwnd, &[(0, 0, want.w as i32, want.h as i32)], (rad * 2.0) as i32);
+            }
             p.thumbs_for = vec![];
+            self.paint_panel();
+            return;
+        }
+        if again {
             self.paint_panel();
             return;
         }
@@ -496,9 +1506,22 @@ impl App {
             p.thumbs_for = frames;
         }
         if let Some(sw) = &p.surf.swap {
-            sw.present();
+            if !sw.present() {
+                self.device_lost = true;
+            }
+        }
+        // the blur behind the page, in the page's own rounded shape (after the present: both go together)
+        if let Some(g) = p.surf.glass.as_mut() {
+            let shape = (self.m.cfg.blur && panel_r.w > 0.0).then(|| (R::new(panel_r.x - want.x, panel_r.y - want.y, panel_r.w, panel_r.h), rad));
+            if g.set(shape, glass_op) {
+                g.commit();
+            }
         }
         if ease < 1.0 {
+            start_anim();
+        }
+        // a hover or switch began to move in this frame: the motion timer paints the rest
+        if self.m.fx.running() {
             start_anim();
         }
     }
@@ -506,7 +1529,38 @@ impl App {
     // -----------------------------------------------------------------------------------------------------------
     // ticks and data
 
+    /// A new graphics device and new windows for everything (the old device was lost).
+    fn rebuild_device(&mut self) {
+        self.device_lost = false;
+        let Ok(d) = Dev::new() else {
+            taskbar::log("graphics device lost; a new one could not be made yet");
+            self.device_lost = true;
+            return;
+        };
+        taskbar::log("graphics device lost: drawing again on a new one");
+        self.close_panel();
+        self.destroy_bars();
+        let dev: &'static Dev = Box::leak(Box::new(d));
+        self.dev = dev;
+        if let Ok(c) = Canvas::new(dev) {
+            self.meas = c;
+        }
+        self.build_bars();
+        self.paint_all();
+    }
+
     fn tick(&mut self) {
+        if self.device_lost {
+            self.rebuild_device();
+        }
+        if self.kind() == Some(PanelKind::Quick) && matches!(self.m.qpage, QPage::Wifi | QPage::Sound | QPage::A11y) && self.m.qbusy.is_none() {
+            self.q_age += 1;
+            let every = if self.m.qpage == QPage::Wifi { 8 } else { 3 };
+            if self.q_age >= every {
+                self.q_age = 0;
+                let _ = self.q_tx.send(QJob::Load(self.m.qpage, false));
+            }
+        }
         let smp = self.meter.refresh(self.m.cfg.meter_gpu).clone();
         self.m.push_meter(smp);
         self.m.clock = datetime::now();
@@ -519,8 +1573,13 @@ impl App {
             self.m.tray = tray::icons();
         }
         self.check_fullscreen();
+        // Windows stopped or started showing transparency (energy saver, the Transparency effects switch)
+        let blur_flip = self.blur_changed();
         for i in 0..self.bars.len() {
             self.paint_bar(i);
+        }
+        if blur_flip {
+            self.paint_panel();
         }
     }
 
@@ -548,24 +1607,25 @@ impl App {
     // -----------------------------------------------------------------------------------------------------------
     // actions (real: they run only from the user's own clicks and keys)
 
-    fn activate_item(&mut self, bar: usize, i: usize) {
+    /// A tile clicked. `page_was_open`: a page was in front, so the app is brought forward, never minimized.
+    fn activate_item(&mut self, bar: usize, i: usize, page_was_open: bool) {
         let Some(d) = self.bars.get(bar).and_then(|b| b.dock.get(i)).cloned() else { return };
         if d.windows.is_empty() {
             if let Some(id) = &d.app_id {
-                let _ = apps::launch(id, false);
+                launch_bg(id);
             }
             return;
         }
-        let fg = self.m.fg;
+        let fg = unsafe { GetForegroundWindow().0 as isize };
         unsafe {
-            if d.windows.len() == 1 && d.windows[0] == fg {
-                let _ = ShowWindow(HWND(fg as *mut _), SW_MINIMIZE);
+            if d.windows.len() == 1 && d.windows[0] == fg && !page_was_open {
+                let _ = ShowWindowAsync(HWND(fg as *mut _), SW_MINIMIZE);
                 return;
             }
-            let pos = d.windows.iter().position(|w| *w == fg).map(|p| (p + 1) % d.windows.len()).unwrap_or(0);
+            let pos = d.windows.iter().position(|w| *w == fg).map(|p| if page_was_open { p } else { (p + 1) % d.windows.len() }).unwrap_or(0);
             let h = HWND(d.windows[pos] as *mut _);
             if IsIconic(h).as_bool() {
-                let _ = ShowWindow(h, SW_RESTORE);
+                let _ = ShowWindowAsync(h, SW_RESTORE);
             }
             SwitchToThisWindow(h, true);
         }
@@ -574,54 +1634,64 @@ impl App {
     fn act_hit(&mut self, hit: &search::Hit, second: bool) -> bool {
         match hit.kind {
             "app" => {
-                let _ = apps::launch(&hit.target, false);
+                // Ctrl+Enter: show the program in File Explorer
+                match self.m.apps.iter().find(|a| a.id == hit.target).map(|a| a.path.clone()).filter(|p| second && !p.is_empty()) {
+                    Some(p) => reveal(&p),
+                    None => {
+                        launch_bg(&hit.target);
+                    }
+                }
             }
             "window" => {
                 if let Ok(h) = hit.target.parse::<isize>() {
                     let h = HWND(h as *mut _);
                     unsafe {
-                        if second {
-                            let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0));
-                        } else {
-                            if IsIconic(h).as_bool() {
-                                let _ = ShowWindow(h, SW_RESTORE);
-                            }
-                            SwitchToThisWindow(h, true);
+                        // (closing is the row's own button; Ctrl+Enter never closes a window by surprise)
+                        if IsIconic(h).as_bool() {
+                            let _ = ShowWindowAsync(h, SW_RESTORE);
                         }
+                        SwitchToThisWindow(h, true);
                     }
                 }
             }
             "file" => {
-                let target = if second { std::path::Path::new(&hit.target).parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default() } else { hit.target.clone() };
-                shell_open(&target);
+                if second {
+                    reveal(&hit.target);
+                } else {
+                    shell_open(&hit.target);
+                }
             }
             "setting" => {
-                let st = &self.m.status;
+                let st = self.m.status.clone();
                 let nums: Option<u32> = self.m.query.split_whitespace().filter_map(|w| util::to_ascii_digits(w).trim_end_matches('%').parse().ok()).next();
                 let on_word = self.m.query.split_whitespace().any(|w| w == "on" || w == "روشن");
                 let off_word = self.m.query.split_whitespace().any(|w| w == "off" || w == "خاموش");
-                let flip = |cur: bool| if on_word { true } else if off_word { false } else { !cur };
-                let r = match hit.target.as_str() {
-                    _ if second => settings::find(&hit.target).map(|s| settings::open_uri(s.uri, Mode::Apply)).unwrap_or(Err(String::new())),
-                    "dark" => settings::set_dark_mode(flip(st.dark), Mode::Apply),
-                    "mute" => audio::set_mute(flip(st.muted), Mode::Apply),
-                    "volume" => match nums {
-                        Some(n) => audio::set_volume(n, Mode::Apply),
-                        None => settings::open_uri("ms-settings:sound", Mode::Apply),
-                    },
-                    "brightness" => match nums {
-                        Some(n) => settings::set_brightness(n, Mode::Apply),
-                        None => settings::open_uri("ms-settings:display", Mode::Apply),
-                    },
-                    "wifi" => settings::set_radio("wifi", flip(st.wifi_radio == Some(true)), Mode::Apply),
-                    "bluetooth" => settings::set_radio("bluetooth", flip(st.bt_radio == Some(true)), Mode::Apply),
-                    "proxy" => settings::set_proxy(flip(st.proxy_on), None, Mode::Apply),
-                    "keyboard" => settings::next_keyboard_language(Mode::Apply),
-                    id => settings::find(id).map(|s| settings::open_uri(s.uri, Mode::Apply)).unwrap_or(Err(String::new())),
-                };
-                if let Err(e) = r {
-                    taskbar::log(&format!("setting {}: {e}", hit.target));
-                }
+                let flip = move |cur: bool| if on_word { true } else if off_word { false } else { !cur };
+                let target = hit.target.clone();
+                // on a worker (a radio takes 1-3 s); the page repaints when the new status is read
+                on_worker(self.status_slot.clone(), move || {
+                    let r = match target.as_str() {
+                        _ if second => settings::find(&target).map(|s| settings::open_uri(s.uri, Mode::Apply)).unwrap_or(Err(String::new())),
+                        "dark" => settings::set_dark_mode(flip(st.dark), Mode::Apply),
+                        "mute" => audio::set_mute(flip(st.muted), Mode::Apply),
+                        "volume" => match nums {
+                            Some(n) => audio::set_volume(n, Mode::Apply),
+                            None => settings::open_uri("ms-settings:sound", Mode::Apply),
+                        },
+                        "brightness" => match nums {
+                            Some(n) => settings::set_brightness(n, Mode::Apply),
+                            None => settings::open_uri("ms-settings:display", Mode::Apply),
+                        },
+                        "wifi" => settings::set_radio("wifi", flip(st.wifi_radio == Some(true)), Mode::Apply),
+                        "bluetooth" => settings::set_radio("bluetooth", flip(st.bt_radio == Some(true)), Mode::Apply),
+                        "proxy" => settings::set_proxy(flip(st.proxy_on), None, Mode::Apply),
+                        "keyboard" => settings::next_keyboard_language(Mode::Apply),
+                        id => settings::find(id).map(|s| settings::open_uri(s.uri, Mode::Apply)).unwrap_or(Err(String::new())),
+                    };
+                    if let Err(e) = r {
+                        taskbar::log(&format!("setting {target}: {e}"));
+                    }
+                });
                 return false; // keep the launcher open to show the new state
             }
             "action" => {
@@ -632,45 +1702,85 @@ impl App {
         true
     }
 
-    fn top_hits(&self) -> Vec<search::Hit> {
-        let mut v = vec![];
-        if let Some(t) = self.m.results.top() {
-            v.push(t.clone());
-        }
-        for (_, g) in result_groups(&self.m) {
-            v.extend(g.into_iter().take(5));
-        }
-        v
+    fn kind(&self) -> Option<PanelKind> {
+        self.panel.as_ref().map(|p| p.kind)
     }
 
+    /// Enter (or a click) on the selected thing of the Start page or the search page.
     fn launcher_enter(&mut self, second: bool) {
         if let Some(c) = &self.m.results.calc {
-            copy_text(&c.text);
-            self.close_panel();
+            if !self.m.query.trim().is_empty() && self.m.sel == 0 && self.searching() {
+                copy_text(&c.text);
+                remember_search(&mut self.m.searches, &self.m.query);
+                self.close_panel();
+                return;
+            }
+        }
+        if self.kind() == Some(PanelKind::Start) && self.m.start_view != StartView::Search {
+            match self.m.start_view {
+                StartView::Home | StartView::Search => {
+                    let pins = start_pins(&self.m);
+                    if let Some((id, _)) = pins.get(self.m.sel) {
+                        if id.starts_with(FOLDER) {
+                            self.start_view(StartView::Folder(self.m.sel));
+                            return;
+                        }
+                        launch_bg(id);
+                        self.close_panel();
+                    } else if let Some(rc) = self.m.recent.get(self.m.sel.saturating_sub(pins.len())).cloned() {
+                        if second && !rc.target.is_empty() {
+                            reveal(&rc.target);
+                        } else {
+                            shell_open(&rc.lnk);
+                        }
+                        self.close_panel();
+                    }
+                }
+                StartView::AllApps => {
+                    if let Some(id) = all_app(&self.m, self.m.sel).and_then(|i| self.m.apps.get(i)).map(|a| a.id.clone()) {
+                        launch_bg(&id);
+                        self.close_panel();
+                    }
+                }
+                StartView::Folder(pin) => {
+                    if let Some(id) = self.folder_app(pin, self.m.sel) {
+                        launch_bg(&id);
+                        self.close_panel();
+                    }
+                }
+            }
             return;
         }
         if self.m.query.trim().is_empty() {
-            if self.panel.as_ref().map(|p| p.kind) != Some(PanelKind::Start) {
+            // the Start page's search view with only spaces typed: nothing to open
+            if self.kind() == Some(PanelKind::Start) {
                 return;
             }
-            let pins: Vec<String> = self.m.cfg.pins.clone();
-            if let Some(id) = pins.get(self.m.sel) {
-                let _ = apps::launch(id, false);
+            if let Some(rc) = self.m.recent.get(self.m.sel).cloned() {
+                if second && !rc.target.is_empty() {
+                    reveal(&rc.target);
+                } else {
+                    shell_open(&rc.lnk);
+                }
                 self.close_panel();
             }
             return;
         }
-        let hits = self.top_hits();
-        let Some(h) = hits.get(self.m.sel).cloned() else { return };
-        if h.kind == "action" && self.panel.as_ref().and_then(|p| p.power_armed).is_none() {
-            // power needs a second Enter
-            if let Some(i) = POWER.iter().position(|p| p.2 == h.target) {
-                if let Some(p) = self.panel.as_mut() {
-                    p.power_armed = Some(i);
-                }
-                return;
-            }
+        let hits = flat_hits(&self.m);
+        if hits.is_empty() {
+            // nothing found: the one row is "Search the web"
+            web_search(&self.m.query);
+            remember_search(&mut self.m.searches, &self.m.query);
+            self.close_panel();
+            return;
         }
+        let Some(h) = hits.get(self.m.sel).cloned() else { return };
+        if h.kind == "action" && ["restart", "shutdown", "signout", "sleep"].contains(&h.target.as_str()) && self.m.armed.as_deref() != Some(h.target.as_str()) {
+            // these need a second Enter; the card turns red and asks
+            self.m.armed = Some(h.target.clone());
+            return;
+        }
+        remember_search(&mut self.m.searches, &self.m.query);
         if self.act_hit(&h, second) {
             self.close_panel();
         } else {
@@ -678,52 +1788,655 @@ impl App {
         }
     }
 
+    /// Run a row of an in-page menu or a quick action. Returns true when the page should close.
+    fn do_act(&mut self, act: CtxAct) -> bool {
+        match act {
+            CtxAct::Launch(id) => {
+                launch_bg(&id);
+                true
+            }
+            CtxAct::RunAdmin(id) => {
+                let target = self.m.apps.iter().find(|a| a.id == id).map(|a| if a.path.is_empty() { a.launch_target() } else { a.path.clone() });
+                let Some(tg) = target.filter(|t| !t.is_empty()) else { return false };
+                let w = util::wide(&tg);
+                shell_bg("runas", w);
+                true
+            }
+            CtxAct::Locate(x) => {
+                // an app id (its program file) or a path
+                let path = match self.m.apps.iter().find(|a| a.id == x) {
+                    Some(a) => a.path.clone(),
+                    None => x,
+                };
+                // nothing to show (a Store app): the page stays
+                if path.is_empty() {
+                    return false;
+                }
+                reveal(&path);
+                true
+            }
+            CtxAct::PinStart(id) => {
+                let mut v = self.m.cfg.start_pins.clone().unwrap_or_default();
+                if !v.contains(&id) {
+                    v.push(id);
+                }
+                self.m.cfg.start_pins = Some(v);
+                self.m.cfg.save();
+                false
+            }
+            CtxAct::UnpinStart(id) => {
+                self.m.cfg.unpin_start(&id);
+                self.m.cfg.save();
+                self.m.sel = 0;
+                if let StartView::Folder(pin) = self.m.start_view {
+                    if self.folder_name(pin).is_none() {
+                        self.start_view(StartView::Home);
+                    }
+                }
+                false
+            }
+            CtxAct::MoveFirst(id) => {
+                let mut v = self.m.cfg.start_pins.clone().unwrap_or_default();
+                v.retain(|x| *x != id);
+                v.insert(0, id);
+                self.m.cfg.start_pins = Some(v);
+                self.m.cfg.save();
+                self.m.sel = 0;
+                false
+            }
+            CtxAct::PinBar(id) => {
+                if !self.m.cfg.pins.contains(&id) {
+                    self.m.cfg.pins.push(id);
+                    self.m.cfg.save();
+                }
+                for i in 0..self.bars.len() {
+                    self.paint_bar(i);
+                }
+                false
+            }
+            CtxAct::UnpinBar(id) => {
+                self.m.cfg.pins.retain(|p| *p != id);
+                self.m.cfg.save();
+                for i in 0..self.bars.len() {
+                    self.paint_bar(i);
+                }
+                false
+            }
+            CtxAct::OpenPath(p) => {
+                shell_open(&p);
+                true
+            }
+            CtxAct::CopyPath(p) => {
+                copy_text(&p);
+                false
+            }
+            CtxAct::Power(w) => {
+                let _ = settings::power_action(w, Mode::Apply);
+                true
+            }
+            CtxAct::CloseWindow(h) => {
+                if h != 0 {
+                    unsafe {
+                        let _ = PostMessageW(Some(HWND(h as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0));
+                    }
+                }
+                false
+            }
+            CtxAct::AppSettings(id) => {
+                // a Store app's own page (Advanced options); Windows opens the list when it does not know the app
+                let pfn = id.split('!').next().unwrap_or("").to_string();
+                shell_open(&format!("ms-settings:appsfeatures-app?{pfn}"));
+                true
+            }
+            CtxAct::Uninstall(id) => {
+                if let Some(app) = self.m.apps.iter().find(|a| a.id == id).cloned() {
+                    std::thread::spawn(move || {
+                        let _c = util::Com::init();
+                        let r = rtbcore::apps::uninstall(&app, false);
+                        taskbar::log(&format!("uninstall {}: {r:?}", app.name));
+                    });
+                }
+                true
+            }
+            CtxAct::OpenSettings(id) => {
+                if let Some(x) = settings::find(&id) {
+                    let _ = settings::open_uri(x.uri, Mode::Apply);
+                }
+                true
+            }
+            CtxAct::NewFolder(id) => {
+                let name = self.m.cfg.new_folder(&id);
+                self.m.cfg.save();
+                // open it with its name ready to type
+                if let Some(pin) = start_pins(&self.m).iter().position(|(x, _)| *x == format!("{FOLDER}{name}")) {
+                    self.start_view(StartView::Folder(pin));
+                    self.m.renaming = Some(name);
+                    self.m.rename_fresh = true;
+                }
+                false
+            }
+            CtxAct::AddToFolder(id, name) => {
+                self.m.cfg.add_to_folder(&id, &name);
+                self.m.cfg.save();
+                self.m.sel = 0;
+                false
+            }
+            CtxAct::RemoveFromFolder(id, name) => {
+                self.m.cfg.remove_from_folder(&id, &name);
+                self.m.cfg.save();
+                self.m.sel = 0;
+                // the folder is gone when it is empty: back home
+                if !self.m.cfg.start_folders.iter().any(|f| f.0 == name) {
+                    self.start_view(StartView::Home);
+                }
+                false
+            }
+            CtxAct::Ungroup(name) => {
+                self.m.cfg.ungroup(&name);
+                self.m.cfg.save();
+                self.m.sel = 0;
+                if matches!(self.m.start_view, StartView::Folder(_)) {
+                    self.start_view(StartView::Home);
+                }
+                false
+            }
+            CtxAct::OpenFolder(pin) => {
+                self.start_view(StartView::Folder(pin));
+                false
+            }
+            CtxAct::RenameFolder(pin) => {
+                if let Some(n) = self.folder_name(pin) {
+                    if self.m.start_view != StartView::Folder(pin) {
+                        self.start_view(StartView::Folder(pin));
+                    }
+                    self.m.renaming = Some(n);
+                    self.m.rename_fresh = true;
+                }
+                false
+            }
+            CtxAct::BgFit(p) => {
+                self.m.status.background.position = p;
+                on_worker(self.status_slot.clone(), move || {
+                    let _ = settings::set_wallpaper_position(p, Mode::Apply);
+                });
+                false
+            }
+            CtxAct::Separator => false,
+        }
+    }
+
+    /// The in-page menu for a thing on the Start page or the search page (right-click, power), at `at`.
+    fn ctx_for(&self, hit: Hit, at: R) -> Option<Ctx> {
+        let m = &self.m;
+        let app_rows = |id: &str, on_start: bool, start_i: Option<usize>| {
+            let a = m.apps.iter().find(|a| a.id == id);
+            let mut v = vec![("Open".to_string(), g::OPEN_EXT, CtxAct::Launch(id.to_string()))];
+            // a Store app has no program file to run as administrator or to show
+            if a.is_some_and(|a| !a.path.is_empty()) {
+                v.push(("Run as administrator".to_string(), g::ADMIN, CtxAct::RunAdmin(id.to_string())));
+                v.push(("Open file location".to_string(), g::FOLDER, CtxAct::Locate(id.to_string())));
+            }
+            v.push((String::new(), 0, CtxAct::Separator));
+            if on_start {
+                v.push(("Unpin from Start".to_string(), g::UNPIN, CtxAct::UnpinStart(id.to_string())));
+                if start_i.is_some_and(|i| i > 0) {
+                    v.push(("Move to front".to_string(), 0xE74A, CtxAct::MoveFirst(id.to_string())));
+                }
+            } else {
+                v.push(("Pin to Start".to_string(), g::PIN, CtxAct::PinStart(id.to_string())));
+            }
+            if m.cfg.pins.iter().any(|p| p == id) {
+                v.push(("Unpin from taskbar".to_string(), g::UNPIN, CtxAct::UnpinBar(id.to_string())));
+            } else {
+                v.push(("Pin to taskbar".to_string(), g::PIN, CtxAct::PinBar(id.to_string())));
+            }
+            v.push((String::new(), 0, CtxAct::Separator));
+            if a.is_some_and(|a| a.packaged) {
+                v.push(("App settings".to_string(), g::SETTINGS, CtxAct::AppSettings(id.to_string())));
+            }
+            v.push(("Uninstall".to_string(), g::DELETE, CtxAct::Uninstall(id.to_string())));
+            v
+        };
+        let file_rows = |rc: &Recent| {
+            let mut v = vec![("Open".to_string(), g::OPEN_EXT, CtxAct::OpenPath(rc.lnk.clone()))];
+            if !rc.target.is_empty() {
+                v.push(("Open file location".to_string(), g::FOLDER, CtxAct::Locate(rc.target.clone())));
+                v.push(("Copy path".to_string(), 0xE8C8, CtxAct::CopyPath(rc.target.clone())));
+            }
+            v
+        };
+        let rows = match hit {
+            Hit::StartApp(i) => {
+                let pins = start_pins(m);
+                let (id, name) = pins.get(i)?;
+                if id.starts_with(FOLDER) {
+                    vec![
+                        ("Open".to_string(), g::OPEN_EXT, CtxAct::OpenFolder(i)),
+                        ("Rename".to_string(), 0xE8AC, CtxAct::RenameFolder(i)),
+                        (String::new(), 0, CtxAct::Separator),
+                        ("Ungroup (apps stay pinned)".to_string(), 0xE8C6, CtxAct::Ungroup(name.clone())),
+                    ]
+                } else {
+                    let mut v = app_rows(id, true, Some(i));
+                    // folders: a new one, or into one that exists
+                    v.push((String::new(), 0, CtxAct::Separator));
+                    v.push(("New folder".to_string(), 0xE8F4, CtxAct::NewFolder(id.clone())));
+                    for (f, _) in m.cfg.start_folders.iter().take(5) {
+                        v.push((format!("Move to {f}"), g::FOLDER, CtxAct::AddToFolder(id.clone(), f.clone())));
+                    }
+                    v
+                }
+            }
+            Hit::FolderApp(i) => {
+                let StartView::Folder(pin) = m.start_view else { return None };
+                let id = self.folder_app(pin, i)?;
+                let name = self.folder_name(pin)?;
+                let mut v = app_rows(&id, true, None);
+                v.insert(4, ("Move out of the folder".to_string(), 0xE8C6, CtxAct::RemoveFromFolder(id.clone(), name)));
+                v
+            }
+            Hit::AllApp(ai) => {
+                let id = m.apps.get(ai)?.id.clone();
+                app_rows(&id, m.cfg.on_start(&id), None)
+            }
+            Hit::StartRecent(j) | Hit::Recent(j) => file_rows(m.recent.get(j)?),
+            // a search result: what Windows offers for its kind
+            Hit::Result(i) => {
+                let h = flat_hits(m).get(i).cloned()?;
+                match h.kind {
+                    "app" => app_rows(&h.target, m.cfg.on_start(&h.target), None),
+                    "file" => vec![
+                        ("Open".to_string(), g::OPEN_EXT, CtxAct::OpenPath(h.target.clone())),
+                        ("Open file location".to_string(), g::FOLDER, CtxAct::Locate(h.target.clone())),
+                        ("Copy path".to_string(), 0xE8C8, CtxAct::CopyPath(h.target.clone())),
+                    ],
+                    "window" => vec![("Close window".to_string(), g::CLOSE, CtxAct::CloseWindow(h.target.parse().unwrap_or(0)))],
+                    "setting" => vec![("Open".to_string(), g::OPEN_EXT, CtxAct::OpenSettings(h.target.clone()))],
+                    _ => return None,
+                }
+            }
+            Hit::Foot(2) => power_rows(),
+            _ => return None,
+        };
+        Some(Ctx { rows, anchor: at, armed: None })
+    }
+
+    /// A row of the open in-page menu: power rows that end the session ask once more (the row turns red).
+    fn ctx_click(&mut self, i: usize) {
+        let Some(c) = self.m.ctx.clone() else { return };
+        let Some((_, _, act)) = c.rows.get(i).cloned() else { return };
+        if act == CtxAct::Separator {
+            return;
+        }
+        if matches!(act, CtxAct::Uninstall(_)) && c.armed != Some(i) {
+            if let Some(cc) = self.m.ctx.as_mut() {
+                cc.armed = Some(i);
+            }
+            self.paint_panel();
+            return;
+        }
+        if let CtxAct::Power(w) = act {
+            if ["restart", "shutdown", "signout"].contains(&w) && c.armed != Some(i) {
+                if let Some(cc) = self.m.ctx.as_mut() {
+                    cc.armed = Some(i);
+                }
+                self.paint_panel();
+                return;
+            }
+        }
+        self.m.ctx = None;
+        if self.do_act(act) {
+            self.close_panel();
+        } else {
+            self.paint_panel();
+        }
+    }
+
+    /// The Start page shows `v` (the middle part slides over).
+    fn start_view(&mut self, v: StartView) {
+        if self.m.start_view == v {
+            return;
+        }
+        self.commit_rename();
+        let old = self.m.start_view;
+        self.m.prev_view = old;
+        self.m.start_view = v;
+        // search results replace the page at once (typing must feel instant); the other views slide
+        self.m.view_t0 = if v == StartView::Search || old == StartView::Search { None } else { Some(std::time::Instant::now()) };
+        self.m.sel = 0;
+        self.m.letters = false;
+        self.m.ctx = None;
+        if v != StartView::Search {
+            self.m.query.clear();
+            self.m.scope = 0;
+            self.m.undo = None;
+            self.m.results = search::Results::default();
+            self.m.armed = None;
+        }
+        if v == StartView::AllApps {
+            self.m.all_scroll = 0.0;
+            self.m.all_target = 0.0;
+        }
+        start_anim();
+        self.paint_panel();
+    }
+
+    /// Typing goes to a search: the search page, or the Start page's search view.
+    fn searching(&self) -> bool {
+        match self.kind() {
+            Some(PanelKind::Launcher) => true,
+            Some(PanelKind::Start) => self.m.start_view == StartView::Search,
+            _ => false,
+        }
+    }
+
+    /// App `i` of the folder pinned at `pin`.
+    fn folder_app(&self, pin: usize, i: usize) -> Option<String> {
+        let (id, _) = start_pins(&self.m).get(pin).cloned()?;
+        let name = id.strip_prefix(FOLDER)?;
+        self.m.cfg.folder_apps(name).get(i).cloned()
+    }
+
+    /// Name of the folder pinned at `pin`.
+    fn folder_name(&self, pin: usize) -> Option<String> {
+        start_pins(&self.m).get(pin).and_then(|(id, _)| id.strip_prefix(FOLDER).map(String::from))
+    }
+
+    /// Keep the folder name being typed (a taken or empty name keeps the old one).
+    fn commit_rename(&mut self) {
+        let Some(buf) = self.m.renaming.take() else { return };
+        if let StartView::Folder(pin) = self.m.start_view {
+            if let Some(old) = self.folder_name(pin) {
+                if self.m.cfg.rename_folder(&old, &buf) {
+                    self.m.cfg.save();
+                }
+            }
+        }
+    }
+
+    /// Re-run the search for the scope now chosen.
+    fn set_scope(&mut self, i: usize) {
+        self.m.scope = i % SCOPES.len();
+        self.m.sel = 0;
+        self.m.armed = None;
+        if !self.m.query.trim().is_empty() {
+            self.search_now();
+        }
+        self.paint_panel();
+    }
+
+    /// Read the status again on a worker (about 115 ms) and repaint when it is there.
     fn refresh_status_now(&mut self) {
-        let st = read_status();
-        self.m.status = st;
+        on_worker(self.status_slot.clone(), || {});
         self.paint_all();
     }
 
+    /// Search as typed: apps, windows, settings and the calculator at once; files from Everything on a worker
+    /// (75-150 ms per query, up to 1.5 s when Everything is busy: never on the UI thread).
     fn search_now(&mut self) {
-        self.m.run_search(!self.no_layout_fix);
+        self.m.run_search(!self.no_layout_fix, false);
         if self.m.results.layout_switched.is_some() {
             switch_to_english();
+        }
+        let q = self.m.results.query.trim().to_string();
+        if q.chars().count() >= 2 {
+            let _ = self.files_tx.send((self.m.search_gen, q, self.m.n_files()));
+        }
+    }
+
+    /// The calendar page on today; time.ir's occasions are read from the cache, and fetched again on a worker when
+    /// the month was never fetched or the copy is a day old.
+    fn open_calendar(&mut self, bar: usize) {
+        let (jy, jm, jd) = crate::calpage::today_jalali();
+        self.m.cal_month = (jy, jm);
+        self.m.cal_sel = (jy, jm, jd);
+        self.load_cal_month();
+        self.open_panel(PanelKind::Calendar, bar);
+        let cooling = self.cal_fail.is_some_and(|t| t.elapsed().as_secs() < 600);
+        if rtbcore::timeir::stale(jy, jm) && !cooling {
+            std::thread::spawn(|| {
+                let ok = rtbcore::timeir::refresh().is_ok();
+                let h = HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _);
+                unsafe {
+                    let _ = PostMessageW(Some(h), WM_CALDATA, WPARAM(ok as usize), LPARAM(0));
+                }
+            });
+        }
+    }
+
+    /// The shown month's cached time.ir occasions (and the months around it), into the model.
+    fn load_cal_month(&mut self) {
+        let (jy, jm) = self.m.cal_month;
+        for d in -1..=1 {
+            let (y, mo) = crate::calpage::add_months(jy, jm, d);
+            match rtbcore::timeir::month(y, mo) {
+                Some(list) => {
+                    self.m.cal_events.insert((y, mo), list);
+                }
+                None => {
+                    self.m.cal_events.remove(&(y, mo));
+                }
+            }
         }
     }
 
     fn panel_click(&mut self, hit: Hit, x: f32) {
         let kind = self.panel.as_ref().map(|p| p.kind);
+        let bar = self.panel.as_ref().map(|p| p.bar).unwrap_or(0);
         match hit {
+            Hit::CalPrev | Hit::CalNext => {
+                let (jy, jm) = self.m.cal_month;
+                self.m.cal_month = crate::calpage::add_months(jy, jm, if hit == Hit::CalNext { 1 } else { -1 });
+                self.load_cal_month();
+                self.paint_panel();
+                return;
+            }
+            Hit::CalDay(d) => {
+                let (jy, jm) = self.m.cal_month;
+                self.m.cal_sel = (jy, jm, d as i64);
+                self.paint_panel();
+                return;
+            }
+            Hit::CalToday => {
+                let (jy, jm, jd) = crate::calpage::today_jalali();
+                self.m.cal_month = (jy, jm);
+                self.m.cal_sel = (jy, jm, jd);
+                self.load_cal_month();
+                self.paint_panel();
+                return;
+            }
+            Hit::CalLink(k) => {
+                self.close_panel();
+                shell_open(if k == 0 { "ms-actioncenter:" } else { "ms-settings:dateandtime" });
+                return;
+            }
+            Hit::Ctx(i) => {
+                self.ctx_click(i);
+                return;
+            }
             Hit::Result(i) => {
                 self.m.sel = i;
                 self.launcher_enter(false);
             }
-            Hit::AllApp(i) => {
-                if let Some(id) = self.m.apps.get(i).map(|a| a.id.clone()) {
-                    let _ = apps::launch(&id, false);
+            Hit::AllApp(ai) => {
+                if let Some(id) = self.m.apps.get(ai).map(|a| a.id.clone()) {
+                    launch_bg(&id);
                 }
                 self.close_panel();
+                return;
             }
             Hit::StartApp(i) => {
-                if let Some(id) = self.m.cfg.pins.get(i).cloned() {
-                    let _ = apps::launch(&id, false);
+                if let Some((id, _)) = start_pins(&self.m).get(i).cloned() {
+                    if id.starts_with(FOLDER) {
+                        self.start_view(StartView::Folder(i));
+                        return;
+                    }
+                    launch_bg(&id);
                 }
                 self.close_panel();
+                return;
             }
-            Hit::Recent(i) => {
-                if let Some((_, p)) = self.m.recent.get(i).cloned() {
-                    shell_open(&p);
+            Hit::FolderApp(i) => {
+                if let StartView::Folder(pin) = self.m.start_view {
+                    if let Some(id) = self.folder_app(pin, i) {
+                        launch_bg(&id);
+                    }
                 }
                 self.close_panel();
+                return;
             }
-            Hit::Power(i) => {
-                let armed = self.panel.as_ref().and_then(|p| p.power_armed);
-                if armed == Some(i) {
-                    let _ = settings::power_action(POWER[i].2, Mode::Apply);
-                    self.close_panel();
-                } else if let Some(p) = self.panel.as_mut() {
-                    p.power_armed = Some(i);
+            Hit::FolderName => {
+                if self.m.renaming.is_none() {
+                    if let StartView::Folder(pin) = self.m.start_view {
+                        self.m.renaming = self.folder_name(pin);
+                        self.m.rename_fresh = true;
+                    }
                 }
+            }
+            Hit::StartRecent(i) | Hit::Recent(i) => {
+                if let Some(rc) = self.m.recent.get(i).cloned() {
+                    shell_open(&rc.lnk);
+                }
+                self.close_panel();
+                return;
+            }
+            Hit::RecentAct(i, k) => {
+                if let Some(rc) = self.m.recent.get(i).cloned() {
+                    let t = if rc.target.is_empty() { rc.lnk.clone() } else { rc.target.clone() };
+                    if self.do_act(if k == 0 { CtxAct::Locate(t) } else { CtxAct::CopyPath(t) }) {
+                        self.close_panel();
+                        return;
+                    }
+                }
+            }
+            Hit::BestAct(k) => {
+                let top = flat_hits(&self.m).first().cloned();
+                if let Some(h) = top.filter(|h| h.kind == "app") {
+                    if let Some((_, _, act)) = app_acts(&self.m, &h.target).get(k).cloned() {
+                        // Uninstall asks once more (the pill turns red)
+                        if let CtxAct::Uninstall(id) = &act {
+                            let key = format!("uninstall:{id}");
+                            if self.m.armed.as_deref() != Some(key.as_str()) {
+                                self.m.armed = Some(key);
+                                self.paint_panel();
+                                return;
+                            }
+                        }
+                        self.m.armed = None;
+                        remember_search(&mut self.m.searches, &self.m.query);
+                        if self.do_act(act) {
+                            self.close_panel();
+                            return;
+                        }
+                        self.search_now();
+                    }
+                }
+            }
+            Hit::RowAct(i, k) => {
+                let hits = flat_hits(&self.m);
+                if let Some(h) = hits.get(i) {
+                    if let Some((_, act)) = row_acts(&self.m, h).get(k).cloned() {
+                        remember_search(&mut self.m.searches, &self.m.query);
+                        let close_win = matches!(act, CtxAct::CloseWindow(_));
+                        if self.do_act(act) {
+                            self.close_panel();
+                            return;
+                        }
+                        if close_win {
+                            // the window list changes a moment later
+                            self.m.windows.retain(|w| w.hwnd.to_string() != h.target);
+                            self.search_now();
+                        }
+                    }
+                }
+            }
+            Hit::StartField => {
+                // the field already has the keys; from another view it goes back home
+                if kind == Some(PanelKind::Start) && self.m.start_view != StartView::Search {
+                    self.start_view(StartView::Home);
+                    return;
+                }
+            }
+            Hit::AllAppsBtn => {
+                self.start_view(StartView::AllApps);
+                return;
+            }
+            Hit::BackBtn => {
+                self.start_view(StartView::Home);
+                return;
+            }
+            Hit::Letter(_) => {
+                self.m.letters = true;
+                self.m.hover = None;
+            }
+            Hit::LetterPick(gi) => {
+                self.m.letters = false;
+                self.m.hover = None;
+                let s = self.bars.get(bar).map(|b| b.mon.scale()).unwrap_or(1.0);
+                self.m.all_target = group_y(&self.m, gi, s);
+                self.m.sel = group_first(&self.m, gi);
+                start_anim();
+            }
+            Hit::User => {
+                // like Windows: the account menu (account settings, lock, sign out)
+                let at = self.panel.as_ref().and_then(|p| p.hits.iter().find(|(_, h)| *h == Hit::User).map(|(r, _)| *r)).unwrap_or_default();
+                let rows = vec![
+                    ("Change account settings".to_string(), g::SETTINGS, CtxAct::OpenPath("ms-settings:yourinfo".into())),
+                    (String::new(), 0, CtxAct::Separator),
+                    ("Lock".to_string(), g::LOCK, CtxAct::Power("lock")),
+                    ("Sign out".to_string(), g::SIGNOUT, CtxAct::Power("signout")),
+                ];
+                self.m.ctx = Some(Ctx { rows, anchor: at, armed: None });
+            }
+            Hit::Foot(i) => {
+                match i {
+                    0 => {
+                        let dl = apps::resolve_known_folder("{374DE290-123F-4565-9164-39C4925E467B}").unwrap_or_else(|| format!("{}\\Downloads", std::env::var("USERPROFILE").unwrap_or_default()));
+                        shell_open(&dl);
+                        self.close_panel();
+                        return;
+                    }
+                    1 => {
+                        shell_open("ms-settings:");
+                        self.close_panel();
+                        return;
+                    }
+                    _ => {
+                        // the one power button: its small menu, or closed again
+                        let open = self.m.ctx.as_ref().is_some_and(|c| matches!(c.rows.first().map(|r| &r.2), Some(CtxAct::Power(_))));
+                        let at = self.panel.as_ref().and_then(|p| p.hits.iter().find(|(_, h)| *h == Hit::Foot(2)).map(|(r, _)| *r)).unwrap_or_default();
+                        self.m.ctx = if open { None } else { self.ctx_for(Hit::Foot(2), at) };
+                    }
+                }
+            }
+            Hit::Scope(i) => {
+                self.set_scope(i);
+                return;
+            }
+            Hit::RecentSearch(i) => {
+                if let Some(q) = self.m.searches.get(i).cloned() {
+                    self.m.query = q;
+                    self.m.undo = None;
+                    self.no_layout_fix = true;
+                    self.search_now();
+                }
+            }
+            Hit::WebSearch => {
+                web_search(&self.m.query);
+                remember_search(&mut self.m.searches, &self.m.query);
+                self.close_panel();
+                return;
+            }
+            Hit::ClearQuery => {
+                if kind == Some(PanelKind::Start) {
+                    self.start_view(StartView::Home);
+                    return;
+                }
+                self.m.query.clear();
+                self.m.undo = None;
+                self.m.results = search::Results::default();
+                self.m.sel = 0;
+                self.m.armed = None;
             }
             Hit::LayoutUndo => {
                 if let Some(u) = self.m.undo.take() {
@@ -736,19 +2449,46 @@ impl App {
                 let tiles = quick_tiles(&self.m);
                 if let Some(tl) = tiles.get(i) {
                     let st = self.m.status.clone();
-                    let r = match tl.name {
-                        "Wi-Fi" => settings::set_radio("wifi", st.wifi_radio != Some(true), Mode::Apply),
-                        "Bluetooth" => settings::set_radio("bluetooth", st.bt_radio != Some(true), Mode::Apply),
-                        "Dark mode" => settings::set_dark_mode(!st.dark, Mode::Apply),
-                        "Proxy" => settings::set_vpn("v2rayn", !st.proxy_on, Mode::Apply),
-                        "Night light" => settings::open_uri("ms-settings:nightlight", Mode::Apply),
-                        // Windscribe: read-only by rule
-                        _ => Ok(serde_json::Value::Null),
-                    };
-                    if let Err(e) = r {
-                        taskbar::log(&format!("quick tile {}: {e}", tl.name));
+                    let name = tl.name;
+                    // the tile shows its new state at once; the change itself runs on a worker
+                    match name {
+                        "Wi-Fi" => self.m.status.wifi_radio = Some(st.wifi_radio != Some(true)),
+                        "Bluetooth" => self.m.status.bt_radio = Some(st.bt_radio != Some(true)),
+                        "Dark mode" => self.m.status.dark = !st.dark,
+                        "Proxy" => self.m.status.proxy_on = !st.proxy_on,
+                        "Airplane mode" => self.m.status.quick.airplane = st.quick.airplane.map(|a| !a),
+                        "Mobile hotspot" => self.m.status.quick.hotspot = st.quick.hotspot.map(|a| !a),
+                        "Accessibility" => {
+                            self.open_qpage(QPage::A11y);
+                            return;
+                        }
+                        "Project" => {
+                            self.open_qpage(QPage::Project);
+                            return;
+                        }
+                        "Energy saver" | "Cast" => {
+                            shell_open(if name == "Cast" { "ms-settings-connectabledevices:devicediscovery" } else { "ms-settings:batterysaver" });
+                            self.close_panel();
+                            return;
+                        }
+                        _ => {}
                     }
-                    self.refresh_status_now();
+                    on_worker(self.status_slot.clone(), move || {
+                        let r = match name {
+                            "Wi-Fi" => settings::set_radio("wifi", st.wifi_radio != Some(true), Mode::Apply),
+                            "Bluetooth" => settings::set_radio("bluetooth", st.bt_radio != Some(true), Mode::Apply),
+                            "Dark mode" => settings::set_dark_mode(!st.dark, Mode::Apply),
+                            "Proxy" => settings::set_vpn("v2rayn", !st.proxy_on, Mode::Apply),
+                            "Airplane mode" => rtbcore::quick::set_airplane(st.quick.airplane != Some(true), Mode::Apply),
+                            "Mobile hotspot" => rtbcore::quick::set_hotspot(st.quick.hotspot != Some(true), Mode::Apply),
+                            "Night light" => settings::open_uri("ms-settings:nightlight", Mode::Apply),
+                            // Windscribe: read-only by rule
+                            _ => Ok(serde_json::Value::Null),
+                        };
+                        if let Err(e) = r {
+                            taskbar::log(&format!("quick tile {name}: {e}"));
+                        }
+                    });
                 }
             }
             Hit::QSlider(i) => {
@@ -758,17 +2498,279 @@ impl App {
                 self.slider_to(i, x);
             }
             Hit::QMedia(i) => {
-                let _ = media::command(["previous", "play_pause", "next"][i], Mode::Apply);
-                self.refresh_status_now();
+                let cmd = ["previous", "play_pause", "next"][i];
+                on_worker(self.status_slot.clone(), move || {
+                    let _ = media::command(cmd, Mode::Apply);
+                });
             }
             Hit::QPower => {
-                let bar = self.panel.as_ref().map(|p| p.bar).unwrap_or(0);
-                self.close_panel();
+                // the Start page with its power menu open
                 self.open_panel(PanelKind::Start, bar);
+                let at = self.panel.as_ref().and_then(|p| p.hits.iter().find(|(_, h)| *h == Hit::Foot(2)).map(|(r, _)| *r)).unwrap_or_default();
+                self.m.ctx = self.ctx_for(Hit::Foot(2), at);
+                self.paint_panel();
+                return;
+            }
+            Hit::QBgMode(k) => {
+                let bg = self.m.status.background.clone();
+                if (k == 1) != bg.slideshow {
+                    self.m.status.background.slideshow = k == 1;
+                    if k == 1 {
+                        // a slideshow needs a folder: the last one, or Windows' folder picker
+                        let folder = bg.folder.clone();
+                        on_worker(self.status_slot.clone(), move || {
+                            let f = if std::path::Path::new(&folder).is_dir() { Some(folder) } else { settings::pick_path(true) };
+                            if let Some(f) = f {
+                                let _ = settings::set_slideshow(&f, Mode::Apply);
+                            }
+                        });
+                    } else {
+                        let pic = if bg.current.is_empty() { bg.history.first().cloned().unwrap_or_default() } else { bg.current.clone() };
+                        on_worker(self.status_slot.clone(), move || {
+                            let _ = settings::set_wallpaper(&pic, Mode::Apply);
+                        });
+                    }
+                }
+            }
+            Hit::QBgThumb(i) => {
+                if let Some(p) = self.m.status.background.history.get(i).cloned() {
+                    self.m.status.background.current = p.clone();
+                    on_worker(self.status_slot.clone(), move || {
+                        let _ = settings::set_wallpaper(&p, Mode::Apply);
+                    });
+                }
+            }
+            Hit::QBgNext => {
+                on_worker(self.status_slot.clone(), || {
+                    let _ = settings::next_wallpaper(Mode::Apply);
+                    // the new picture shows a moment later
+                    std::thread::sleep(std::time::Duration::from_millis(600));
+                });
+            }
+            Hit::QBgPick => {
+                // Windows' own picker takes the focus (the panel closes); the choice applies when it is made
+                let folder = self.m.status.background.slideshow;
+                self.close_panel();
+                on_worker(self.status_slot.clone(), move || {
+                    if let Some(p) = settings::pick_path(folder) {
+                        let _ = if folder { settings::set_slideshow(&p, Mode::Apply) } else { settings::set_wallpaper(&p, Mode::Apply) };
+                    }
+                });
+                return;
+            }
+            Hit::QAiField => {
+                if !matches!(self.m.edit, Some((EditField::AiPrompt, _))) {
+                    self.m.edit = Some((EditField::AiPrompt, self.m.ai_prompt.clone()));
+                }
+            }
+            Hit::QAiCreate | Hit::QAiAgain => self.ai_create(),
+            Hit::QAiSet => {
+                if let AiState::Done(p) = self.m.ai.clone() {
+                    self.m.ai = AiState::Idle;
+                    on_worker(self.status_slot.clone(), move || {
+                        let _ = settings::set_wallpaper(&p, Mode::Apply);
+                    });
+                }
+            }
+            Hit::QAiError => {
+                // the fix is in Settings (switch, key, relay)
+                if !(self.m.ai_on && (self.m.ai_key || !self.m.ai_gemini)) {
+                    self.open_panel(PanelKind::Settings, bar);
+                    return;
+                }
+            }
+            Hit::SetField(k) => {
+                let f = if k == 0 { EditField::Key } else { EditField::Relay };
+                if self.m.edit.as_ref().map(|e| e.0) != Some(f) {
+                    let start = if k == 1 { rtbcore::aiwall::relay_saved().0 } else { String::new() };
+                    self.m.edit = Some((f, start));
+                }
+            }
+            Hit::SetClear(k) => {
+                if k == 0 {
+                    rtbcore::aiwall::clear_key();
+                    self.m.ai_key = false;
+                } else {
+                    let _ = rtbcore::aiwall::set_relay("", "", Some(""));
+                }
+                self.m.edit = None;
+            }
+            Hit::QBgFit => {
+                let cur = self.m.status.background.position;
+                let at = self.panel.as_ref().and_then(|p| p.hits.iter().find(|(_, h)| *h == Hit::QBgFit).map(|(r, _)| *r)).unwrap_or_default();
+                let rows = FIT_NAMES.iter().enumerate().map(|(k, n)| (n.to_string(), if k as u32 == cur { g::CHECK } else { 0x20 }, CtxAct::BgFit(k as u32))).collect();
+                self.m.ctx = Some(Ctx { rows, anchor: at, armed: None });
+            }
+            Hit::QMore(i) => {
+                if let Some(p) = quick_tiles(&self.m).get(i).and_then(|t| t.page) {
+                    self.open_qpage(p);
+                }
+                return;
+            }
+            Hit::QSoundMore => {
+                self.open_qpage(QPage::Sound);
+                return;
+            }
+            Hit::QBgOpen => {
+                self.open_qpage(QPage::Background);
+                return;
+            }
+            Hit::QBgFitTo(p) => {
+                let p = p as u32;
+                self.m.status.background.position = p;
+                on_worker(self.status_slot.clone(), move || {
+                    let _ = settings::set_wallpaper_position(p, Mode::Apply);
+                });
+            }
+            Hit::QBack => {
+                m_reset_qpage(&mut self.m);
+                self.m.qpage_t0 = Some(std::time::Instant::now());
+                start_anim();
+            }
+            Hit::QPageToggle => {
+                let (kind, now) = match self.m.qpage {
+                    QPage::Wifi => ("wifi", self.m.status.wifi_radio == Some(true)),
+                    QPage::Bt => ("bluetooth", self.m.status.bt_radio == Some(true)),
+                    _ => return,
+                };
+                if kind == "wifi" {
+                    self.m.status.wifi_radio = Some(!now);
+                } else {
+                    self.m.status.bt_radio = Some(!now);
+                }
+                self.q_act("", move || settings::set_radio(kind, !now, Mode::Apply).map(|_| String::new()));
+                return;
+            }
+            Hit::QCheck => self.m.qauto = !self.m.qauto,
+            Hit::QField(k) => {
+                let f = if k == 0 { EditField::WifiPass } else { EditField::WifiSsid };
+                if self.m.edit.as_ref().map(|e| e.0) != Some(f) {
+                    let start = if k == 0 { self.m.qpass.clone() } else { self.m.qssid.clone() };
+                    self.m.edit = Some((f, start));
+                }
+            }
+            Hit::QLink => {
+                shell_open(crate::qpages::page_link(self.m.qpage).1);
+                self.close_panel();
+                return;
+            }
+            Hit::QLocation => {
+                shell_open("ms-settings:privacy-location");
+                self.close_panel();
+                return;
+            }
+            Hit::QMixMute(k) => {
+                if let Some(ss) = self.m.qdata.sessions.get_mut(k) {
+                    ss.muted = !ss.muted;
+                    let _ = self.q_tx.send(QJob::Mix(ss.pid, ss.volume, ss.muted));
+                }
+            }
+            Hit::QRow(i) => {
+                self.m.qmsg = None;
+                match self.m.qpage {
+                    QPage::Wifi => {
+                        let rows = crate::qpages::wifi_rows(&self.m);
+                        let key = rows.get(i).map(|n| n.ssid.clone()).unwrap_or_else(|| crate::qpages::HIDDEN.to_string());
+                        if self.m.qopen.as_deref() == Some(key.as_str()) {
+                            self.m.qopen = None;
+                        } else {
+                            self.m.qopen = Some(key);
+                            self.m.qpass.clear();
+                            self.m.edit = None;
+                        }
+                    }
+                    QPage::Bt => {
+                        let rows = crate::qpages::bt_rows(&self.m);
+                        match rows.get(i) {
+                            Some(d) => self.m.qopen = if self.m.qopen.as_deref() == Some(d.id.as_str()) { None } else { Some(d.id.clone()) },
+                            None => {
+                                // Add device: look for nearby devices
+                                self.m.qdata.bt_scanning = true;
+                                let _ = self.q_tx.send(QJob::Load(QPage::Bt, true));
+                            }
+                        }
+                    }
+                    QPage::Sound => {
+                        let (list, input) = if i >= 1000 { (self.m.qdata.inputs.clone(), true) } else { (self.m.qdata.outputs.clone(), false) };
+                        if let Some(d) = list.get(i % 1000).filter(|d| !d.default) {
+                            let id = d.id.clone();
+                            self.q_act("", move || if input { audio::set_default_input(&id, Mode::Apply) } else { audio::set_default_output(&id, Mode::Apply) }.map(|_| String::new()));
+                            return;
+                        }
+                    }
+                    QPage::Project => match crate::qpages::PROJECT.get(i) {
+                        Some((_, key)) => {
+                            let key = *key;
+                            self.m.qdata.project = Some(key.to_string());
+                            self.q_act("", move || rtbcore::quick::set_project(key, Mode::Apply).map(|_| String::new()));
+                            return;
+                        }
+                        None => {
+                            shell_open("ms-settings-connectabledevices:devicediscovery");
+                            self.close_panel();
+                            return;
+                        }
+                    },
+                    QPage::A11y => {
+                        if let Some((_, key, _)) = crate::qpages::A11Y.get(i) {
+                            let key = *key;
+                            let on = crate::qpages::a11y_on(&self.m.qdata.a11y, key);
+                            self.q_act(key, move || rtbcore::quick::set_a11y(key, !on, Mode::Apply).map(|_| String::new()));
+                            return;
+                        }
+                    }
+                    QPage::Background | QPage::None => {}
+                }
+            }
+            Hit::QBtn(i, k) => {
+                self.commit_edit();
+                match self.m.qpage {
+                    QPage::Wifi => {
+                        let rows = crate::qpages::wifi_rows(&self.m);
+                        let ssid = rows.get(i).map(|n| n.ssid.clone()).unwrap_or_default();
+                        match k {
+                            0 => self.q_act(&ssid.clone(), move || rtbcore::wlan::disconnect(Mode::Apply).map(|_| String::new())),
+                            1 => {
+                                shell_open("ms-settings:network-wifi");
+                                self.close_panel();
+                            }
+                            2 => self.wifi_connect_open(),
+                            3 => {
+                                let s2 = ssid.clone();
+                                self.q_act(&ssid, move || rtbcore::wlan::forget(&s2, Mode::Apply).map(|_| String::new()));
+                            }
+                            _ => {}
+                        }
+                        return;
+                    }
+                    QPage::Bt => {
+                        let rows = crate::qpages::bt_rows(&self.m);
+                        if let Some(d) = rows.get(i) {
+                            let id = d.id.clone();
+                            let id2 = id.clone();
+                            match k {
+                                0 => self.q_act(&id, move || rtbcore::bt::disconnect(&id2, Mode::Apply).map(|_| String::new())),
+                                2 => self.q_act(&id, move || rtbcore::bt::connect(&id2, Mode::Apply).map(|_| String::new())),
+                                3 => {
+                                    let key = format!("btremove:{id}");
+                                    if self.m.armed.as_deref() != Some(key.as_str()) {
+                                        self.m.armed = Some(key);
+                                        self.paint_panel();
+                                        return;
+                                    }
+                                    self.m.armed = None;
+                                    self.q_act(&id, move || rtbcore::bt::unpair(&id2, Mode::Apply).map(|_| String::new()));
+                                }
+                                4 => self.q_act(&id, move || rtbcore::bt::pair(&id2, Mode::Apply).map(|_| String::new())),
+                                _ => {}
+                            }
+                        }
+                        return;
+                    }
+                    _ => {}
+                }
             }
             Hit::QSettings => {
-                let bar = self.panel.as_ref().map(|p| p.bar).unwrap_or(0);
-                self.close_panel();
                 self.open_panel(PanelKind::Settings, bar);
                 return;
             }
@@ -787,7 +2789,7 @@ impl App {
                         let h = HWND(hw as *mut _);
                         unsafe {
                             if IsIconic(h).as_bool() {
-                                let _ = ShowWindow(h, SW_RESTORE);
+                                let _ = ShowWindowAsync(h, SW_RESTORE);
                             }
                             SwitchToThisWindow(h, true);
                         }
@@ -808,10 +2810,6 @@ impl App {
                 self.close_panel();
                 return;
             }
-            Hit::QQuit => {
-                self.close_panel();
-                unsafe { PostQuitMessage(0) };
-            }
             Hit::Dock(i) if kind == Some(PanelKind::Tray) => {
                 // tray icon i: left click goes to its app
                 if let Some(ic) = self.m.tray.get(i).cloned() {
@@ -828,13 +2826,27 @@ impl App {
         self.paint_panel();
     }
 
+    /// The open menu's row that does `act` (Ctrl+Shift+click = its "Run as administrator").
+    fn menu_act_named(&mut self, act: MenuAct) {
+        let Some(p) = self.panel.as_ref() else { return };
+        let rows = match p.kind {
+            PanelKind::Menu(i) => self.bars.get(p.bar).and_then(|b| b.dock.get(i)).map(|d| dock_menu(d, &self.m)).unwrap_or_default(),
+            _ => vec![],
+        };
+        match rows.iter().position(|r| r.2 == act) {
+            Some(k) => self.menu_act(k),
+            None => self.close_panel(),
+        }
+    }
+
     /// A row of a right-click menu.
     fn menu_act(&mut self, k: usize) {
         let Some(p) = self.panel.as_ref() else { return };
         let (kind, bar) = (p.kind, p.bar);
         let rows = match kind {
-            PanelKind::Menu(i) => self.bars.get(bar).and_then(|b| b.dock.get(i)).map(dock_menu).unwrap_or_default(),
+            PanelKind::Menu(i) => self.bars.get(bar).and_then(|b| b.dock.get(i)).map(|d| dock_menu(d, &self.m)).unwrap_or_default(),
             PanelKind::WsMenu(_) => ws_menu(&self.m),
+            PanelKind::BarMenu(k) => bar_menu(k, &self.m),
             _ => vec![],
         };
         let Some((_, _, act)) = rows.get(k).cloned() else { return };
@@ -846,7 +2858,7 @@ impl App {
         match act {
             MenuAct::NewWindow => {
                 if let Some(id) = item.as_ref().and_then(|d| d.app_id.clone()) {
-                    let _ = apps::launch(&id, false);
+                    launch_bg(&id);
                 }
             }
             MenuAct::Pin => {
@@ -868,24 +2880,77 @@ impl App {
                     let target = self.m.apps.iter().find(|a| Some(&a.id) == d.app_id.as_ref()).map(|a| if a.path.is_empty() { a.launch_target() } else { a.path.clone() });
                     if let Some(tg) = target {
                         let w = util::wide(&tg);
-                        unsafe {
-                            windows::Win32::UI::Shell::ShellExecuteW(None, windows::core::w!("runas"), PCWSTR(w.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
-                        }
+                        shell_bg("runas", w);
                     }
                 }
             }
-            MenuAct::CloseAll => {
-                for hw in item.map(|d| d.windows).unwrap_or_default() {
-                    unsafe {
-                        let _ = PostMessageW(Some(HWND(hw as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0));
-                    }
-                }
-            }
+            MenuAct::CloseAll => end_task(&item.map(|d| d.windows).unwrap_or_default(), &self.m.windows),
             MenuAct::NewWorkspace => {
                 let i = self.m.ws.add();
                 self.m.cfg.workspaces = self.m.ws.names();
                 self.m.cfg.save();
                 self.switch_ws(i);
+            }
+            MenuAct::Lang(hkl) => {
+                // back to the app it was opened for, then switch that app (Windows keeps a layout per app)
+                let target = self.lang_target;
+                if target != 0 {
+                    unsafe {
+                        let _ = SetForegroundWindow(HWND(target as *mut _));
+                    }
+                    let _ = settings::set_keyboard_layout(target, hkl, Mode::Apply);
+                }
+                self.m.status.kb_mark = settings::lang_mark((hkl as usize & 0xFFFF) as u16);
+                self.m.kb_hkl = hkl;
+            }
+            MenuAct::Uri(u) => shell_open(u),
+            MenuAct::Run(cmd, admin) => {
+                if admin {
+                    let w = util::wide(cmd);
+                    shell_bg("runas", w);
+                } else {
+                    shell_open(cmd);
+                }
+            }
+            MenuAct::OpenRecent(i) => {
+                if let Some((_, path)) = self.m.jump.get(i).cloned() {
+                    let ext = std::path::Path::new(&path).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+                    if !["exe", "com", "bat", "cmd", "msi", "ps1", "vbs", "js", "scr", "pif", "jar", "hta", "wsf"].contains(&ext.as_str()) {
+                        shell_open(&path);
+                    }
+                }
+            }
+            MenuAct::PowerMenu => {
+                self.open_panel(PanelKind::Start, bar);
+                self.panel_click(Hit::Foot(2), 0.0);
+                return;
+            }
+            MenuAct::TaskManager => shell_open("taskmgr.exe"),
+            MenuAct::ShowDesktop => show_desktop(),
+            MenuAct::BarSettings => {
+                self.open_panel(PanelKind::Settings, bar);
+                return;
+            }
+            MenuAct::NewDesk => {
+                std::thread::spawn(|| {
+                    let _ = rtbcore::vdesk::create(Mode::Apply);
+                });
+            }
+            MenuAct::CloseDesk => {
+                // close the desktop that was right-clicked: go there first, then close it
+                let d = if let PanelKind::WsMenu(i) = kind { i } else { self.m.vdesk_cur };
+                std::thread::spawn(move || {
+                    let _ = rtbcore::vdesk::switch_to(d, Mode::Apply);
+                    std::thread::sleep(std::time::Duration::from_millis(350));
+                    if rtbcore::vdesk::list().1 == d {
+                        let _ = rtbcore::vdesk::close_current(Mode::Apply);
+                    }
+                });
+            }
+            MenuAct::TaskView => {
+                std::thread::spawn(|| {
+                    let _ = rtbcore::vdesk::task_view(Mode::Apply);
+                });
             }
             MenuAct::DeleteWorkspace => {
                 if let PanelKind::WsMenu(i) = kind {
@@ -923,6 +2988,103 @@ impl App {
         self.paint_all();
     }
 
+    /// Open a Quick Settings page in the panel's place and read its data.
+    fn open_qpage(&mut self, p: QPage) {
+        m_reset_qpage(&mut self.m);
+        self.m.qpage = p;
+        self.m.qpage_t0 = Some(std::time::Instant::now());
+        start_anim();
+        self.q_age = 0;
+        let _ = self.q_tx.send(QJob::Load(p, false));
+        self.paint_panel();
+    }
+
+    /// Run a change for row `key` of the open page on the quick worker (the row shows "Working…").
+    fn q_act(&mut self, key: &str, f: impl FnOnce() -> Result<String, String> + Send + 'static) {
+        self.m.qbusy = Some(key.to_string());
+        self.m.qmsg = None;
+        let _ = self.q_tx.send(QJob::Act(self.m.qpage, key.to_string(), Box::new(f)));
+        self.paint_panel();
+    }
+
+    /// Connect to the open Wi-Fi row (Connect button or Enter in its key field).
+    fn wifi_connect_open(&mut self) {
+        let rows = crate::qpages::wifi_rows(&self.m);
+        let Some(key) = self.m.qopen.clone() else { return };
+        let auto = self.m.qauto;
+        let pass = self.m.qpass.clone();
+        let (ssid, pw, hidden) = if key == crate::qpages::HIDDEN {
+            if self.m.qssid.trim().is_empty() {
+                self.m.qmsg = Some((key, "Type the network name".into(), true));
+                self.paint_panel();
+                return;
+            }
+            (self.m.qssid.trim().to_string(), (!pass.is_empty()).then_some(pass), true)
+        } else {
+            let Some(n) = rows.iter().find(|n| n.ssid == key) else { return };
+            let need = crate::qpages::wifi_needs_key(&self.m, n);
+            if need && pass.is_empty() {
+                self.m.qmsg = Some((key, "Enter the network security key".into(), true));
+                self.m.edit = Some((EditField::WifiPass, String::new()));
+                self.paint_panel();
+                return;
+            }
+            (n.ssid.clone(), if need || !pass.is_empty() { Some(pass) } else { None }, false)
+        };
+        self.q_act(&key, move || rtbcore::wlan::connect(&ssid, pw.as_deref(), auto, hidden, Mode::Apply).map(|_| String::new()));
+    }
+
+    /// The app window in front (not ours): what the language list and the mark follow.
+    fn app_front(&self) -> isize {
+        let fg = unsafe { GetForegroundWindow() };
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(fg, Some(&mut pid)) };
+        if pid == std::process::id() { self.m.fg } else { fg.0 as isize }
+    }
+
+    /// The language mark of the app in front, at once (Alt+Shift, Win+Space, a click in the list, a new app in
+    /// front). Only a changed mark repaints.
+    fn refresh_lang(&mut self) {
+        // one of our pages has the keyboard (Start, search): a switch changes this thread's language, so that is
+        // the one to show (Sajjad 2026-11-28: the mark stayed old while a page was open)
+        let fg = unsafe { GetForegroundWindow() };
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(fg, Some(&mut pid)) };
+        let ours = pid == std::process::id() && self.panel.is_some();
+        let front = self.app_front();
+        if front == 0 && !ours {
+            return;
+        }
+        let tid = if ours { 0 } else { unsafe { GetWindowThreadProcessId(HWND(front as *mut _), None) } };
+        let hkl = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayout(tid) };
+        self.m.kb_hkl = hkl.0 as isize;
+        let mark = settings::lang_mark((hkl.0 as usize & 0xFFFF) as u16);
+        if mark != self.m.status.kb_mark {
+            self.set_mark(mark, hkl.0 as isize);
+        }
+    }
+
+    /// Show a new language mark with its slide (180 ms).
+    fn set_mark(&mut self, mark: String, hkl: isize) {
+        self.m.kb_hkl = hkl;
+        if mark == self.m.status.kb_mark {
+            return;
+        }
+        let old = std::mem::replace(&mut self.m.status.kb_mark, mark);
+        self.m.kb_anim = Some((old, std::time::Instant::now()));
+        // the status island is folded away: the new language shows in a small island for a moment
+        if self.m.cfg.status_fold && self.bars.iter().any(|b| b.fold.1 < 1.0) {
+            self.m.lang_pop = Some(std::time::Instant::now());
+            for b in &mut self.bars {
+                b.moving = true;
+            }
+        }
+        start_anim();
+        for i in 0..self.bars.len() {
+            self.paint_bar(i);
+        }
+    }
+
     /// Show every window hidden by workspaces (quit).
     fn show_all_workspaces(&mut self) {
         for hw in self.m.ws.hidden() {
@@ -937,29 +3099,70 @@ impl App {
     fn set_option(&mut self, o: u8, v: u8) {
         let c = &mut self.m.cfg;
         let mut rebuild = false;
+        // the page changes height (rows shown or hidden): a new window of the new size
+        let mut rebuild_page = false;
+        // leaving workspaces: every window they hid comes back first
+        let mut leave_ws = false;
         match o {
             0 => c.theme = [ThemeMode::Auto, ThemeMode::Dark, ThemeMode::Light][v.min(2) as usize].clone(),
             1 => c.accent = if v == 0 { None } else { ACCENTS.get(v as usize - 1).copied() },
             2 => c.meter = !c.meter,
             3 => c.meter_gpu = !c.meter_gpu,
+            20 => c.meter_cpu = !c.meter_cpu,
+            21 => c.meter_ram = !c.meter_ram,
             4 => c.launcher_center = v == 0,
             5 => {
                 c.status_top = v == 1;
                 rebuild = true;
             }
-            6 => {
-                c.blur = !c.blur;
+            12 => {
+                let to = v.min(2);
+                if c.left == 0 && to != 0 {
+                    leave_ws = true;
+                }
+                c.left = to;
                 rebuild = true;
+            }
+            13 => {
+                c.status_fold = !c.status_fold;
+                rebuild = true;
+            }
+            14 => {
+                c.magnify = !c.magnify;
+                rebuild = true;
+            }
+            7 => {
+                let on = !rtbcore::aiwall::enabled();
+                let _ = rtbcore::aiwall::set_enabled(on);
+                self.m.ai_on = on;
+                rebuild_page = true;
+            }
+            8 => {
+                // the on/off switch: the bar quits (off) or starts (on, from the Settings-only window)
+                switch_bar(self.m.standalone);
+                return;
+            }
+            9 => {
+                let _ = rtbcore::aiwall::set_gemini(v == 1);
+                self.m.ai_gemini = v == 1;
+                self.m.edit = None;
+                rebuild_page = true;
             }
             _ => {}
         }
         c.save();
+        if leave_ws {
+            self.show_all_workspaces();
+            self.m.ws.merge_all();
+        }
         // icons are drawn per theme only once: a new theme or glass keeps them; a rebuild makes new windows
-        if rebuild {
+        if rebuild || rebuild_page {
             let bar = self.panel.as_ref().map(|p| p.bar).unwrap_or(0);
-            self.close_panel();
-            self.build_bars();
-            self.paint_all();
+            if rebuild {
+                // open_panel below replaces the page without closing it (closing ends a Settings-only run)
+                self.build_bars();
+                self.paint_all();
+            }
             self.open_panel(PanelKind::Settings, bar);
         } else {
             self.paint_all();
@@ -969,27 +3172,294 @@ impl App {
     /// Motion frame: hover plates gliding, panels opening.
     fn anim_frame(&mut self) -> bool {
         let mut moving = false;
+        if let Some((_, t0)) = &self.m.kb_anim {
+            let running = t0.elapsed().as_secs_f32() < 0.2;
+            if !running {
+                self.m.kb_anim = None;
+            }
+            for i in 0..self.bars.len() {
+                self.paint_bar(i);
+            }
+            moving |= running;
+        }
+        if self.look_dirty {
+            self.look_dirty = false;
+            self.paint_all();
+        }
+        if self.m.fxb.running() {
+            for i in 0..self.bars.len() {
+                self.paint_bar(i);
+            }
+            moving = true;
+        }
         for i in 0..self.bars.len() {
             if self.bars[i].glide.is_some() {
                 self.paint_bar(i);
                 moving |= self.bars[i].glide.is_some();
             }
+            if self.bars[i].moving {
+                let b = &self.bars[i];
+                let (a, bb, c) = LANG_POP_S;
+                let pop = self.m.lang_pop.is_some_and(|t| t.elapsed().as_secs_f32() < a + bb + c);
+                let running = ease_val(&b.mag, MAG_S).1 || ease_val(&b.fold, FOLD_S).1 || pop;
+                self.paint_bar(i);
+                self.bars[i].moving = running;
+                moving |= running;
+            }
         }
-        if self.panel.as_ref().is_some_and(|p| p.born.elapsed().as_secs_f32() < 0.2) {
+        // a closing page: one more frame, or gone
+        if let Some(c) = self.closing.take() {
+            if c.out.is_some_and(|t| t.elapsed().as_secs_f32() >= CLOSE_S) {
+                destroy_panel(c);
+            } else {
+                // painted through the same path as the open page (swapped in for one frame)
+                let cur = self.panel.replace(c);
+                self.paint_panel();
+                let c = std::mem::replace(&mut self.panel, cur);
+                self.closing = c;
+                moving = true;
+            }
+        }
+        // a page: opening (rise and fade), the Start page's views sliding, the plate gliding, the list scrolling
+        let Some(p) = self.panel.as_ref() else { return moving };
+        let opening = p.born.elapsed().as_secs_f32() < 0.2 || (p.kind == PanelKind::Quick && self.m.qpage_t0.is_some_and(|t| t.elapsed().as_secs_f32() < 0.16));
+        let gliding = p.glide.is_some();
+        let sliding = p.kind == PanelKind::Start && self.m.view_t0.is_some_and(|t| t.elapsed().as_secs_f32() < 0.26);
+        let d = self.m.all_target - self.m.all_scroll;
+        let scrolling = d.abs() > 0.5;
+        if scrolling {
+            // ease toward the target: about 120 ms to settle
+            self.m.all_scroll += d * 0.35;
+        } else {
+            self.m.all_scroll = self.m.all_target;
+        }
+        let fx = self.m.fx.running()
+            || self.m.ctx_t0.is_some_and(|t| t.elapsed().as_secs_f32() < 0.17)
+            || self.m.ctx_out.as_ref().is_some_and(|(_, t)| t.elapsed().as_secs_f32() < 0.13);
+        if self.m.sdrag.as_ref().is_some_and(|d| d.moved) {
+            // a carried tile: resting on another one forms a folder or takes its place, with no pointer move
+            self.sdrag_tick();
+            moving = true;
+        }
+        if opening || gliding || sliding || scrolling || fx || self.m.sdrag.as_ref().is_some_and(|d| d.moved) {
             self.paint_panel();
             moving = true;
+        } else if self.m.view_t0.is_some() {
+            // the last frame of a slide
+            self.m.view_t0 = None;
+            self.paint_panel();
         }
         moving
     }
 
+    /// No carried Start tile and no mark on the bar (a page that closes mid-drag keeps the order so far).
+    fn drop_drag_state(&mut self) {
+        if self.m.sdrag.take().is_some_and(|d| d.moved) {
+            self.m.cfg.save();
+        }
+        if self.m.dock_drop.take().is_some() {
+            for i in 0..self.bars.len() {
+                self.paint_bar(i);
+            }
+        }
+    }
+
+    /// A press on a Start tile may become a drag (it starts once the pointer moves a few pixels).
+    fn start_carry(&mut self, hit: Hit, x: f32, y: f32) {
+        if self.kind() != Some(PanelKind::Start) || self.m.renaming.is_some() {
+            return;
+        }
+        let Some(r) = self.panel.as_ref().and_then(|p| p.hits.iter().find(|(_, h)| *h == hit).map(|(r, _)| *r)) else { return };
+        let (id, name, folder) = match (hit, self.m.start_view) {
+            (Hit::StartApp(i), StartView::Home) => match start_pins(&self.m).get(i) {
+                Some((id, name)) => (id.clone(), name.clone(), None),
+                None => return,
+            },
+            (Hit::FolderApp(i), StartView::Folder(pin)) => {
+                let Some(fname) = start_pins(&self.m).get(pin).and_then(|p| p.0.strip_prefix(FOLDER).map(String::from)) else { return };
+                let Some(aid) = self.m.cfg.folder_apps(&fname).get(i).cloned() else { return };
+                let name = self.m.apps.iter().find(|a| a.id == aid).map(|a| a.name.clone()).unwrap_or_default();
+                (aid, name, Some(fname))
+            }
+            _ => return,
+        };
+        self.m.sdrag = Some(SDrag { id, name, folder, x0: x, y0: y, x, y, grab: (x - r.x, y - r.y), size: (r.w, r.h), moved: false, over: None, out: false, bar_at: None });
+    }
+
+    /// Where the carried Start tile is now: over the bar (pin there), out of its folder, resting on a tile's middle
+    /// (a folder forms on drop) or edge (it takes that place after a moment).
+    fn sdrag_tick(&mut self) {
+        let Some(mut d) = self.m.sdrag.clone() else { return };
+        let Some(p) = self.panel.as_ref() else { return };
+        let bar = p.bar;
+        let page_hits = p.hits.clone();
+        let page_origin = p.origin;
+        let page_rect = p.rect;
+        let Some(b) = self.bars.get(bar) else { return };
+        let s = b.mon.scale();
+        let (isl, origin, lay_hits, dock) = (b.lay.apps_isl, b.origin, b.lay.hits.clone(), b.dock.clone());
+        // 1. over the bar's apps: a mark shows the pinned place it takes (page and bar share the screen)
+        let (sx, sy) = (d.x + (page_origin.0 - origin.0) as f32, d.y + (page_origin.1 - origin.1) as f32);
+        let on_bar = d.folder.is_none() && !d.id.starts_with(FOLDER) && isl.inset(-4.0 * s, -14.0 * s).has(sx, sy);
+        let mut bar_mark = None;
+        if on_bar {
+            let pinned: Vec<R> = lay_hits.iter().filter_map(|(r, h)| match h {
+                Hit::Dock(i) if dock.get(*i).is_some_and(|x| x.pinned && x.app_id.as_deref() != Some(d.id.as_str())) => Some(*r),
+                _ => None,
+            }).collect();
+            let at = pinned.iter().filter(|r| r.cx() < sx).count();
+            let x = match (pinned.get(at), pinned.last()) {
+                (Some(r), _) => r.x,
+                (None, Some(r)) => r.r(),
+                (None, None) => lay_hits.iter().find(|(_, h)| *h == Hit::Search).map(|(r, _)| r.r() + 6.5 * s).unwrap_or(isl.x + 8.0 * s),
+            };
+            d.bar_at = Some(at);
+            bar_mark = Some(x);
+        } else {
+            d.bar_at = None;
+        }
+        if self.m.dock_drop != bar_mark {
+            self.m.dock_drop = bar_mark;
+            self.paint_bar(bar);
+        }
+        // 2. the tile under the pointer
+        let tiles: Vec<(R, usize)> = page_hits.iter().filter_map(|(r, h)| match (h, &d.folder) {
+            (Hit::StartApp(k), None) => Some((*r, *k)),
+            (Hit::FolderApp(k), Some(_)) => Some((*r, *k)),
+            _ => None,
+        }).collect();
+        let ids: Vec<String> = match &d.folder {
+            None => start_pins(&self.m).into_iter().map(|p| p.0).collect(),
+            Some(f) => self.m.cfg.folder_apps(f),
+        };
+        if let Some(_f) = &d.folder {
+            // out of the folder's grid (with some room): dropped there, it leaves the folder
+            let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+            for (r, _) in &tiles {
+                x0 = x0.min(r.x);
+                y0 = y0.min(r.y);
+                x1 = x1.max(r.r());
+                y1 = y1.max(r.b());
+            }
+            // up over the folder's name and Back, or off the page: out (empty places in the grid stay in)
+            let page = page_rect.inset(16.0 * s, 16.0 * s);
+            d.out = !tiles.is_empty() && (d.y < y0 - 6.0 * s || !page.has(d.x, d.y));
+            let _ = (x0, x1, y1);
+        }
+        let under = tiles.iter().find(|(r, _)| r.has(d.x, d.y)).and_then(|(r, k)| ids.get(*k).map(|id| (*r, id.clone())));
+        match under {
+            Some((r, id)) if id != d.id && !on_bar => {
+                let middle = r.inset(r.w * 0.27, r.h * 0.27).has(d.x, d.y);
+                if !d.over.as_ref().is_some_and(|(o, _, mid)| *o == id && *mid == middle) {
+                    d.over = Some((id.clone(), std::time::Instant::now(), middle));
+                }
+                // a folder never goes into another folder, and inside a folder there is no folder to form
+                let can_merge = d.folder.is_none() && !d.id.starts_with(FOLDER);
+                let rested = d.over.as_ref().map(|(_, t, _)| t.elapsed().as_secs_f32()).unwrap_or(0.0);
+                if (!middle || !can_merge) && rested >= 0.12 {
+                    // take its place
+                    let list: &mut Vec<String> = match &d.folder {
+                        None => self.m.cfg.start_pins.get_or_insert_with(Vec::new),
+                        Some(f) => match self.m.cfg.start_folders.iter_mut().find(|x| &x.0 == f) {
+                            Some(x) => &mut x.1,
+                            None => return,
+                        },
+                    };
+                    if let (Some(from), Some(to)) = (list.iter().position(|x| *x == d.id), list.iter().position(|x| *x == id)) {
+                        let v = list.remove(from);
+                        list.insert(to, v);
+                    }
+                    d.over = None;
+                }
+            }
+            _ => d.over = None,
+        }
+        self.m.sdrag = Some(d);
+    }
+
+    /// A carried Start tile let go: pinned to the bar, a folder made (or joined), out of its folder, or just its new
+    /// place (already taken while carried).
+    fn drop_carried(&mut self, d: SDrag) {
+        let bar = self.panel.as_ref().map(|p| p.bar).unwrap_or(0);
+        if let Some(at) = d.bar_at {
+            // the pinned app at that place on the bar: the new one goes before it
+            let before = self.bars.get(bar).and_then(|b| b.dock.iter().filter(|x| x.pinned && x.app_id.as_deref() != Some(d.id.as_str())).nth(at)).and_then(|x| x.app_id.clone());
+            let pins = &mut self.m.cfg.pins;
+            pins.retain(|p| *p != d.id);
+            match before.and_then(|b| pins.iter().position(|p| *p == b)) {
+                Some(i) => pins.insert(i, d.id.clone()),
+                None => pins.push(d.id.clone()),
+            }
+            self.m.cfg.pins_set = true;
+        } else if let Some(target) = d.merge_on().map(String::from) {
+            match target.strip_prefix(FOLDER) {
+                Some(name) => self.m.cfg.add_to_folder(&d.id, name),
+                None => {
+                    let name = self.m.cfg.new_folder(&target);
+                    self.m.cfg.add_to_folder(&d.id, &name);
+                }
+            }
+        } else if let (true, Some(f)) = (d.out, &d.folder) {
+            self.m.cfg.remove_from_folder(&d.id, f);
+            // the folder may be gone (it held only this app): back home
+            if !self.m.cfg.start_folders.iter().any(|x| &x.0 == f) {
+                self.m.start_view = StartView::Home;
+                self.m.view_t0 = Some(std::time::Instant::now());
+            }
+        }
+        self.m.cfg.save();
+        self.m.dock_drop = None;
+        start_anim();
+        self.paint_all();
+        self.paint_panel();
+    }
+
     fn slider_to(&mut self, i: usize, x: f32) {
         let Some(p) = self.panel.as_ref() else { return };
+        // the settings page: colour strength (0) and transparency (1), live while dragging; saved on release
+        if p.kind == PanelKind::Settings {
+            let Some(tr) = p.sliders.get(i).copied().filter(|r| r.w > 0.0) else { return };
+            let v = (((x - tr.x) / tr.w).clamp(0.0, 1.0) * 100.0).round() as u8;
+            if i == 0 {
+                self.m.cfg.strength = v;
+            } else {
+                // 0 % is solid: no blur behind any window (and back on above 0)
+                self.m.cfg.transp = v;
+                self.blur_changed();
+            }
+            if self.panel.as_ref().is_some_and(|p| p.drag.is_none()) {
+                self.m.cfg.save();
+                self.paint_all();
+            } else {
+                // dragging: the motion timer repaints (one frame per tick, not one per mouse move)
+                self.look_dirty = true;
+                start_anim();
+            }
+            return;
+        }
+        if self.m.qpage == QPage::Sound {
+            let Some(tr) = p.sliders.get(i).copied() else { return };
+            let v = (((x - tr.x) / tr.w).clamp(0.0, 1.0) * 100.0).round() as u32;
+            if i == 0 {
+                self.m.status.volume = v;
+                let _ = audio::set_volume(v, Mode::Apply);
+            } else if let Some(ss) = self.m.qdata.sessions.get_mut(i - 1) {
+                ss.volume = v;
+                let _ = self.q_tx.send(QJob::Mix(ss.pid, v, ss.muted));
+            }
+            self.paint_panel();
+            return;
+        }
         let idx = if self.m.status.brightness.is_some() { i } else { 0 };
         let Some(tr) = p.sliders.get(idx) else { return };
         let v = (((x - tr.x) / tr.w).clamp(0.0, 1.0) * 100.0).round() as u32;
         if i == 0 && self.m.status.brightness.is_some() {
             self.m.status.brightness = Some(v);
-            let _ = settings::set_brightness(v, Mode::Apply);
+            let dragging = self.panel.as_ref().is_some_and(|p| p.drag.is_some());
+            if !dragging || self.bright_at.is_none_or(|t| t.elapsed().as_millis() >= 120) {
+                self.bright_at = Some(std::time::Instant::now());
+                let _ = settings::set_brightness(v, Mode::Apply);
+            }
         } else {
             self.m.status.volume = v;
             let _ = audio::set_volume(v, Mode::Apply);
@@ -999,28 +3469,42 @@ impl App {
 }
 
 fn draw_tray(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, anchor: R, s: f32) -> (R, Vec<(R, Hit)>, Vec<R>) {
+    // compact like Windows' own (Sajjad 2026-11-28: it was too big), icons at their own pixel size (sharp)
     let n = m.tray.len().max(1);
     let cols = n.min(6);
     let rows = n.div_ceil(6);
-    let cell = 40.0 * s;
-    let pad = 10.0 * s;
+    let cell = (34.0 * s).round();
+    let pad = (6.0 * s).round();
     let (pw, ph) = (cols as f32 * cell + pad * 2.0, rows as f32 * cell + pad * 2.0);
-    let panel = R::new((anchor.cx() - pw / 2.0).max(8.0 * s), anchor.y - 10.0 * s - ph, pw, ph);
+    // above its button, or below it when the status area is at the top of the screen
+    let py = if anchor.y < 200.0 * s { anchor.b() + 10.0 * s } else { anchor.y - 10.0 * s - ph };
+    let panel = R::new((anchor.cx() - pw / 2.0).max(8.0 * s), py, pw, ph);
+    let panel = panel.snap();
     glass(cv, t, panel, 14.0 * s, s, None, true, m.cfg.blur);
     let mut hits = vec![];
     let tray = m.tray.clone();
+    // the small-icon size Windows uses at this scale, drawn 1:1 on whole pixels (a scaled or half-pixel bitmap blurs)
+    let isz = (16.0 * s).round();
     for (i, ic) in tray.iter().enumerate() {
         let r = R::new(panel.x + pad + (i % 6) as f32 * cell, panel.y + pad + (i / 6) as f32 * cell, cell, cell);
+        let hit = Hit::Dock(i);
+        let hk = m.fx.get(&format!("tray:{i}"), if m.hover == Some(hit) { 1.0 } else { 0.0 }, 0.12);
+        let pk = m.fx.get(&format!("trayp:{i}"), if m.pressed == Some(hit) { 1.0 } else { 0.0 }, 0.08);
+        if hk > 0.001 {
+            cv.fill_round(r.inset(2.0 * s, 2.0 * s), 8.0 * s, t.hover.a(t.hover.3 * hk));
+        }
         let key = format!("trayicon:{}:{}", ic.owner, ic.uid);
-        let k = format!("{}|{key}", (20.0 * s) as u32);
+        let k = format!("{}|{key}", isz as u32);
         if !icons.0.contains_key(&k) {
-            let b = icons::hicon_to_image(windows::Win32::UI::WindowsAndMessaging::HICON(ic.icon as *mut _), (20.0 * s) as u32).and_then(|img| cv.make_bitmap(img.w, img.h, &img.px));
+            let b = icons::hicon_to_image(windows::Win32::UI::WindowsAndMessaging::HICON(ic.icon as *mut _), isz as u32).and_then(|img| cv.make_bitmap(img.w, img.h, &img.px));
             icons.0.insert(k.clone(), b);
         }
         if let Some(Some(b)) = icons.0.get(&k) {
-            cv.bitmap(b, R::new(r.cx() - 10.0 * s, r.cy() - 10.0 * s, 20.0 * s, 20.0 * s), 1.0);
+            // a press sinks the icon a little; at rest it sits 1:1
+            let w = if pk > 0.001 { isz * (1.0 - 0.12 * pk) } else { isz };
+            cv.bitmap(b, R::new((r.cx() - w / 2.0).round(), (r.cy() - w / 2.0).round(), w, w), 1.0);
         }
-        hits.push((r, Hit::Dock(i)));
+        hits.push((r, hit));
     }
     if tray.is_empty() {
         cv.text("—", panel, 12.0 * s, 400, Align::Center, t.text3);
@@ -1038,14 +3522,160 @@ fn switch_to_english() {
     }
 }
 
+/// The clipboard's text (empty when there is none).
+fn clipboard_text() -> String {
+    use windows::Win32::System::DataExchange::*;
+    use windows::Win32::System::Memory::*;
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            return String::new();
+        }
+        let mut out = String::new();
+        // CF_UNICODETEXT = 13
+        if let Ok(h) = GetClipboardData(13) {
+            let g = windows::Win32::Foundation::HGLOBAL(h.0);
+            let p = GlobalLock(g) as *const u16;
+            if !p.is_null() {
+                let mut n = 0;
+                while *p.add(n) != 0 && n < 4096 {
+                    n += 1;
+                }
+                out = String::from_utf16_lossy(std::slice::from_raw_parts(p, n));
+                let _ = GlobalUnlock(g);
+            }
+        }
+        let _ = CloseClipboard();
+        out
+    }
+}
+
+/// Show a file or program in File Explorer, selected.
+fn reveal(path: &str) {
+    if path.is_empty() {
+        return;
+    }
+    let args = util::wide(&format!("/select,\"{path}\""));
+    unsafe {
+        windows::Win32::UI::Shell::ShellExecuteW(None, windows::core::w!("open"), windows::core::w!("explorer.exe"), PCWSTR(args.as_ptr()), PCWSTR::null(), SW_SHOWNORMAL);
+    }
+}
+
+/// Search the web in the default browser (only when the user asks: Alt+Enter, or the row shown when nothing
+/// local is found).
+fn web_search(q: &str) {
+    let q = q.trim();
+    if q.is_empty() {
+        return;
+    }
+    let mut enc = String::new();
+    for b in q.as_bytes() {
+        match *b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => enc.push(*b as char),
+            b' ' => enc.push('+'),
+            x => enc.push_str(&format!("%{x:02X}")),
+        }
+    }
+    shell_open(&format!("https://www.google.com/search?q={enc}"));
+}
+
+/// The power menu: Lock and Sleep at once; Restart and Shut down ask once more. (Sign out is in the account menu.)
+pub fn power_rows() -> Vec<(String, u32, CtxAct)> {
+    vec![
+        ("Lock".to_string(), g::LOCK, CtxAct::Power("lock")),
+        ("Sleep".to_string(), g::SLEEP, CtxAct::Power("sleep")),
+        (String::new(), 0, CtxAct::Separator),
+        ("Restart".to_string(), g::RESTART, CtxAct::Power("restart")),
+        ("Shut down".to_string(), g::POWER, CtxAct::Power("shutdown")),
+    ]
+}
+
+/// Back to the Quick Settings tiles.
+fn m_reset_qpage(m: &mut Model) {
+    m.qpage = QPage::None;
+    m.qscroll = 0.0;
+    let project = m.qdata.project.take();
+    m.qdata = QData { project, ..Default::default() };
+    m.qopen = None;
+    m.qbusy = None;
+    m.qmsg = None;
+    m.qpass.clear();
+    m.qssid.clear();
+    if matches!(m.edit, Some((EditField::WifiPass | EditField::WifiSsid, _))) {
+        m.edit = None;
+    }
+}
+
+/// Win+D, as the Windows taskbar's "Show desktop" does.
+fn show_desktop() {
+    use windows::Win32::UI::Input::KeyboardAndMouse::*;
+    let key = |vk: VIRTUAL_KEY, up: bool| INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) }, ..Default::default() } } };
+    let seq = [key(VK_LWIN, false), key(VK_D, false), key(VK_D, true), key(VK_LWIN, true)];
+    unsafe {
+        SendInput(&seq, size_of::<INPUT>() as i32);
+    }
+}
+
 fn shell_open(target: &str) {
     if target.is_empty() {
         return;
     }
-    let w = util::wide(target);
-    unsafe {
-        windows::Win32::UI::Shell::ShellExecuteW(None, windows::core::w!("open"), PCWSTR(w.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+    shell_bg("open", util::wide(target));
+}
+
+/// End task, like Windows: end each process that owns these windows. A Store app's window is found by its own
+/// process (its frame belongs to ApplicationFrameHost, which every Store app shares). A plain close instead for:
+/// Windows' own shell processes, this bar, a process that also has windows of another app (a browser behind a
+/// web app), and a process we may not end (an admin app).
+fn end_task(wins: &[isize], all: &[rtbcore::winlist::WinInfo]) {
+    use windows::Win32::System::Threading::{GetCurrentProcessId, OpenProcess, PROCESS_TERMINATE, TerminateProcess};
+    const SHELL: [&str; 11] = ["explorer.exe", "applicationframehost.exe", "dwm.exe", "svchost.exe", "sihost.exe", "csrss.exe", "winlogon.exe", "shellexperiencehost.exe", "startmenuexperiencehost.exe", "searchhost.exe", "textinputhost.exe"];
+    let mut done: Vec<u32> = vec![];
+    for &hw in wins {
+        let hwnd = HWND(hw as *mut _);
+        let pid = match all.iter().find(|w| w.hwnd == hw).map(|w| w.pid).filter(|p| *p != 0) {
+            Some(p) => p,
+            None => {
+                let mut pid = 0u32;
+                unsafe {
+                    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                }
+                pid
+            }
+        };
+        if pid != 0 && done.contains(&pid) {
+            continue;
+        }
+        let exe = util::process_path(pid).to_lowercase();
+        let name = exe.rsplit('\\').next().unwrap_or("").to_string();
+        let shared = all.iter().any(|w| w.pid == pid && !wins.contains(&w.hwnd));
+        let ended = pid != 0
+            && pid != unsafe { GetCurrentProcessId() }
+            && !SHELL.contains(&name.as_str())
+            && !shared
+            && unsafe { OpenProcess(PROCESS_TERMINATE, false, pid) }.is_ok_and(|h| unsafe {
+                let ok = TerminateProcess(h, 1).is_ok();
+                let _ = CloseHandle(h);
+                ok
+            });
+        if ended {
+            done.push(pid);
+        } else {
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+        }
     }
+}
+
+/// ShellExecute on a worker thread: a UAC prompt ("runas") or a slow handler waits there, not in the bar.
+fn shell_bg(verb: &'static str, target: Vec<u16>) {
+    std::thread::spawn(move || {
+        let _c = util::Com::init();
+        let v = util::wide(verb);
+        unsafe {
+            windows::Win32::UI::Shell::ShellExecuteW(None, PCWSTR(v.as_ptr()), PCWSTR(target.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+        }
+    });
 }
 
 fn copy_text(s: &str) {
@@ -1096,18 +3726,131 @@ fn lparam_xy(lp: LPARAM) -> (f32, f32) {
     ((lp.0 & 0xFFFF) as i16 as f32, ((lp.0 >> 16) & 0xFFFF) as i16 as f32)
 }
 
+/// The magnifier window never takes the pointer: it goes to the island under it.
+unsafe extern "system" fn mag_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if m == WM_NCHITTEST {
+        return LRESULT(-1); // HTTRANSPARENT
+    }
+    unsafe { DefWindowProcW(h, m, wp, lp) }
+}
+
 unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let handled = match m {
+        // a pinned app can be dragged to a new place (like Windows)
+        WM_LBUTTONDOWN => with_app(|a| {
+            let (x, y) = lparam_xy(lp);
+            let Some((i, ox, oy)) = a.bar_of(h) else { return };
+            if let Some(Hit::Dock(d)) = a.bars[i].lay.hit(x + ox, y + oy) {
+                if let Some(id) = a.bars[i].dock.get(d).filter(|x| x.pinned).and_then(|x| x.app_id.clone()) {
+                    a.drag_pin = Some((i, id, x + ox, false));
+                    unsafe {
+                        SetCapture(h);
+                    }
+                }
+            }
+        })
+        .is_some(),
+        WM_CAPTURECHANGED => with_app(|a| {
+            if let Some((_, _, _, moved)) = a.drag_pin.take() {
+                a.m.ddrag = None;
+                if moved {
+                    a.m.cfg.save();
+                    a.paint_all();
+                }
+            }
+        })
+        .is_some(),
+        WM_MOUSEMOVE if with_app(|a| a.drag_pin.is_some()).unwrap_or(false) => with_app(|a| {
+            let (x, y) = lparam_xy(lp);
+            let Some((i, ox, oy)) = a.bar_of(h) else { return };
+            let (x, y) = (x + ox, y + oy);
+            let Some((bi, id, x0, moved)) = a.drag_pin.clone() else { return };
+            if bi != i {
+                return;
+            }
+            if !moved && (x - x0).abs() < 8.0 && (y - (a.bars[i].lay.apps_isl.cy())).abs() < 16.0 * a.bars[i].mon.scale() {
+                return;
+            }
+            a.drag_pin = Some((bi, id.clone(), x0, true));
+            if !moved {
+                a.close_panel();
+            }
+            a.bars[i].preview_wait = None;
+            // carried along the bar; well above it, dropping unpins (Sajjad 2026-11-28: drag in, out, around)
+            let s = a.bars[i].mon.scale();
+            let off = y < a.bars[i].lay.apps_isl.y - 36.0 * s;
+            a.m.ddrag = Some((id.clone(), x, off));
+            // the magnifier steps aside while an icon is carried
+            {
+                let b = &mut a.bars[i];
+                if b.mag.1 > 0.0 {
+                    b.mag = (ease_val(&b.mag, MAG_S).0, 0.0, std::time::Instant::now());
+                    b.moving = true;
+                }
+            }
+            start_anim();
+            if off {
+                a.paint_bar(i);
+                return;
+            }
+            // the pinned tile under the pointer gives the new place
+            let lay_hits = a.bars[i].lay.hits.clone();
+            let over = lay_hits.iter().find(|(r, h)| matches!(h, Hit::Dock(_)) && x >= r.x && x < r.r() && y >= r.y - 20.0 && y < r.b() + 20.0).and_then(|(_, h)| if let Hit::Dock(k) = h { Some(*k) } else { None });
+            if let Some(target) = over.and_then(|k| a.bars[i].dock.get(k)).filter(|x| x.pinned).and_then(|x| x.app_id.clone()) {
+                let pins = &mut a.m.cfg.pins;
+                if let (Some(from), Some(to)) = (pins.iter().position(|p| *p == id), pins.iter().position(|p| *p == target)) {
+                    if from != to {
+                        let v = pins.remove(from);
+                        pins.insert(to, v);
+                    }
+                }
+            }
+            a.paint_bar(i);
+        })
+        .is_some(),
         WM_MOUSEMOVE => with_app(|a| {
             let (x, y) = lparam_xy(lp);
             if let Some((i, ox, oy)) = a.bar_of(h) {
                 let (x, y) = (x + ox, y + oy);
                 let hit = a.bars[i].lay.hit(x, y);
+                let mut repaint = false;
+                let now = std::time::Instant::now();
+                if a.m.cfg.magnify {
+                    let b = &mut a.bars[i];
+                    let over = b.lay.apps_isl.has(x, y);
+                    if over {
+                        b.mag_x = x;
+                        if b.mag.1 < 1.0 {
+                            b.mag = (ease_val(&b.mag, MAG_S).0, 1.0, now);
+                            b.moving = true;
+                            start_anim();
+                        }
+                        repaint = true;
+                    } else if b.mag.1 > 0.0 {
+                        b.mag = (ease_val(&b.mag, MAG_S).0, 0.0, now);
+                        b.moving = true;
+                        start_anim();
+                    }
+                }
+                if a.m.cfg.status_fold && a.bars[i].lay.status_isl.has(x, y) && a.bars[i].fold.1 < 1.0 {
+                    let b = &mut a.bars[i];
+                    b.fold = (ease_val(&b.fold, FOLD_S).0, 1.0, now);
+                    b.moving = true;
+                    start_anim();
+                    let main = HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _);
+                    unsafe {
+                        SetTimer(Some(main), T_FOLD, 400, None);
+                    }
+                }
+                if repaint && hit == a.bars[i].hover {
+                    a.bars[i].moving = true;
+                    start_anim();
+                }
                 if hit != a.bars[i].hover {
                     let old = a.bars[i].hover;
                     let rect_of = |b: &Bar, h: Option<Hit>| h.and_then(|h| b.lay.hits.iter().find(|(_, x)| *x == h).map(|(r, _)| *r));
-                    // the plate glides from one app tile to the next
-                    if let (Some(Hit::Dock(_)), Some(Hit::Dock(_))) = (old, hit) {
+                    // the plate glides from one app tile to the next (the magnifier moves the tiles itself)
+                    if let (Some(Hit::Dock(_)), Some(Hit::Dock(_)), false) = (old, hit, a.m.cfg.magnify) {
                         let from = a.m.hover_glide.or_else(|| rect_of(&a.bars[i], old));
                         if let (Some(f), Some(t)) = (from, rect_of(&a.bars[i], hit)) {
                             a.bars[i].glide = Some((f, t, std::time::Instant::now()));
@@ -1116,6 +3859,26 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                     }
                     a.bars[i].hover = hit;
                     a.paint_bar(i);
+                    // tooltips: after 600 ms of rest; at once while one is showing (like Windows)
+                    let tip_open = matches!(a.kind(), Some(PanelKind::Tip(_)));
+                    let tippable = hit.is_some_and(|hh| tip_text(&a.m, hh, &a.bars[i].dock).is_some());
+                    a.tip_wait = None;
+                    let main = HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _);
+                    unsafe {
+                        let _ = KillTimer(Some(main), T_TIP);
+                    }
+                    if tip_open {
+                        if let (true, Some(hh)) = (tippable, hit) {
+                            a.open_panel(PanelKind::Tip(hh), i);
+                        } else {
+                            a.close_panel();
+                        }
+                    } else if tippable && a.panel.is_none() {
+                        a.tip_wait = hit.map(|hh| (i, hh));
+                        unsafe {
+                            SetTimer(Some(main), T_TIP, 600, None);
+                        }
+                    }
                     // window previews: after 350 ms on an app with windows; at once while a preview is open
                     match hit {
                         Some(Hit::Dock(d)) if a.bars[i].dock.get(d).is_some_and(|x| !x.windows.is_empty()) => {
@@ -1141,14 +3904,50 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
         })
         .is_some(),
         WM_MOUSELEAVE => with_app(|a| {
+            a.tip_wait = None;
+            if matches!(a.kind(), Some(PanelKind::Tip(_))) {
+                a.close_panel();
+            }
             if let Some((i, _, _)) = a.bar_of(h) {
+                // the magnifier shrinks back when the pointer leaves the island
+                let b = &mut a.bars[i];
+                if b.mag.1 > 0.0 {
+                    b.mag = (ease_val(&b.mag, MAG_S).0, 0.0, std::time::Instant::now());
+                    b.moving = true;
+                    start_anim();
+                }
+                // the hover plate never stays behind on a tile
                 a.bars[i].hover = None;
+                a.bars[i].glide = None;
+                a.m.hover_glide = None;
                 a.paint_bar(i);
             }
         })
         .is_some(),
         WM_LBUTTONUP | WM_MBUTTONUP => with_app(|a| {
             let (x, y) = lparam_xy(lp);
+            a.tip_wait = None;
+            if matches!(a.kind(), Some(PanelKind::Tip(_))) {
+                a.close_panel();
+            }
+            if m == WM_LBUTTONUP {
+                if let Some((_, _, _, moved)) = a.drag_pin.take() {
+                    let carried = a.m.ddrag.take();
+                    unsafe {
+                        let _ = ReleaseCapture();
+                    }
+                    if moved {
+                        // dropped: the new order is kept (above the bar: unpinned); no click
+                        if let Some((id, _, true)) = carried {
+                            a.m.cfg.pins.retain(|p| *p != id);
+                        }
+                        a.m.cfg.pins_set = true;
+                        a.m.cfg.save();
+                        a.paint_all();
+                        return;
+                    }
+                }
+            }
             let Some((i, ox, oy)) = a.bar_of(h) else { return };
             let Some(hit) = a.bars[i].lay.hit(x + ox, y + oy) else { return };
             let open = a.panel.as_ref().map(|p| (p.kind, p.bar));
@@ -1168,13 +3967,21 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                     }
                 }
                 Hit::Dock(d) => {
-                    if m == WM_MBUTTONUP {
-                        // middle click: a new window
+                    let page_open = a.panel.as_ref().is_some_and(|p| !matches!(p.kind, PanelKind::Preview(_)));
+                    a.close_panel();
+                    let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+                    let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+                    if m == WM_LBUTTONUP && shift && ctrl {
+                        // Ctrl+Shift+click: run as administrator (as Windows does)
+                        a.open_panel(PanelKind::Menu(d), i);
+                        a.menu_act_named(MenuAct::RunAdmin);
+                    } else if m == WM_MBUTTONUP || shift {
+                        // middle click or Shift+click: a new window
                         if let Some(id) = a.bars[i].dock.get(d).and_then(|x| x.app_id.clone()) {
-                            let _ = apps::launch(&id, false);
+                            launch_bg(&id);
                         }
                     } else {
-                        a.activate_item(i, d);
+                        a.activate_item(i, d, page_open);
                     }
                 }
                 Hit::Quick => {
@@ -1192,15 +3999,49 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                     }
                 }
                 Hit::Lang => {
-                    let _ = settings::next_keyboard_language(Mode::Apply);
-                }
-                Hit::Clock => shell_open("ms-actioncenter:"),
-                Hit::Meter => {
-                    if let Some(app) = a.m.apps.iter().find(|x| x.name == "Rust Task Manager").cloned() {
-                        let _ = apps::launch(&app.id, false);
+                    // Sajjad: no list; a click switches the app in front to the next language at once
+                    let front = a.app_front();
+                    let list = settings::keyboard_layouts();
+                    if front != 0 && list.len() > 1 {
+                        let cur = list.iter().position(|(h, _, _)| *h == a.m.kb_hkl).or_else(|| list.iter().position(|(_, l, _)| settings::lang_mark(*l) == a.m.status.kb_mark)).unwrap_or(0);
+                        let (hkl, lang, _) = list[(cur + 1) % list.len()].clone();
+                        let _ = settings::set_keyboard_layout(front, hkl, Mode::Apply);
+                        a.set_mark(settings::lang_mark(lang), hkl);
                     }
                 }
-                Hit::Workspace(w) => a.switch_ws(w),
+                Hit::Clock => {
+                    if open == Some((PanelKind::Calendar, i)) {
+                        a.close_panel();
+                    } else {
+                        a.open_calendar(i);
+                    }
+                }
+                Hit::Meter => {
+                    if let Some(app) = a.m.apps.iter().find(|x| x.name == "Rust Task Manager").cloned() {
+                        launch_bg(&app.id);
+                    }
+                }
+                Hit::Workspace(w) => {
+                    a.close_panel();
+                    a.switch_ws(w);
+                }
+                Hit::Desk(d) => {
+                    // the plate moves at once; Windows follows (Ctrl+Win+arrows on a worker)
+                    a.close_panel();
+                    if d != a.m.vdesk_cur {
+                        a.m.vdesk_cur = d;
+                        a.paint_all();
+                        std::thread::spawn(move || {
+                            let _ = rtbcore::vdesk::switch_to(d, Mode::Apply);
+                        });
+                    }
+                }
+                Hit::DeskAdd => {
+                    a.close_panel();
+                    std::thread::spawn(|| {
+                        let _ = rtbcore::vdesk::create(Mode::Apply);
+                    });
+                }
                 Hit::WsAdd => {
                     let w = a.m.ws.add();
                     a.m.cfg.workspaces = a.m.ws.names();
@@ -1239,19 +4080,115 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             unsafe { PostQuitMessage(0) };
             true
         }
+        WM_QDATA => with_app(|a| {
+            let Some((p, d, msg)) = a.q_slot.lock().ok().and_then(|mut s| s.take()) else { return };
+            if p == a.m.qpage || p == QPage::Project {
+                if p == a.m.qpage {
+                    a.m.qdata = d;
+                } else {
+                    a.m.qdata.project = d.project;
+                }
+                if let Some((k, text, err)) = msg {
+                    a.m.qbusy = None;
+                    a.m.qmsg = if text.is_empty() { None } else { Some((k, text, err)) };
+                    if !err && a.m.qpage == QPage::Wifi {
+                        a.m.qpass.clear();
+                    }
+                }
+                if a.kind() == Some(PanelKind::Quick) {
+                    a.paint_panel();
+                }
+            }
+        })
+        .is_some(),
+        WM_RTB_SETTINGS => with_app(|a| {
+            let fg = unsafe { GetForegroundWindow() };
+            let mon = monitors::of_window(fg).map(|m| m.handle);
+            let bar = a.bars.iter().position(|b| Some(b.mon.handle) == mon).unwrap_or(0);
+            a.open_panel(PanelKind::Settings, bar);
+        })
+        .is_some(),
         WM_DISPLAYCHANGE | WM_DPICHANGED => with_app(|a| {
             a.close_panel();
             a.build_bars();
             a.paint_all();
         })
         .is_some(),
-        WM_SETTINGCHANGE => with_app(|a| {
-            let st = read_status();
-            a.m.status = st;
-            a.paint_all();
+        // every top-level window gets the broadcast: only the hidden main window acts, and the status (~115 ms)
+        // is read on a worker
+        WM_SETTINGCHANGE if h.0 as isize == MAIN_HWND.load(Ordering::SeqCst) => {
+            // a theme change sends a burst: read the status once, 300 ms after the last one
+            unsafe {
+                SetTimer(Some(h), T_SETTING, 300, None);
+            }
+            true
+        }
+        WM_TIMER if wp.0 == T_SETTING => with_app(|a| {
+            unsafe {
+                let _ = KillTimer(Some(h), T_SETTING);
+            }
+            let _ = &a.setting_due;
+            let slot = a.status_slot.clone();
+            std::thread::spawn(move || {
+                let _c = util::Com::init();
+                let st = read_status();
+                if let Ok(mut s) = slot.lock() {
+                    *s = Some(st);
+                }
+                let h = HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _);
+                unsafe {
+                    let _ = PostMessageW(Some(h), WM_STATUS, WPARAM(0), LPARAM(0));
+                }
+            });
         })
         .is_some(),
         WM_TIMER if wp.0 == T_TICK => with_app(|a| a.tick()).is_some(),
+        WM_TIMER if wp.0 == T_LANG => with_app(|a| a.refresh_lang()).is_some(),
+        WM_TIMER if wp.0 == T_FOLD => with_app(|a| {
+            // fold the status island again once the pointer is away and none of its pages is open
+            let mut pt = POINT::default();
+            unsafe {
+                let _ = GetCursorPos(&mut pt);
+            }
+            let status_page = a.panel.as_ref().map(|p| (p.bar, matches!(p.kind, PanelKind::Quick | PanelKind::Tray | PanelKind::Calendar | PanelKind::BarMenu(BarMenu::Clock | BarMenu::Status | BarMenu::Lang))));
+            let mut open = 0;
+            for i in 0..a.bars.len() {
+                let b = &mut a.bars[i];
+                if b.fold.1 < 1.0 {
+                    continue;
+                }
+                let r = b.lay.status_isl;
+                let inside = r.has((pt.x - b.origin.0) as f32, (pt.y - b.origin.1) as f32);
+                if inside || status_page == Some((i, true)) {
+                    open += 1;
+                } else {
+                    b.fold = (ease_val(&b.fold, FOLD_S).0, 0.0, std::time::Instant::now());
+                    b.moving = true;
+                    start_anim();
+                }
+            }
+            if open == 0 {
+                let main = HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _);
+                unsafe {
+                    let _ = KillTimer(Some(main), T_FOLD);
+                }
+            }
+        })
+        .is_some(),
+        WM_TIMER if wp.0 == T_TIP => with_app(|a| {
+            unsafe {
+                let _ = KillTimer(Some(h), T_TIP);
+            }
+            if let Some((i, hh)) = a.tip_wait.take() {
+                if a.panel.is_none() && a.bars.get(i).is_some_and(|b| b.hover == Some(hh)) {
+                    if hh == Hit::Lang {
+                        a.m.layouts = settings::keyboard_layouts();
+                    }
+                    a.open_panel(PanelKind::Tip(hh), i);
+                }
+            }
+        })
+        .is_some(),
         WM_TIMER if wp.0 == T_ANIM => with_app(|a| {
             if !a.anim_frame() {
                 unsafe {
@@ -1296,7 +4233,7 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                 let _ = GetWindowRect(p.surf.hwnd, &mut wr);
             }
             let on_panel = pt.x >= wr.left && pt.x < wr.right && pt.y >= wr.top && pt.y < wr.bottom;
-            let on_tile = a.bars.iter().any(|b| matches!(b.hover, Some(Hit::Dock(_))));
+            let on_tile = a.bars.iter().any(|b| matches!(b.hover, Some(Hit::Dock(d)) if b.dock.get(d).is_some_and(|x| !x.windows.is_empty())));
             if !on_panel && !on_tile {
                 a.close_panel();
                 unsafe {
@@ -1309,31 +4246,153 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             let (x, y) = lparam_xy(lp);
             let Some((i, ox, oy)) = a.bar_of(h) else { return };
             match a.bars[i].lay.hit(x + ox, y + oy) {
-                Some(Hit::Dock(d)) => a.open_panel(PanelKind::Menu(d), i),
-                Some(Hit::Workspace(w)) => a.open_panel(PanelKind::WsMenu(w), i),
-                _ => {}
+                Some(Hit::Dock(d)) => {
+                    let id = a.bars[i].dock.get(d).and_then(|x| x.app_id.clone()).unwrap_or_default();
+                    a.m.jump = rtbcore::apps::recent_items(&id, 6);
+                    a.open_panel(PanelKind::Menu(d), i);
+                }
+                Some(Hit::Workspace(w) | Hit::Desk(w)) => a.open_panel(PanelKind::WsMenu(w), i),
+                Some(Hit::Clock) => a.open_panel(PanelKind::BarMenu(BarMenu::Clock), i),
+                Some(Hit::Start) => a.open_panel(PanelKind::BarMenu(BarMenu::Start), i),
+                Some(Hit::Quick) => a.open_panel(PanelKind::BarMenu(BarMenu::Status), i),
+                Some(Hit::Lang) => {
+                    a.lang_target = a.app_front();
+                    a.m.layouts = settings::keyboard_layouts();
+                    a.open_panel(PanelKind::BarMenu(BarMenu::Lang), i);
+                }
+                // tray icons forward their own right-click; anything else: the bar's menu
+                Some(Hit::Tray) => {}
+                _ => {
+                    a.menu_at = R::new(x + ox - 1.0, y + oy, 2.0, 2.0);
+                    a.open_panel(PanelKind::BarMenu(BarMenu::Bar), i);
+                }
             }
         })
         .is_some(),
+        WM_TIMER if wp.0 == T_CARET => with_app(|a| {
+            if matches!(a.kind(), Some(PanelKind::Start | PanelKind::Launcher)) || (a.m.edit.is_some() && a.panel.is_some()) {
+                a.m.caret = !a.m.caret;
+                a.paint_panel();
+            } else {
+                unsafe {
+                    let _ = KillTimer(Some(h), T_CARET);
+                }
+            }
+        })
+        .is_some(),
+        WM_TIMER if wp.0 == T_AIWORK => with_app(|a| {
+            if matches!(a.m.ai, AiState::Working(_)) {
+                if a.kind() == Some(PanelKind::Quick) {
+                    a.paint_panel();
+                }
+            } else {
+                unsafe {
+                    let _ = KillTimer(Some(h), T_AIWORK);
+                }
+            }
+        })
+        .is_some(),
+        WM_AIWALL => with_app(|a| {
+            let Some(r) = a.ai_slot.lock().ok().and_then(|mut s| s.take()) else { return };
+            a.m.ai = match r {
+                Ok(p) => AiState::Done(p),
+                Err(e) => AiState::Failed(e),
+            };
+            if a.kind() == Some(PanelKind::Quick) {
+                a.paint_panel();
+            }
+        })
+        .is_some(),
+        WM_TIMER if wp.0 == T_SELFTEST => {
+            let r = with_app(|a| {
+                let i = a.selftest_i;
+                a.selftest_i += 1;
+                if !a.selftest_step(i) {
+                    unsafe {
+                        let _ = KillTimer(Some(h), T_SELFTEST);
+                        PostQuitMessage(0);
+                    }
+                }
+            });
+            if r.is_none() {
+                selftest_log("busy: the app is in use (a nested message loop?)");
+            }
+            true
+        }
         WM_TIMER if wp.0 == T_QUIT => {
             unsafe { PostQuitMessage(0) };
             true
         }
         WM_STATUS => with_app(|a| {
             if let Some(st) = a.status_slot.lock().ok().and_then(|mut s| s.take()) {
+                let new_picture = st.background.current != a.m.status.background.current;
+                // the language mark is fresher than a status read on a worker
+                let mark = std::mem::take(&mut a.m.status.kb_mark);
                 a.m.status = st;
+                if !mark.is_empty() {
+                    a.m.status.kb_mark = mark;
+                }
+                if new_picture && a.kind() == Some(PanelKind::Quick) {
+                    a.load_thumbs();
+                }
                 a.paint_all();
             }
         })
         .is_some(),
         WM_APPS => with_app(|a| {
             if let Some(v) = a.apps_slot.lock().ok().and_then(|mut s| s.take()) {
-                if a.m.cfg.pins.is_empty() {
+                if !a.m.cfg.pins_set {
                     a.m.cfg.pins = default_pins(&v);
                     a.m.cfg.save();
                 }
+                if a.m.cfg.start_pins.is_none() && !v.is_empty() {
+                    a.m.cfg.start_pins = Some(default_start_pins(&v));
+                    a.m.cfg.save();
+                }
                 a.m.apps = v;
+                a.prefetch_icons();
                 a.paint_all();
+            }
+        })
+        .is_some(),
+        WM_FILES => with_app(|a| {
+            let Some((g_no, r)) = a.files_slot.lock().ok().and_then(|mut s| s.take()) else { return };
+            // an answer for older text is dropped
+            if g_no != a.m.search_gen {
+                return;
+            }
+            match r {
+                Ok((total, hits)) => {
+                    a.m.results.files_total = total;
+                    a.m.results.files = hits;
+                    a.m.results.files_note.clear();
+                }
+                Err(e) => a.m.results.files_note = e,
+            }
+            if a.searching() {
+                a.paint_panel();
+            }
+        })
+        .is_some(),
+        WM_ICONS => with_app(|a| {
+            let got: Vec<(String, Option<rtbcore::icons::Image>)> = a.icon_slot.lock().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default();
+            let thumbs = got.iter().any(|(k, _)| k.contains("|thumb:"));
+            for (k, img) in got {
+                a.m.icons.entry(k).or_insert(img);
+            }
+            if thumbs && a.kind() == Some(PanelKind::Quick) {
+                a.paint_panel();
+            }
+        })
+        .is_some(),
+        WM_RECENT => with_app(|a| {
+            if let Some(v) = a.recent_slot.lock().ok().and_then(|mut s| s.take()) {
+                if v.iter().map(|r| &r.lnk).ne(a.m.recent.iter().map(|r| &r.lnk)) || v.iter().map(|r| &r.age).ne(a.m.recent.iter().map(|r| &r.age)) {
+                    a.m.recent = v;
+                    if matches!(a.kind(), Some(PanelKind::Start | PanelKind::Launcher)) {
+                        a.paint_panel();
+                    }
+                }
             }
         })
         .is_some(),
@@ -1343,6 +4402,28 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             }
             for i in 0..a.bars.len() {
                 a.paint_bar(i);
+            }
+        })
+        .is_some(),
+        // Win+1..9: the n-th button of the bar on the active window's monitor
+        WM_WINKEY if wp.0 > 0 => with_app(|a| {
+            let fg = unsafe { GetForegroundWindow() };
+            let mon = monitors::of_window(fg).map(|m| m.handle);
+            let bar = a.bars.iter().position(|b| Some(b.mon.handle) == mon).unwrap_or(0);
+            if wp.0 == 100 || wp.0 == 101 {
+                // Win+S: our search; Win+A: our Quick Settings (toggles like Windows)
+                let kind = if wp.0 == 100 { PanelKind::Launcher } else { PanelKind::Quick };
+                if a.kind() == Some(kind) {
+                    a.close_panel();
+                } else {
+                    a.open_panel(kind, bar);
+                }
+                return;
+            }
+            let n = wp.0 - 1;
+            if a.bars.get(bar).is_some_and(|b| n < b.dock.len()) {
+                a.close_panel();
+                a.activate_item(bar, n, false);
             }
         })
         .is_some(),
@@ -1359,11 +4440,33 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             }
         })
         .is_some(),
+        WM_CALDATA => with_app(|a| {
+            a.cal_fail = if wp.0 == 0 { Some(std::time::Instant::now()) } else { None };
+            a.load_cal_month();
+            if a.kind() == Some(PanelKind::Calendar) {
+                a.paint_panel();
+            }
+        })
+        .is_some(),
+        WM_VDESK => with_app(|a| {
+            a.m.refresh_vdesks();
+            a.m.windows = winlist::windows();
+            if a.m.cfg.left == 1 {
+                a.m.windows.retain(|w| rtbcore::vdesk::on_current(w.hwnd));
+            }
+            a.paint_all();
+        })
+        .is_some(),
         WM_WINS => with_app(|a| {
             a.m.windows = winlist::windows();
+            if a.m.cfg.left == 1 {
+                a.m.windows.retain(|w| rtbcore::vdesk::on_current(w.hwnd));
+            }
             let visible: Vec<isize> = a.m.windows.iter().map(|w| w.hwnd).collect();
             a.m.ws.sync(&visible, |h| unsafe { IsWindow(Some(HWND(h as *mut _))).as_bool() });
             a.m.fg = unsafe { GetForegroundWindow().0 as isize };
+            // a new app in front, or the shell's language event: the mark follows at once
+            a.refresh_lang();
             a.check_fullscreen();
             for i in 0..a.bars.len() {
                 a.paint_bar(i);
@@ -1387,21 +4490,39 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             }
             false
         }
-        WM_ACTIVATE if (wp.0 & 0xFFFF) as u32 == WA_INACTIVE => with_app(|a| {
-            if a.panel.as_ref().is_some_and(|p| p.surf.hwnd == h) {
-                // closing later: destroying inside WM_ACTIVATE is unsafe
-                unsafe {
-                    let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0));
+        WM_ACTIVATE if (wp.0 & 0xFFFF) as u32 == WA_INACTIVE => {
+            // which window took the focus: written down, so "it closed by itself" can be traced
+            let other = HWND(lp.0 as *mut _);
+            let mut pid = 0u32;
+            unsafe { GetWindowThreadProcessId(other, Some(&mut pid)) };
+            let who = format!("page lost the focus to {} ({})", util::class_name(other), util::process_path(pid));
+            taskbar::log(&who);
+            if std::env::var("RTB_SELFTEST").is_ok() {
+                selftest_log(&who);
+            }
+            // closing later (destroying inside WM_ACTIVATE is unsafe); no app borrow here, so a deactivate that
+            // arrives while the UI thread is inside a call is never lost
+            unsafe {
+                let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+            true
+        }
+        WM_CLOSE => {
+            match with_app(|a| {
+                if a.panel.as_ref().is_some_and(|p| p.surf.hwnd == h) {
+                    a.close_panel();
+                }
+            }) {
+                Some(()) => true,
+                // busy right now: ask again (DefWindowProc would destroy the window behind the app's back)
+                None => {
+                    unsafe {
+                        let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0));
+                    }
+                    true
                 }
             }
-        })
-        .is_some(),
-        WM_CLOSE => with_app(|a| {
-            if a.panel.as_ref().is_some_and(|p| p.surf.hwnd == h) {
-                a.close_panel();
-            }
-        })
-        .is_some(),
+        }
         WM_MOUSEMOVE => with_app(|a| {
             let (x, y) = panel_xy(a, lp);
             let drag = a.panel.as_ref().and_then(|p| p.drag);
@@ -1409,17 +4530,78 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                 a.slider_to(i, x);
                 return;
             }
-            let Some(p) = a.panel.as_mut() else { return };
-            let hit = p.hits.iter().find(|(r, _)| r.has(x, y)).map(|(_, h)| *h);
-            if hit != p.hover {
-                p.hover = hit;
-                let repaint = matches!(p.kind, PanelKind::Menu(_) | PanelKind::WsMenu(_) | PanelKind::Settings | PanelKind::Preview(_));
-                if let Some(Hit::Result(i)) = hit {
-                    a.m.sel = i;
+            if a.m.sdrag.is_some() {
+                let s = a.panel.as_ref().and_then(|p| a.bars.get(p.bar)).map(|b| b.mon.scale()).unwrap_or(1.0);
+                let Some(d) = a.m.sdrag.as_mut() else { return };
+                d.x = x;
+                d.y = y;
+                if !d.moved && ((x - d.x0).powi(2) + (y - d.y0).powi(2)).sqrt() > 6.0 * s {
+                    d.moved = true;
+                    a.m.pressed = None;
+                    a.m.ctx = None;
+                }
+                if a.m.sdrag.as_ref().is_some_and(|d| d.moved) {
+                    a.sdrag_tick();
+                    start_anim();
                     a.paint_panel();
-                } else if repaint {
+                    return;
+                }
+            }
+            let np = start_pins(&a.m).len();
+            let Some(p) = a.panel.as_mut() else { return };
+            let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
+            unsafe {
+                let _ = TrackMouseEvent(&mut tme);
+            }
+            let hit = p.hits.iter().find(|(r, _)| r.has(x, y)).map(|(_, h)| *h);
+            if hit == p.hover {
+                return;
+            }
+            p.hover = hit;
+            let kind = p.kind;
+            a.m.hover = hit;
+            // on lists and grids the pointer moves the selection (one plate for mouse and keys)
+            if a.m.ctx.is_none() {
+                match (kind, hit) {
+                    (PanelKind::Launcher, Some(Hit::Result(i) | Hit::Recent(i))) => a.m.sel = i,
+                    (PanelKind::Start, Some(Hit::Result(i) | Hit::FolderApp(i))) => a.m.sel = i,
+                    (PanelKind::Start, Some(Hit::StartApp(i))) => a.m.sel = i,
+                    (PanelKind::Start, Some(Hit::StartRecent(j))) => a.m.sel = np + j,
+                    (PanelKind::Start, Some(Hit::AllApp(ai))) => {
+                        let groups = app_groups(&a.m.apps);
+                        let (lines, _) = all_lines(&groups, 1.0);
+                        if let Some(pos) = all_order(&lines).iter().position(|x| *x == ai) {
+                            a.m.sel = pos;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            a.paint_panel();
+        })
+        .is_some(),
+        WM_MOUSELEAVE => with_app(|a| {
+            if let Some(p) = a.panel.as_mut() {
+                if p.drag.is_none() {
+                    p.hover = None;
+                    a.m.hover = None;
                     a.paint_panel();
                 }
+            }
+        })
+        .is_some(),
+        WM_CAPTURECHANGED => with_app(|a| {
+            let dragged = a.panel.as_mut().and_then(|p| p.drag.take());
+            if dragged.is_some() && a.kind() == Some(PanelKind::Settings) {
+                a.m.cfg.save();
+            }
+            // a carried tile whose capture was taken away: the order so far is kept, nothing else happens
+            if a.m.sdrag.take().is_some_and(|d| d.moved) {
+                a.m.cfg.save();
+                if a.m.dock_drop.take().is_some() {
+                    a.paint_all();
+                }
+                a.paint_panel();
             }
         })
         .is_some(),
@@ -1427,6 +4609,27 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             let (x, y) = panel_xy(a, lp);
             let Some(p) = a.panel.as_ref() else { return };
             let hit = p.hits.iter().find(|(r, _)| r.has(x, y)).map(|(_, h)| *h);
+            if a.m.renaming.is_some() && hit != Some(Hit::FolderName) {
+                a.commit_rename();
+            }
+            if let Some((f, _)) = a.m.edit.as_ref() {
+                let own = matches!((f, hit), (EditField::AiPrompt, Some(Hit::QAiField | Hit::QAiCreate)) | (EditField::Key, Some(Hit::SetField(0))) | (EditField::Relay, Some(Hit::SetField(1))) | (EditField::WifiPass, Some(Hit::QField(0))) | (EditField::WifiSsid, Some(Hit::QField(1))));
+                if !own {
+                    if *f == EditField::AiPrompt {
+                        if let Some((_, b)) = a.m.edit.take() {
+                            a.m.ai_prompt = b;
+                        }
+                    } else {
+                        a.commit_edit();
+                    }
+                }
+            }
+            // a click beside an open in-page menu only closes the menu
+            if a.m.ctx.is_some() && !matches!(hit, Some(Hit::Ctx(_))) {
+                a.m.ctx = None;
+                a.paint_panel();
+                return;
+            }
             match hit {
                 Some(Hit::QSlider(i)) => {
                     unsafe {
@@ -1434,84 +4637,346 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                     }
                     a.panel_click(Hit::QSlider(i), x);
                 }
-                Some(hit) => a.panel_click(hit, x),
-                // a click outside the panel closes it
-                None => a.close_panel(),
-            }
-        })
-        .is_some(),
-        WM_MOUSEWHEEL => with_app(|a| {
-            // the Start page's All apps list scrolls by rows
-            let delta = ((wp.0 >> 16) & 0xFFFF) as i16 as i32;
-            if a.panel.as_ref().map(|p| p.kind) == Some(PanelKind::Start) {
-                let total = a.m.apps.len().div_ceil(2).saturating_sub(ALL_ROWS);
-                a.m.start_scroll = if delta > 0 { a.m.start_scroll.saturating_sub(3) } else { (a.m.start_scroll + 3).min(total) };
-                a.paint_panel();
+                // the action runs when the button comes up over the same thing (press effect meanwhile)
+                Some(hit) => {
+                    a.start_carry(hit, x, y);
+                    a.m.pressed = Some(hit);
+                    unsafe {
+                        SetCapture(h);
+                    }
+                    a.paint_panel();
+                }
+                // the empty glass of the page: nothing
+                None => {}
             }
         })
         .is_some(),
         WM_LBUTTONUP => with_app(|a| {
-            if let Some(p) = a.panel.as_mut() {
-                p.drag = None;
+            let (x, y) = panel_xy(a, lp);
+            if let Some(d) = a.m.sdrag.take() {
+                if d.moved {
+                    unsafe {
+                        let _ = ReleaseCapture();
+                    }
+                    a.m.pressed = None;
+                    a.drop_carried(d);
+                    return;
+                }
+            }
+            let dragged = a.panel.as_mut().and_then(|p| p.drag.take());
+            if dragged.is_some() && a.kind() == Some(PanelKind::Settings) {
+                a.m.cfg.save();
+            }
+            if let (Some(0), Some(v)) = (dragged, a.m.status.brightness) {
+                let _ = settings::set_brightness(v, Mode::Apply);
             }
             unsafe {
                 let _ = ReleaseCapture();
             }
+            if let Some(pr) = a.m.pressed.take() {
+                let hit = a.panel.as_ref().and_then(|p| p.hits.iter().find(|(r, _)| r.has(x, y)).map(|(_, h)| *h));
+                if hit == Some(pr) {
+                    a.panel_click(pr, x);
+                } else {
+                    a.paint_panel();
+                }
+            }
+        })
+        .is_some(),
+        WM_RBUTTONUP => with_app(|a| {
+            let (x, y) = panel_xy(a, lp);
+            let Some(p) = a.panel.as_ref() else { return };
+            let hit = p.hits.iter().find(|(r, _)| r.has(x, y)).map(|(_, h)| *h);
+            // a tray icon: its app's own right-click menu (many tray apps have only that)
+            if let (PanelKind::Tray, Some(Hit::Dock(i))) = (p.kind, hit) {
+                if let Some(ic) = a.m.tray.get(i).cloned() {
+                    let mut pt = POINT::default();
+                    unsafe {
+                        let _ = GetCursorPos(&mut pt);
+                    }
+                    a.close_panel();
+                    let _ = tray::click(ic.owner, ic.uid, tray::Click::Right, pt.x, pt.y);
+                }
+                return;
+            }
+            a.m.ctx = hit.and_then(|hh| a.ctx_for(hh, R::new(x, y, 0.0, 0.0)));
+            a.paint_panel();
+        })
+        .is_some(),
+        WM_MOUSEWHEEL if with_app(|a| a.kind() == Some(PanelKind::Settings)).unwrap_or(false) => with_app(|a| {
+            let delta = ((wp.0 >> 16) & 0xFFFF) as i16 as f32;
+            let s = a.panel.as_ref().and_then(|p| a.bars.get(p.bar)).map(|b| b.mon.scale()).unwrap_or(1.0);
+            a.m.set_scroll -= delta / 120.0 * 60.0 * s;
+            a.paint_panel();
+        })
+        .is_some(),
+        WM_MOUSEWHEEL if with_app(|a| a.kind() == Some(PanelKind::Quick) && a.m.qpage != QPage::None).unwrap_or(false) => with_app(|a| {
+            let delta = ((wp.0 >> 16) & 0xFFFF) as i16 as f32;
+            let s = a.panel.as_ref().and_then(|p| a.bars.get(p.bar)).map(|b| b.mon.scale()).unwrap_or(1.0);
+            a.m.qscroll -= delta / 120.0 * 60.0 * s;
+            a.paint_panel();
+        })
+        .is_some(),
+        WM_MOUSEWHEEL => with_app(|a| {
+            // All apps scrolls smoothly: the wheel moves a target, the list glides to it
+            let delta = ((wp.0 >> 16) & 0xFFFF) as i16 as f32;
+            if a.kind() == Some(PanelKind::Start) && a.m.start_view == StartView::AllApps && !a.m.letters {
+                let s = a.panel.as_ref().and_then(|p| a.bars.get(p.bar)).map(|b| b.mon.scale()).unwrap_or(1.0);
+                a.m.ctx = None;
+                a.m.all_target = (a.m.all_target - delta / 120.0 * 3.0 * ROW_H * s).max(0.0);
+                start_anim();
+                a.paint_panel();
+            }
         })
         .is_some(),
         WM_CHAR => with_app(|a| {
-            let c = char::from_u32(wp.0 as u32).unwrap_or('\0');
-            // typing on the Start page opens the search page with that letter
-            if a.panel.as_ref().map(|p| p.kind) == Some(PanelKind::Start) && !c.is_control() {
-                let bar = a.panel.as_ref().map(|p| p.bar).unwrap_or(0);
-                a.open_panel(PanelKind::Launcher, bar);
+            let u = wp.0 as u32;
+            if (0xD800..0xDC00).contains(&u) {
+                a.high_surrogate = Some(u as u16);
+                return;
             }
-            if a.panel.as_ref().map(|p| p.kind) != Some(PanelKind::Launcher) {
+            let c = if (0xDC00..0xE000).contains(&u) {
+                match a.high_surrogate.take() {
+                    Some(hi) => char::decode_utf16([hi, u as u16]).next().and_then(|r| r.ok()).unwrap_or('\0'),
+                    None => return,
+                }
+            } else {
+                char::from_u32(u).unwrap_or('\0')
+            };
+            a.m.caret = true;
+            // a text field being typed in takes the keys
+            if let Some((_, buf)) = a.m.edit.as_mut() {
+                match c {
+                    '\u{8}' => {
+                        buf.pop();
+                    }
+                    c if !c.is_control() && buf.chars().count() < 300 => buf.push(c),
+                    _ => return,
+                }
+                a.paint_panel();
+                return;
+            }
+            // a folder name being typed takes the keys
+            if let Some(buf) = a.m.renaming.as_mut() {
+                match c {
+                    '\u{8}' => {
+                        if a.m.rename_fresh {
+                            buf.clear();
+                        } else {
+                            buf.pop();
+                        }
+                    }
+                    c if !c.is_control() => {
+                        if a.m.rename_fresh {
+                            buf.clear();
+                        }
+                        if buf.chars().count() < 40 {
+                            buf.push(c);
+                        }
+                    }
+                    _ => return,
+                }
+                a.m.rename_fresh = false;
+                a.paint_panel();
+                return;
+            }
+            // typing on the Start page searches right there: the results take the middle part
+            if a.kind() == Some(PanelKind::Start) && a.m.start_view != StartView::Search {
+                if c.is_control() || c.is_whitespace() {
+                    return;
+                }
+                a.start_view(StartView::Search);
+            }
+            if !a.searching() {
                 return;
             }
             match c {
                 '\u{8}' => {
-                    a.m.query.pop();
+                    if a.m.query.pop().is_none() {
+                        return;
+                    }
                     a.m.undo = None;
+                    if a.m.query.is_empty() && a.kind() == Some(PanelKind::Start) {
+                        // nothing typed any more: the Start page comes back
+                        a.start_view(StartView::Home);
+                        return;
+                    }
                 }
-                '\r' | '\u{1b}' | '\t' => return,
                 c if !c.is_control() => a.m.query.push(c),
                 _ => return,
             }
-            if let Some(p) = a.panel.as_mut() {
-                p.power_armed = None;
-            }
+            a.m.ctx = None;
+            a.m.armed = None;
             a.no_layout_fix = false;
             a.search_now();
             a.paint_panel();
         })
         .is_some(),
+        WM_SYSKEYDOWN if VIRTUAL_KEY(wp.0 as u16) == VK_RETURN => with_app(|a| {
+            // Alt+Enter: search the web for what is typed
+            if a.searching() && !a.m.query.trim().is_empty() {
+                web_search(&a.m.query);
+                remember_search(&mut a.m.searches, &a.m.query);
+                a.close_panel();
+            }
+        })
+        .is_some(),
         WM_KEYDOWN => with_app(|a| {
             let k = VIRTUAL_KEY(wp.0 as u16);
             let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+            let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+            let kind = a.kind();
+            let start = kind == Some(PanelKind::Start);
+            let all = start && a.m.start_view == StartView::AllApps;
+            let searching = a.searching();
+            let folder = match (start, a.m.start_view) {
+                (true, StartView::Folder(p)) => Some(p),
+                _ => None,
+            };
+            a.m.caret = true;
+            // a text field: Enter keeps it, Esc drops it, Ctrl+V pastes
+            if a.m.edit.is_some() {
+                match k {
+                    VK_RETURN if lp.0 & 0x4000_0000 == 0 => {
+                        let f = a.m.edit.as_ref().map(|e| e.0);
+                        a.commit_edit();
+                        if f == Some(EditField::WifiSsid) {
+                            a.m.edit = Some((EditField::WifiPass, a.m.qpass.clone()));
+                        } else if f == Some(EditField::WifiPass) {
+                            a.wifi_connect_open();
+                        }
+                    }
+                    VK_ESCAPE => a.m.edit = None,
+                    VK_V if ctrl => {
+                        let text: String = clipboard_text().chars().filter(|c| !c.is_control()).take(300).collect();
+                        if let Some((_, b)) = a.m.edit.as_mut() {
+                            b.push_str(&text);
+                        }
+                    }
+                    _ => return,
+                }
+                a.paint_panel();
+                return;
+            }
+            // the folder name being typed: Enter keeps it, Esc drops it; other keys stay with the name
+            if a.m.renaming.is_some() {
+                match k {
+                    VK_RETURN => a.commit_rename(),
+                    VK_ESCAPE => a.m.renaming = None,
+                    _ => return,
+                }
+                a.paint_panel();
+                return;
+            }
+            let s = a.panel.as_ref().and_then(|p| a.bars.get(p.bar)).map(|b| b.mon.scale()).unwrap_or(1.0);
+            let nav = match k {
+                VK_LEFT => Some(Nav::Left),
+                VK_RIGHT => Some(Nav::Right),
+                VK_UP => Some(Nav::Up),
+                VK_DOWN => Some(Nav::Down),
+                _ => None,
+            };
+            if let Some(dir) = nav {
+                a.m.ctx = None;
+                if all {
+                    a.m.letters = false;
+                    let groups = app_groups(&a.m.apps);
+                    let (lines, _) = all_lines(&groups, s);
+                    a.m.sel = all_nav(&lines, a.m.sel, dir);
+                    if let Some(t) = all_scroll_to_sel(&a.m, all_list_h(&a.m, s), s) {
+                        a.m.all_target = t;
+                        start_anim();
+                    }
+                } else if let Some(pin) = folder {
+                    let n = a.folder_name(pin).map(|f| a.m.cfg.folder_apps(&f).len()).unwrap_or(0);
+                    a.m.sel = home_nav(n, 0, a.m.sel, dir);
+                } else if start && !searching {
+                    a.m.sel = home_nav(start_pins(&a.m).len(), a.m.recent.len().min(RECENT_N), a.m.sel, dir);
+                } else if searching && matches!(dir, Nav::Up | Nav::Down) {
+                    let n = if a.m.query.trim().is_empty() { a.m.recent.len().min(RECENT_N) } else { flat_hits(&a.m).len().max(1) };
+                    a.m.sel = if dir == Nav::Down { (a.m.sel + 1).min(n.saturating_sub(1)) } else { a.m.sel.saturating_sub(1) };
+                    a.m.armed = None;
+                }
+                a.paint_panel();
+                return;
+            }
             match k {
                 VK_ESCAPE => {
-                    if !a.m.query.is_empty() {
+                    if a.m.ctx.is_some() {
+                        a.m.ctx = None;
+                    } else if all && a.m.letters {
+                        a.m.letters = false;
+                    } else if all || folder.is_some() || (start && searching) {
+                        a.start_view(StartView::Home);
+                        return;
+                    } else if kind == Some(PanelKind::Launcher) && !a.m.query.is_empty() {
                         a.m.query.clear();
+                        a.m.undo = None;
                         a.m.results = search::Results::default();
                         a.m.sel = 0;
-                        a.paint_panel();
+                        a.m.armed = None;
                     } else {
                         a.close_panel();
+                        return;
+                    }
+                    a.paint_panel();
+                }
+                // paste into the field being typed in
+                VK_V if ctrl => {
+                    let text: String = clipboard_text().chars().filter(|c| !c.is_control()).take(200).collect();
+                    if text.is_empty() {
+                        return;
+                    }
+                    if let Some(buf) = a.m.renaming.as_mut() {
+                        if a.m.rename_fresh {
+                            buf.clear();
+                        }
+                        buf.extend(text.chars().take(40usize.saturating_sub(buf.chars().count())));
+                        a.m.rename_fresh = false;
+                    } else if start || kind == Some(PanelKind::Launcher) {
+                        if start && a.m.start_view != StartView::Search {
+                            if text.trim().is_empty() {
+                                return;
+                            }
+                            a.start_view(StartView::Search);
+                        }
+                        a.m.query.push_str(&text);
+                        a.m.armed = None;
+                        a.no_layout_fix = true;
+                        a.search_now();
+                    }
+                    a.paint_panel();
+                }
+                // a held key repeats: Enter must be pressed again to confirm Restart, Shut down or Sign out
+                VK_RETURN if lp.0 & 0x4000_0000 != 0 => {}
+                VK_RETURN => {
+                    if a.m.ctx.is_some() {
+                        a.m.ctx = None;
+                        a.paint_panel();
+                        return;
+                    }
+                    if matches!(kind, Some(PanelKind::Start | PanelKind::Launcher)) {
+                        a.launcher_enter(ctrl);
+                        a.paint_panel();
                     }
                 }
-                VK_RETURN => {
-                    a.launcher_enter(ctrl);
+                VK_TAB if searching => {
+                    let n = SCOPES.len();
+                    a.set_scope(if shift { a.m.scope + n - 1 } else { a.m.scope + 1 });
+                }
+                VK_BACK if all || folder.is_some() => a.start_view(StartView::Home),
+                VK_PRIOR | VK_NEXT if all => {
+                    let page = all_list_h(&a.m, s) - 2.0 * ROW_H * s;
+                    a.m.all_target = if k == VK_PRIOR { (a.m.all_target - page).max(0.0) } else { a.m.all_target + page };
+                    start_anim();
                     a.paint_panel();
                 }
-                VK_DOWN => {
-                    a.m.sel += 1;
-                    let n = if a.m.query.is_empty() { a.m.cfg.pins.len() } else { a.top_hits().len() };
-                    a.m.sel = a.m.sel.min(n.saturating_sub(1));
-                    a.paint_panel();
-                }
-                VK_UP => {
-                    a.m.sel = a.m.sel.saturating_sub(1);
+                // the menu key (or Shift+F10): the selected thing's menu
+                VK_APPS | VK_F10 if start && !searching && (k == VK_APPS || shift) => {
+                    let np = start_pins(&a.m).len();
+                    let hit = if all { all_app(&a.m, a.m.sel).map(Hit::AllApp) } else if folder.is_some() { Some(Hit::FolderApp(a.m.sel)) } else if a.m.sel < np { Some(Hit::StartApp(a.m.sel)) } else { Some(Hit::StartRecent(a.m.sel - np)) };
+                    let at = a.panel.as_ref().and_then(|p| p.sel_rect).map(|r| R::new(r.x + 12.0, r.cy(), 0.0, 0.0)).unwrap_or_default();
+                    a.m.ctx = hit.and_then(|hh| a.ctx_for(hh, at));
                     a.paint_panel();
                 }
                 _ => {}
@@ -1528,42 +4993,97 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
 
 // ---------------------------------------------------------------------------------------------------------------
 
-pub fn run(target: Option<taskbar::Target>, quit_after: Option<u64>, win_key: bool) -> Result<(), String> {
+pub fn run(target: Option<taskbar::Target>, quit_after: Option<u64>, win_key: bool, standalone: bool, launch: (Vec<String>, String)) -> Result<(), String> {
+    taskbar::log(&format!("starting {} ({})", env!("CARGO_PKG_VERSION"), if standalone { "settings only" } else { "bar" }));
     let _com = util::Com::init();
+    let _ = LAUNCH.set(launch);
+    // Settings only: no taskbar, no Win key, no tray, no pipe (the bar it starts takes those)
+    let (target, win_key) = if standalone { (None, false) } else { (target, win_key) };
     // one bar per session (per pipe name, so test copies with RTB_PIPE never meet the real one)
-    let mutex_name = util::wide(&format!("Local\\RustTaskbar-{}", progress::pipe_name()));
+    let mutex_name = util::wide(&format!("Local\\RustTaskbar-{}{}", if standalone { "settings-" } else { "" }, progress::pipe_name()));
     let _mutex = unsafe { windows::Win32::System::Threading::CreateMutexW(None, true, PCWSTR(mutex_name.as_ptr())) };
     if unsafe { windows::Win32::Foundation::GetLastError() } == ERROR_ALREADY_EXISTS {
-        return Ok(());
+        // another copy holds the lock. A live bar has its window: then this one goes. A copy stuck while exiting
+        // (2026-11-28: one thread left in a Windows wait, not even killable) has none: then this one runs anyway,
+        // or an update would leave no bar at all
+        let name = LAUNCH.get().map(|l| l.1.clone()).unwrap_or_else(|| rtbcore::onoff::DEFAULT_RUN_NAME.to_string());
+        if standalone {
+            return Ok(());
+        }
+        let t0 = std::time::Instant::now();
+        while t0.elapsed().as_secs() < 3 {
+            if rtbcore::onoff::find_bar(&name).is_some() {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        }
+        taskbar::log("another copy holds the lock but has no window (stuck while exiting): starting anyway");
     }
     unsafe {
         let inst = GetModuleHandleW(None).map_err(|e| e.message())?;
-        for (name, proc_) in [(BAR_CLASS, bar_proc as unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT), (PANEL_CLASS, panel_proc), (MAIN_CLASS, bar_proc)] {
+        for (name, proc_) in [(BAR_CLASS, bar_proc as unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT), (PANEL_CLASS, panel_proc), (MAIN_CLASS, bar_proc), (MAG_CLASS, mag_proc), (SHADE_CLASS, mag_proc)] {
             let cls = util::wide(name);
             let wc = WNDCLASSW { lpfnWndProc: Some(proc_), hInstance: inst.into(), lpszClassName: PCWSTR(cls.as_ptr()), hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(), ..Default::default() };
             RegisterClassW(&wc);
         }
     }
     let dev: &'static Dev = Box::leak(Box::new(Dev::new().map_err(|e| e.message())?));
-    let (cfg, _) = Config::load();
+    taskbar::log("graphics device ready");
+    let (mut cfg, _) = Config::load();
+    HOST_GLASS.store(!cfg.old_glass, Ordering::SeqCst);
+    cfg.blur = blur_now(cfg.transp);
     let mut m = Model::new(cfg);
+    m.standalone = standalone;
     m.status = read_status();
-    m.recent = recent_files(5);
+    m.searches = load_searches();
+    let recent_slot = Arc::new(Mutex::new(None));
+    // the file search worker: only the newest request is run
+    let files_slot: Arc<Mutex<Option<(u64, Result<(u32, Vec<search::Hit>), String>)>>> = Arc::new(Mutex::new(None));
+    let (files_tx, files_rx) = std::sync::mpsc::channel::<(u64, String, usize)>();
+    {
+        let slot = files_slot.clone();
+        std::thread::spawn(move || {
+            while let Ok(mut req) = files_rx.recv() {
+                while let Ok(newer) = files_rx.try_recv() {
+                    req = newer;
+                }
+                let (g_no, q, n) = req;
+                let r = search::search_files(&q, n as u32);
+                if let Ok(mut s) = slot.lock() {
+                    *s = Some((g_no, r));
+                }
+                let h = HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _);
+                unsafe {
+                    let _ = PostMessageW(Some(h), WM_FILES, WPARAM(0), LPARAM(0));
+                }
+            }
+        });
+    }
     let acts = Arc::new(Mutex::new(progress::Activities::default()));
     let status_slot = Arc::new(Mutex::new(None));
     let apps_slot = Arc::new(Mutex::new(None));
     let meas = Canvas::new(dev).map_err(|e| e.message())?;
-    let app = App { dev, meas, m, bars: vec![], panel: None, acts: acts.clone(), status_slot: status_slot.clone(), apps_slot: apps_slot.clone(), meter: meter::Meter::new(), last_minute: String::new(), no_layout_fix: false, tray_on: target.is_some() };
+    let q_slot: QSlot = Arc::new(Mutex::new(None));
+    let (q_tx, q_rx) = std::sync::mpsc::channel::<QJob>();
+    {
+        let slot = q_slot.clone();
+        std::thread::spawn(move || q_worker(q_rx, slot));
+    }
+    let app = App { dev, meas, m, bars: vec![], panel: None, acts: acts.clone(), status_slot: status_slot.clone(), apps_slot: apps_slot.clone(), recent_slot, files_tx, files_slot, bright_at: None, ai_slot: Arc::new(Mutex::new(None)), device_lost: false, apps_at: Some(std::time::Instant::now()), setting_due: false, high_surrogate: None, icon_slot: Arc::new(Mutex::new(vec![])), selftest_i: 0, menu_at: R::default(), lang_target: 0, q_tx, q_slot, q_age: 0, closing: None, drag_pin: None, tip_wait: None, look_dirty: false, cal_fail: None, meter: meter::Meter::new(), last_minute: String::new(), no_layout_fix: false, tray_on: target.is_some() };
     APP.with(|a| *a.borrow_mut() = Some(app));
     with_app(|a| {
         a.build_bars();
         let _ = &a.last_minute;
     });
     // a hidden top-level window owns the timers and gets broadcasts (display and setting changes)
+    // its title carries the run name: `rtb quit --run-name` and --settings reach only this bar (a test copy never
+    // touches the real one)
+    let run_name = LAUNCH.get().map(|l| l.1.clone()).unwrap_or_else(|| rtbcore::onoff::DEFAULT_RUN_NAME.to_string());
     let main = unsafe {
         let inst = GetModuleHandleW(None).map_err(|e| e.message())?;
         let cls = util::wide(MAIN_CLASS);
-        CreateWindowExW(WS_EX_TOOLWINDOW, PCWSTR(cls.as_ptr()), PCWSTR(cls.as_ptr()), WS_POPUP, 0, 0, 0, 0, None, None, Some(inst.into()), None).map_err(|e| e.message())?
+        let title = util::wide(&rtbcore::onoff::main_title(&run_name));
+        CreateWindowExW(WS_EX_TOOLWINDOW, PCWSTR(cls.as_ptr()), PCWSTR(title.as_ptr()), WS_POPUP, 0, 0, 0, 0, None, None, Some(inst.into()), None).map_err(|e| e.message())?
     };
     MAIN_HWND.store(main.0 as isize, Ordering::SeqCst);
     let post = |msg: u32| {
@@ -1609,24 +5129,36 @@ pub fn run(target: Option<taskbar::Target>, quit_after: Option<u64>, win_key: bo
             }
         });
     }
-    // live activities pipe
+    // live activities pipe (not for the Settings-only window: the bar it starts serves it)
     let pipe_stop = Arc::new(AtomicBool::new(false));
-    let pipe_thread = {
+    let pipe_thread = (!standalone).then(|| {
         let (store, stop3) = (acts.clone(), pipe_stop.clone());
         std::thread::spawn(move || progress::serve(store, stop3, move || post(WM_ACTS)))
-    };
+    });
     // windows: event hooks on this thread
     let _ = winlist::start(move |_c| post(WM_WINS));
+    // Windows' virtual desktops: told at once when one is added, closed, renamed or switched
+    rtbcore::vdesk::watch(move || post(WM_VDESK));
     with_app(|a| {
+        a.m.refresh_vdesks();
+        a.load_recent();
         a.m.windows = winlist::windows();
         a.m.fg = unsafe { GetForegroundWindow().0 as isize };
         a.tick();
     });
-    let hook = if win_key { winkey::install(main, WM_WINKEY) } else { None };
+    let hook = if win_key { winkey::start_thread(main, WM_WINKEY) } else { None };
+    if standalone {
+        with_app(|a| a.open_panel(PanelKind::Settings, 0));
+    }
     unsafe {
         SetTimer(Some(main), T_TICK, 1000, None);
+        SetTimer(Some(main), T_LANG, 100, None);
         if let Some(sec) = quit_after {
             SetTimer(Some(main), T_QUIT, (sec * 1000) as u32, None);
+        }
+        // the self-test drives the pages with posted input: test copies only, never with the real taskbar
+        if std::env::var("RTB_SELFTEST").is_ok() && !target.as_ref().is_some_and(|t| t.is_real()) {
+            SetTimer(Some(main), T_SELFTEST, 250, None);
         }
         taskbar::log(&format!("bar running: {} monitor(s), taskbar target {:?}", with_app(|a| a.bars.len()).unwrap_or(0), target.as_ref().map(|t| t.id())));
         let mut msg = MSG::default();
@@ -1635,7 +5167,19 @@ pub fn run(target: Option<taskbar::Target>, quit_after: Option<u64>, win_key: bo
             DispatchMessageW(&msg);
         }
     }
-    // shut down: windows hidden by workspaces come back, then the taskbar
+    // shut down: the Win key goes back to Windows first, then windows hidden by workspaces come back, then the
+    // taskbar. A watchdog ends the process if any step hangs (a driver or COM call that never returns): the guard
+    // then puts the taskbar back
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_secs(8));
+        taskbar::log("shutdown took over 8 s: ending the process");
+        unsafe {
+            let _ = windows::Win32::System::Threading::TerminateProcess(windows::Win32::System::Threading::GetCurrentProcess(), 3);
+        }
+    });
+    if let Some((t, tid)) = hook {
+        winkey::stop_thread(t, tid);
+    }
     with_app(|a| a.show_all_workspaces());
     stop.store(true, Ordering::SeqCst);
     // our tray host (class Shell_TrayWnd, on THIS thread) goes first: the restore below asks "Shell_TrayWnd" to
@@ -1647,11 +5191,10 @@ pub fn run(target: Option<taskbar::Target>, quit_after: Option<u64>, win_key: bo
         let _ = h.join();
     }
     pipe_stop.store(true, Ordering::SeqCst);
-    progress::wake();
-    let _ = pipe_thread.join();
-    if let Some(h) = hook {
-        winkey::uninstall(h);
+    if let Some(t) = pipe_thread {
+        progress::stop_thread(t);
     }
+
     winlist::stop();
     tray::stop();
     with_app(|a| {
@@ -1663,4 +5206,360 @@ pub fn run(target: Option<taskbar::Target>, quit_after: Option<u64>, win_key: bo
     }
     taskbar::log("bar stopped");
     Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// self-test (RTB_SELFTEST=1, test copies on a hidden desktop only): drives the Start page and the search page
+// through their real window procedures with posted keys, wheel turns and clicks, one step every 250 ms, and logs
+// each step to selftest.log in the data folder. Nothing that starts an app, opens a file or acts on the system is
+// pressed (no Enter, no clicks on apps, files or the footer's Downloads and Settings).
+
+#[derive(Clone, Copy, Debug)]
+enum Step {
+    Open(PanelKind),
+    Key(VIRTUAL_KEY),
+    Char(char),
+    Wheel(i32),
+    Click(fn(&Hit) -> bool),
+    RClick(fn(&Hit) -> bool),
+    Move(fn(&Hit) -> bool),
+    Check(&'static str),
+    /// Start page folders: a new folder from pin k / pin k into the folder "Work" / ungroup "Work"
+    NewFolder(usize),
+    IntoFolder(usize),
+    Ungroup,
+    /// a drag: press on a thing, move to a thing (x offset in % of its width from its middle), let go
+    Press(fn(&Hit) -> bool),
+    DragTo(fn(&Hit) -> bool, i8),
+    Release,
+}
+
+fn selftest_steps() -> Vec<Step> {
+    use Step::*;
+    vec![
+        Open(PanelKind::Start),
+        Check("start open"),
+        Move(|h| matches!(h, Hit::StartApp(2))),
+        Key(VK_DOWN),
+        Key(VK_RIGHT),
+        Key(VK_DOWN),
+        Key(VK_DOWN),
+        Key(VK_UP),
+        Key(VK_LEFT),
+        RClick(|h| matches!(h, Hit::StartApp(1))),
+        Check("app menu"),
+        Key(VK_ESCAPE),
+        RClick(|h| matches!(h, Hit::StartRecent(0))),
+        Key(VK_ESCAPE),
+        Click(|h| matches!(h, Hit::Foot(2))),
+        Check("power menu"),
+        Click(|h| matches!(h, Hit::Foot(2))),
+        Click(|h| matches!(h, Hit::AllAppsBtn)),
+        Check("all apps"),
+        Wheel(-120),
+        Wheel(-360),
+        Key(VK_DOWN),
+        Key(VK_DOWN),
+        Key(VK_RIGHT),
+        Key(VK_NEXT),
+        Key(VK_NEXT),
+        Key(VK_PRIOR),
+        Move(|h| matches!(h, Hit::AllApp(_))),
+        RClick(|h| matches!(h, Hit::AllApp(_))),
+        Key(VK_ESCAPE),
+        Click(|h| matches!(h, Hit::Letter(_))),
+        Check("letters"),
+        Click(|h| matches!(h, Hit::LetterPick(3))),
+        Wheel(120),
+        Key(VK_ESCAPE),
+        Check("home again"),
+        Char('c'),
+        Check("search page"),
+        Char('h'),
+        Char('r'),
+        Key(VK_DOWN),
+        Key(VK_DOWN),
+        Key(VK_UP),
+        Key(VK_TAB),
+        Key(VK_TAB),
+        Key(VK_TAB),
+        Key(VK_TAB),
+        Key(VK_TAB),
+        Check("scopes"),
+        Char('\u{8}'),
+        Char('\u{8}'),
+        Char('\u{8}'),
+        Char('\u{8}'),
+        Check("search empty"),
+        Key(VK_DOWN),
+        Char('q'),
+        Char('z'),
+        Char('x'),
+        Char('q'),
+        Check("nothing found"),
+        Click(|h| matches!(h, Hit::Scope(2))),
+        Click(|h| matches!(h, Hit::ClearQuery)),
+        Char('1'),
+        Char('2'),
+        Char('*'),
+        Char('3'),
+        Check("calculator"),
+        Key(VK_ESCAPE),
+        Key(VK_ESCAPE),
+        Check("closed"),
+        Open(PanelKind::Quick),
+        Check("quick panel"),
+        // the Quick Settings pages: open and back only (nothing that changes the PC)
+        Click(|h| matches!(h, Hit::QMore(0))),
+        Check("wifi page"),
+        Click(|h| matches!(h, Hit::QBack)),
+        Click(|h| matches!(h, Hit::QMore(1))),
+        Check("bluetooth page"),
+        Click(|h| matches!(h, Hit::QBack)),
+        Click(|h| matches!(h, Hit::QSoundMore)),
+        Check("sound page"),
+        Click(|h| matches!(h, Hit::QBack)),
+        Check("quick tiles again"),
+        Key(VK_ESCAPE),
+        Open(PanelKind::BarMenu(BarMenu::Lang)),
+        Check("language list"),
+        Key(VK_ESCAPE),
+        Open(PanelKind::BarMenu(BarMenu::Bar)),
+        Check("bar menu"),
+        Key(VK_ESCAPE),
+        Open(PanelKind::Launcher),
+        Char('c'),
+        Char('h'),
+        Char('r'),
+        Char('o'),
+        Char('m'),
+        Char('e'),
+        Check("app best match with actions"),
+        RClick(|h| matches!(h, Hit::Result(0))),
+        Check("result menu"),
+        Key(VK_ESCAPE),
+        Key(VK_ESCAPE),
+        Key(VK_ESCAPE),
+        Open(PanelKind::Start),
+        Char('ق'),
+        Char('ع'),
+        Char('س'),
+        Char('ف'),
+        Check("wrong layout"),
+        Key(VK_ESCAPE),
+        Check("start home after esc"),
+        NewFolder(2),
+        Check("new folder"),
+        Char('W'),
+        Char('o'),
+        Char('r'),
+        Char('k'),
+        Key(VK_RETURN),
+        Check("renamed"),
+        Key(VK_ESCAPE),
+        IntoFolder(3),
+        IntoFolder(3),
+        Check("two in folder"),
+        RClick(|h| matches!(h, Hit::StartApp(2))),
+        Check("folder menu"),
+        Key(VK_ESCAPE),
+        Click(|h| matches!(h, Hit::StartApp(2))),
+        Check("folder open"),
+        Key(VK_RIGHT),
+        Key(VK_DOWN),
+        RClick(|h| matches!(h, Hit::FolderApp(0))),
+        Key(VK_ESCAPE),
+        Click(|h| matches!(h, Hit::FolderName)),
+        Char('\u{8}'),
+        Char('X'),
+        Key(VK_ESCAPE),
+        Check("rename dropped"),
+        Key(VK_BACK),
+        Ungroup,
+        Check("ungrouped"),
+        // drag and drop on the Start page (Sajjad 2026-11-28): a new place, a folder, out of the folder
+        Press(|h| matches!(h, Hit::StartApp(0))),
+        DragTo(|h| matches!(h, Hit::StartApp(2)), 40),
+        DragTo(|h| matches!(h, Hit::StartApp(2)), 42),
+        Release,
+        Check("dragged to a new place"),
+        Press(|h| matches!(h, Hit::StartApp(0))),
+        DragTo(|h| matches!(h, Hit::StartApp(1)), 0),
+        DragTo(|h| matches!(h, Hit::StartApp(1)), 1),
+        DragTo(|h| matches!(h, Hit::StartApp(1)), 2),
+        Release,
+        Check("folder made by dragging"),
+        Click(|h| matches!(h, Hit::StartApp(0))),
+        Check("dragged folder open"),
+        Press(|h| matches!(h, Hit::FolderApp(0))),
+        DragTo(|h| matches!(h, Hit::BackBtn), 0),
+        DragTo(|h| matches!(h, Hit::BackBtn), 5),
+        Release,
+        Check("one dragged out"),
+        Press(|h| matches!(h, Hit::FolderApp(0))),
+        DragTo(|h| matches!(h, Hit::BackBtn), 0),
+        DragTo(|h| matches!(h, Hit::BackBtn), 5),
+        Release,
+        Check("folder emptied by dragging"),
+        Char('n'),
+        Char('o'),
+        Check("start search"),
+        Key(VK_DOWN),
+        Key(VK_TAB),
+        Char('\u{8}'),
+        Char('\u{8}'),
+        Check("back home"),
+        Key(VK_ESCAPE),
+        // round 6: the new settings (test data only; never the on/off switch, never a desktop button)
+        Open(PanelKind::Settings),
+        Check("settings open"),
+        Click(|h| matches!(h, Hit::QSlider(1))),
+        Check("transparency slider"),
+        Click(|h| matches!(h, Hit::QSlider(0))),
+        Click(|h| matches!(h, Hit::SetOpt(0, 2))),
+        Click(|h| matches!(h, Hit::SetOpt(0, 0))),
+        Click(|h| matches!(h, Hit::SetOpt(12, 1))),
+        Check("left desktops"),
+        Click(|h| matches!(h, Hit::SetOpt(12, 2))),
+        Click(|h| matches!(h, Hit::SetOpt(12, 0))),
+        Click(|h| matches!(h, Hit::SetOpt(13, 0))),
+        Check("status folds"),
+        Click(|h| matches!(h, Hit::SetOpt(13, 0))),
+        Wheel(-240),
+        Wheel(240),
+        Check("settings scrolled"),
+        Key(VK_ESCAPE),
+    ]
+}
+
+fn selftest_log(line: &str) {
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(util::data_dir().join("selftest.log")) {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
+impl App {
+    /// One self-test step; false when the list is done.
+    fn selftest_step(&mut self, i: usize) -> bool {
+        let steps = selftest_steps();
+        let Some(st) = steps.get(i).copied() else {
+            selftest_log("done");
+            return false;
+        };
+        let panel = self.panel.as_ref().map(|p| (p.surf.hwnd, p.hits.clone(), p.rect));
+        let post = |h: HWND, msg: u32, wp: usize, lp: isize| unsafe {
+            let _ = PostMessageW(Some(h), msg, WPARAM(wp), LPARAM(lp));
+        };
+        let at = |hits: &[(R, Hit)], rect: R, f: fn(&Hit) -> bool| hits.iter().find(|(_, h)| f(h)).map(|(r, _)| ((r.cx() - rect.x) as i32, (r.cy() - rect.y) as i32));
+        let lp = |x: i32, y: i32| ((y as isize & 0xFFFF) << 16) | (x as isize & 0xFFFF);
+        let what = match st {
+            Step::Open(k) => {
+                self.open_panel(k, 0);
+                format!("open {k:?}")
+            }
+            Step::NewFolder(k) => match start_pins(&self.m).get(k).cloned() {
+                Some((id, _)) if !id.starts_with(FOLDER) => {
+                    self.do_act(CtxAct::NewFolder(id.clone()));
+                    self.paint_panel();
+                    format!("new folder from {id}")
+                }
+                _ => "new folder: no app there".into(),
+            },
+            Step::IntoFolder(k) => match start_pins(&self.m).get(k).cloned() {
+                Some((id, _)) if !id.starts_with(FOLDER) => {
+                    self.do_act(CtxAct::AddToFolder(id.clone(), "Work".into()));
+                    self.paint_panel();
+                    format!("{id} into Work")
+                }
+                _ => "into folder: no app there".into(),
+            },
+            Step::Ungroup => {
+                self.do_act(CtxAct::Ungroup("Work".into()));
+                self.paint_panel();
+                "ungroup Work".into()
+            }
+            Step::Check(name) => {
+                let p = self.panel.as_ref();
+                format!(
+                    "check {name}: page {:?}, view {:?}, sel {}, scope {}, query {:?}, hits {}, menu {}, letters {}, scroll {:.0}/{:.0}, rect {:?}, renaming {:?}, folders {:?}, qpage {:?}, best acts {}, pins {:?}",
+                    p.map(|p| p.kind),
+                    self.m.start_view,
+                    self.m.sel,
+                    self.m.scope,
+                    self.m.query,
+                    p.map(|p| p.hits.len()).unwrap_or(0),
+                    self.m.ctx.as_ref().map(|c| c.rows.len()).unwrap_or(0),
+                    self.m.letters,
+                    self.m.all_scroll,
+                    self.m.all_target,
+                    p.map(|p| p.rect),
+                    self.m.renaming,
+                    self.m.cfg.start_folders,
+                    self.m.qpage,
+                    p.map(|p| p.hits.iter().filter(|(_, h)| matches!(h, Hit::BestAct(_))).count()).unwrap_or(0),
+                    start_pins(&self.m).iter().map(|x| x.0.clone()).collect::<Vec<_>>()
+                )
+            }
+            _ => {
+                let Some((h, hits, rect)) = panel else {
+                    selftest_log(&format!("step {i} {st:?}: no page open"));
+                    return true;
+                };
+                match st {
+                    Step::Key(k) => {
+                        post(h, WM_KEYDOWN, k.0 as usize, 0);
+                        format!("key {}", k.0)
+                    }
+                    Step::Char(c) => {
+                        post(h, WM_CHAR, c as usize, 0);
+                        format!("char {c:?}")
+                    }
+                    Step::Wheel(d) => {
+                        post(h, WM_MOUSEWHEEL, (d as i16 as u16 as usize) << 16, 0);
+                        format!("wheel {d}")
+                    }
+                    Step::Press(f) => match at(&hits, rect, f) {
+                        Some((x, y)) => {
+                            post(h, WM_MOUSEMOVE, 0, lp(x, y));
+                            post(h, WM_LBUTTONDOWN, 1, lp(x, y));
+                            format!("press at {x},{y}")
+                        }
+                        None => "press: nothing to point at".into(),
+                    },
+                    Step::DragTo(f, dx) => match hits.iter().find(|(_, hh)| f(hh)) {
+                        Some((r, _)) => {
+                            let (x, y) = ((r.cx() + r.w * dx as f32 / 100.0 - rect.x) as i32, (r.cy() - rect.y) as i32);
+                            post(h, WM_MOUSEMOVE, 1, lp(x - 3, y));
+                            post(h, WM_MOUSEMOVE, 1, lp(x, y));
+                            format!("drag to {x},{y}")
+                        }
+                        None => "drag: nothing to point at".into(),
+                    },
+                    Step::Release => {
+                        post(h, WM_LBUTTONUP, 0, lp(0, 0));
+                        "release".into()
+                    }
+                    Step::Move(f) | Step::Click(f) | Step::RClick(f) => match at(&hits, rect, f) {
+                        Some((x, y)) => {
+                            post(h, WM_MOUSEMOVE, 0, lp(x, y));
+                            match st {
+                                Step::Click(_) => {
+                                    post(h, WM_LBUTTONDOWN, 1, lp(x, y));
+                                    post(h, WM_LBUTTONUP, 0, lp(x, y));
+                                }
+                                Step::RClick(_) => post(h, WM_RBUTTONUP, 0, lp(x, y)),
+                                _ => {}
+                            }
+                            format!("{st:?} at {x},{y}")
+                        }
+                        None => format!("{st:?}: nothing to point at"),
+                    },
+                    _ => String::new(),
+                }
+            }
+        };
+        selftest_log(&format!("step {i}: {what}"));
+        true
+    }
 }
