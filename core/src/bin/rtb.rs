@@ -196,6 +196,11 @@ fn main() {
             }
         }
         ["windows"] => cmd_windows(&a),
+        // does Windows ask our shell hook where a window minimizes to (off-screen probe, nothing shows)
+        ["minrect-probe"] => match rtbcore::winlist::probe_minrect() {
+            Ok(v) => print(&v),
+            Err(e) => print(&json!({"error": e})),
+        },
         ["groups"] => {
             let ws = winlist::snapshot();
             let g: Vec<Value> = winlist::groups(&ws)

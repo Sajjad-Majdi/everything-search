@@ -628,6 +628,27 @@ pub struct DockItem {
     pub active: bool,
     pub attention: bool,
     pub pinned: bool,
+    /// a folder pinned by its path: its name stands small under it (instead of a tooltip, Sajjad 2026-11-28)
+    pub folder: bool,
+}
+
+/// Whether a path is a folder, asked of the disk once per path (the bar is laid out every frame).
+pub fn is_folder(path: &str) -> bool {
+    thread_local! {
+        static SEEN: std::cell::RefCell<HashMap<String, (bool, std::time::Instant)>> = std::cell::RefCell::new(HashMap::new());
+    }
+    SEEN.with(|c| {
+        let mut c = c.borrow_mut();
+        match c.get(path) {
+            // a folder stays a folder; "not a folder" is asked again after 30 s (a drive or share not ready yet)
+            Some((yes, t)) if *yes || t.elapsed().as_secs() < 30 => *yes,
+            _ => {
+                let yes = std::path::Path::new(path).is_dir();
+                c.insert(path.to_string(), (yes, std::time::Instant::now()));
+                yes
+            }
+        }
+    })
 }
 
 /// Pinned apps in the user's order, then open apps that are not pinned, in opening order.
@@ -644,7 +665,7 @@ pub fn dock(pins: &[String], apps: &[App], wins: &[WinInfo], fg: isize, monitor:
         let Some(a) = apps.iter().find(|a| &a.id == p) else {
             // a file, folder or program pinned by its path (dropped on the bar)
             if let Some(path) = p.strip_prefix(PATH_PIN) {
-                let mut it = DockItem { key: path.to_lowercase(), name: path_pin_name(path), icon: format!("exe:{path}"), app_id: Some(p.clone()), pinned: true, ..Default::default() };
+                let mut it = DockItem { key: path.to_lowercase(), name: path_pin_name(path), icon: format!("exe:{path}"), app_id: Some(p.clone()), pinned: true, folder: is_folder(path), ..Default::default() };
                 for (i, w) in wins.iter().enumerate() {
                     if !used[i] && w.exe.eq_ignore_ascii_case(path) {
                         used[i] = true;
@@ -689,7 +710,7 @@ pub fn dock(pins: &[String], apps: &[App], wins: &[WinInfo], fg: isize, monitor:
                     None if !w.exe.is_empty() => format!("exe:{}", w.exe),
                     None => format!("hwnd:{}", w.hwnd),
                 };
-                extra.push(DockItem { key: w.group.clone(), name, icon, app_id: app.map(|a| a.id.clone()), windows: vec![w.hwnd], active: w.hwnd == fg, attention: w.attention, pinned: false });
+                extra.push(DockItem { key: w.group.clone(), name, icon, app_id: app.map(|a| a.id.clone()), windows: vec![w.hwnd], active: w.hwnd == fg, attention: w.attention, pinned: false, folder: false });
             }
         }
     }
@@ -700,6 +721,8 @@ pub fn dock(pins: &[String], apps: &[App], wins: &[WinInfo], fg: isize, monitor:
 /// Status island + quick panel values (read on a worker; changes nothing).
 #[derive(Clone, Debug, Default)]
 pub struct Status {
+    /// only the quick part was read (`read_status_light`): the rest keeps what the bar already has
+    pub light: bool,
     /// the desktop background (quick panel)
     pub background: settings::Background,
     pub kb_mark: String,
@@ -724,6 +747,36 @@ pub struct Status {
 }
 
 /// Full read (about 100-150 ms; run off the UI thread, COM initialised).
+/// Quick Settings is open: every status read is a full one (its tiles and sliders show everything).
+pub static STATUS_FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The quick part of the status, for the bar while no page needs the rest: brightness (WMI), the radios, the VPNs
+/// (a process walk), the media, the wallpaper and the Quick Settings states stay as `prev` had them. A full read
+/// took ~115 ms of CPU every 3 s; the bar shows none of these. The UI keeps its own newer values of the rest.
+pub fn read_status_light(prev: &Status) -> Status {
+    let (apps_dark, _) = settings::dark_mode();
+    let px = settings::proxy();
+    let wf = settings::wifi();
+    let vol = audio::volume().unwrap_or_default();
+    let online = wf.connected || !settings::adapters_up().iter().all(|(n, d)| n.to_lowercase().contains("loopback") || d.to_lowercase().contains("loopback"));
+    Status {
+        kb_mark: settings::keyboard_language().1,
+        proxy_on: px.on(),
+        proxy_server: px.server.clone(),
+        wifi_ssid: wf.ssid,
+        wifi_signal: wf.signal,
+        online,
+        volume: vol.level,
+        muted: vol.muted,
+        sound_device: vol.device,
+        battery: settings::battery(),
+        dark: apps_dark,
+        accent: settings::windows_accent(),
+        light: true,
+        ..prev.clone()
+    }
+}
+
 pub fn read_status() -> Status {
     let (apps_dark, _) = settings::dark_mode();
     let px = settings::proxy();
@@ -752,6 +805,7 @@ pub fn read_status() -> Status {
         vpns: settings::vpns(),
         media: media::current().ok().flatten(),
         background: settings::background(),
+        light: false,
     }
 }
 
@@ -1027,6 +1081,10 @@ pub struct Model {
     pub hover_glide: Option<crate::gfx::R>,
     /// Start page: which view, and when the last view change started (slide)
     pub start_view: StartView,
+    /// the page opened from the Search button with "Search page: Centre": it sits in the middle of the screen
+    pub page_centre: bool,
+    /// the Start page now opening was asked for by Search
+    pub open_from_search: bool,
     /// the view before the last change (it slides out)
     pub prev_view: StartView,
     /// the folder name being typed (a real text box: caret, selection, words, undo)
@@ -1107,6 +1165,10 @@ pub struct Model {
     pub shown: usize,
     /// the bar button whose page is open (Start or Search): it shows the mark an open app has
     pub page_on: Option<crate::ui::Hit>,
+    /// the bar being drawn: its motions have their own keys (two screens never fight over one mark)
+    pub bar_i: usize,
+    /// the island window being drawn (bar coordinates): only what lies in it is drawn
+    pub draw_only: Option<crate::gfx::R>,
     /// the search whose file results are still wanted
     pub search_gen: u64,
 }
@@ -1139,6 +1201,8 @@ impl Model {
             cal_events: HashMap::new(),
             hover_glide: None,
             start_view: StartView::Home,
+            page_centre: false,
+            open_from_search: false,
             prev_view: StartView::Home,
             renaming: None,
             fptr: None,
@@ -1175,6 +1239,8 @@ impl Model {
             armed: None,
             shown: usize::MAX,
             page_on: None,
+            bar_i: 0,
+            draw_only: None,
             thumbs_sync: false,
             ai: AiState::Idle,
             ai_prompt: String::new(),

@@ -355,7 +355,8 @@ pub fn layout_bar(cv: &Canvas, m: &Model, dock: &[DockItem], w: f32, h: f32, s: 
     let lang_w = 40.0 * s;
     // the bar's own settings, at the island's right end (Sajjad 2026-11-28: one click away, in the island)
     let gear_w = 32.0 * s;
-    let cluster_w = (16.0 * 3.0 + 12.0 * 4.0) * s + if m.status.battery.present { 40.0 * s } else { 0.0 } + 16.0 * s;
+    // the network and the sound (a VPN or proxy is a small shield on the network icon, no cell of its own)
+    let cluster_w = (16.0 * 2.0 + 12.0 * 3.0) * s + if m.status.battery.present { 40.0 * s } else { 0.0 } + 16.0 * s;
     let seps = 4.0 * 7.0 * s;
     // whole pixels everywhere on the bar (sharp text and icons)
     let status_full = (pad * 2.0 + tray_w + meter_w + lang_w + cluster_w + clock_w + gear_w + seps).round();
@@ -548,6 +549,18 @@ pub fn activity_label(a: &rtbcore::progress::Activity) -> String {
     }
 }
 
+/// A pinned folder's icon: smaller and higher, room for its name below.
+fn folder_icon(ir: R, s: f32) -> R {
+    let k = 0.78;
+    let w = (ir.w * k).round();
+    R::new((ir.cx() - w / 2.0).round(), (ir.y - 3.0 * s).round(), w, w)
+}
+
+/// A pinned folder's name, small, under its icon (one line, cut at the tile's width).
+fn folder_label(cv: &Canvas, t: &Theme, name: &str, r: R, ir: R, s: f32) {
+    cv.text_mixed(name, R::new(r.x - 3.0 * s, ir.b() + 0.5 * s, r.w + 6.0 * s, 12.0 * s), 9.0 * s, 500, Align::Center, t.text2);
+}
+
 /// The magnifier window above the apps island: the app icons at their grown sizes, standing on the same base
 /// line as the small ones (they grow upward, like the macOS Dock). `lay` is in strip coordinates.
 pub fn draw_mag(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, dock: &[DockItem], lay: &BarLayout, s: f32) {
@@ -561,6 +574,15 @@ pub fn draw_mag(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
         let size = (icon_px * sc).round();
         let bottom = r.cy() + icon_px / 2.0 - 2.0 * s;
         let ir = R::new((r.cx() - size / 2.0).round(), (bottom - size).round(), size, size);
+        // a pinned folder: smaller, its name under it (it grows upward from above the name)
+        let ir = if d.folder {
+            let fw = (size * 0.78).round();
+            let base = folder_icon(R::new(r.cx() - icon_px / 2.0, r.cy() - icon_px / 2.0 - 2.0 * s, icon_px, icon_px), s).b();
+            folder_label(cv, t, &d.name, *r, R::new(ir.x, base - fw, fw, fw), s);
+            R::new((r.cx() - fw / 2.0).round(), (base - fw).round(), fw, fw)
+        } else {
+            ir
+        };
         // an icon out of the magnifier's reach keeps its own 1:1 picture: it looks exactly as it does at rest
         // (drawn smaller from the big picture it changed a little each time the magnifier came and went)
         match icons.get(cv, m, &d.icon, if size == icon_px { icon_px as u32 } else { big }) {
@@ -652,6 +674,11 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
     let blur = m.cfg.blur;
     let rad = RAD * s;
     let hov = |h: Hit| hover == Some(h);
+    // each island's window draws only its own island (all three were drawn, clipped, into every window)
+    let only = m.draw_only;
+    let want = |r: R| only.is_none_or(|c| c.x < r.r() + 40.0 * s && r.x - 40.0 * s < c.r() && c.y < r.b() + 40.0 * s && r.y - 40.0 * s < c.b());
+    let (left_on, apps_on, status_on) = (want(lay.ws_isl), want(lay.apps_isl), want(lay.status_isl));
+    if left_on {
     // the left island (workspaces or desktops)
     if lay.handle[LEFT] {
         handle_line(cv, t, lay, LEFT, s);
@@ -697,6 +724,8 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
             _ => {}
         }
     }
+    }
+    if apps_on {
     // the centre island: Start, the search icon, then the apps (away: its handle at the bottom edge)
     let apps_out = !lay.handle[APPS];
     if apps_out {
@@ -712,7 +741,7 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
         match h {
             Hit::Start | Hit::Search => {
                 // its page open: the plate and the accent pill an app in front has (fading in and out)
-                let on = m.fxb.get(if *h == Hit::Start { "pg:start" } else { "pg:search" }, if m.page_on == Some(*h) { 1.0 } else { 0.0 }, 0.16);
+                let on = m.fxb.get(&format!("pg:{}:{}", if *h == Hit::Start { "start" } else { "search" }, m.bar_i), if m.page_on == Some(*h) { 1.0 } else { 0.0 }, 0.16);
                 if on > 0.001 {
                     cv.fill_round(*r, 13.0 * s, t.accent_soft.a(t.accent_soft.3 * 0.8 * on));
                     let mw = 16.0 * s * on;
@@ -741,7 +770,7 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
         let Hit::Dock(i) = *h else { continue };
         let d = &dock[i];
         // tiles slide to a new place (a drag, a window that opened or closed); the magnifier moves them itself
-        let key = format!("dk:{}", d.key);
+        let key = format!("dk:{}:{}", m.bar_i, d.key);
         // (eased relative to the island: an island that glides carries its tiles at once)
         let x0 = lay.apps_isl.x;
         let x = if lay.mag_on {
@@ -765,6 +794,11 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
             cv.fill_round(*r, 13.0 * s, t.warn.a(0.20));
         }
         let ir = R::new(r.cx() - icon_px as f32 / 2.0, r.cy() - icon_px as f32 / 2.0 - 2.0 * s, icon_px as f32, icon_px as f32);
+        // a pinned folder: a smaller icon with its name under it
+        let ir = if d.folder { folder_icon(ir, s) } else { ir };
+        if d.folder {
+            folder_label(cv, t, &d.name, *r, ir, s);
+        }
         if !lay.mag_on {
             match icons.get(cv, m, &d.icon, icon_px) {
                 Some(b) => {
@@ -814,12 +848,16 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
     }
     // a Start page app over the bar: a mark where it lands
     if let Some(x) = m.dock_drop.filter(|_| apps_out) {
-        let mx = lay.apps_isl.x + m.fxb.get("dockdrop", x - lay.apps_isl.x, 0.12);
+        let mx = lay.apps_isl.x + m.fxb.get(&format!("dockdrop:{}", m.bar_i), x - lay.apps_isl.x, 0.12);
         let h = lay.tile * 0.62;
         cv.fill_round(R::new(mx - 1.5 * s, lay.apps_isl.cy() - h / 2.0, 3.0 * s, h), 1.5 * s, t.accent);
     }
+    }
     // activities
     for (i, r) in lay.acts.iter().enumerate() {
+        if !want(*r) {
+            continue;
+        }
         let a = &m.activities[i];
         glass(cv, t, *r, r.h / 2.0, s, backdrop, false, blur);
         use rtbcore::progress::State;
@@ -847,6 +885,9 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
         }
         cv.text(&activity_label(a), R::new(r.x + 32.0 * s, r.y, r.w - 42.0 * s, r.h), 12.0 * s, 600, Align::Left, t.text);
     }
+    if !status_on {
+        return;
+    }
     // status island
     let si = lay.status_isl;
     if lay.handle[STATUS] {
@@ -868,7 +909,7 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
         }
         if *h == Hit::QSettings {
             // its page open: the accent plate and pill Start has (fading in and out)
-            let on = m.fxb.get("pg:gear", if m.page_on == Some(Hit::QSettings) { 1.0 } else { 0.0 }, 0.16);
+            let on = m.fxb.get(&format!("pg:gear:{}", m.bar_i), if m.page_on == Some(Hit::QSettings) { 1.0 } else { 0.0 }, 0.16);
             if on > 0.001 {
                 cv.fill_round(r, 12.0 * s, t.accent_soft.a(t.accent_soft.3 * 0.8 * on));
                 let mw = 12.0 * s * on;
@@ -938,12 +979,18 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
                 let mut x = r.x + 10.0 * s;
                 let cy = r.cy();
                 let gbox = |x: f32| R::new(x, cy - 10.0 * s, 16.0 * s, 20.0 * s);
-                // proxy shield: green dot when the system proxy is on
-                cv.glyph(g::SHIELD, gbox(x), 14.0 * s, if st.proxy_on { t.text } else { t.text3 });
-                cv.circle(x + 14.0 * s, cy + 5.0 * s, 3.2 * s, if st.proxy_on { t.ok } else { t.text3.a(0.6) }, true, 0.0);
-                x += 28.0 * s;
                 let net = if !st.wifi_ssid.is_empty() { g::WIFI[((st.wifi_signal as usize) * 4 / 101).min(3)] } else if st.online { g::ETHERNET } else { g::GLOBE };
                 cv.glyph(net, gbox(x), 14.0 * s, if st.online || !st.wifi_ssid.is_empty() { t.text } else { t.text3 });
+                // a VPN or the proxy is on: a small shield on the network icon; nothing when there is none (Sajjad
+                // 2026-11-28: no icon of its own)
+                let vpn = st.proxy_on || st.vpns.iter().any(|v| v.connected);
+                let vk = m.fxb.get(&format!("vpnmark:{}", m.bar_i), if vpn { 1.0 } else { 0.0 }, 0.2);
+                if vk > 0.01 {
+                    let (bx, by, br) = (x + 14.5 * s, cy + 5.0 * s, 5.6 * s * (0.6 + 0.4 * vk));
+                    cv.circle(bx, by, br + 1.2 * s, t.solid.a(vk), true, 0.0);
+                    cv.circle(bx, by, br, t.ok.a(vk), true, 0.0);
+                    cv.glyph(g::SHIELD, R::new(bx - br, by - br, br * 2.0, br * 2.0), 6.5 * s * (0.6 + 0.4 * vk), C::hex(0xFFFFFF).a(vk));
+                }
                 x += 28.0 * s;
                 let vg = if st.muted { g::MUTE } else { g::VOL[((st.volume as usize) * 4 / 101).min(3)] };
                 cv.glyph(vg, gbox(x), 14.0 * s, t.text);
@@ -1297,9 +1344,9 @@ pub fn bg_page_h(m: &Model, iw: f32, s: f32) -> f32 {
         56.0 * s
     } else {
         let rows = bg_cells(m).div_ceil(BG_COLS) as f32;
-        26.0 * s + rows * bg_thumb(iw, s).1 + (rows - 1.0) * 8.0 * s
+        22.0 * s + rows * bg_thumb(iw, s).1 + (rows - 1.0) * 8.0 * s
     };
-    pick + (8.0 + 36.0 + 16.0 + 16.0 + 26.0 + 2.0 * 40.0 + 8.0) * s
+    pick + (4.0 + 32.0 + 12.0 + 12.0 + 22.0 + 34.0 + 8.0) * s
 }
 
 /// A small heading on the Background page.
@@ -1313,9 +1360,9 @@ fn bg_head(cv: &Canvas, t: &Theme, text: &str, ix: f32, y: f32, iw: f32, s: f32)
 #[allow(clippy::too_many_arguments)]
 pub fn draw_bg_page(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, ix: f32, iw: f32, y: &mut f32, hits: &mut Vec<(R, Hit)>, s: f32) {
     let bg = m.status.background.clone();
-    *y += 8.0 * s;
+    *y += 4.0 * s;
     // 1. Picture or Slideshow: the mark slides between the halves
-    let seg = R::new(ix, *y, iw, (36.0 * s).round());
+    let seg = R::new(ix, *y, iw, (32.0 * s).round());
     cv.fill_round(seg, 12.0 * s, t.tile);
     cv.stroke_round(seg, 12.0 * s, t.tile_border, 1.0);
     let half = (seg.w - 6.0 * s) / 2.0;
@@ -1335,7 +1382,7 @@ pub fn draw_bg_page(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache
         cv.text(name, R::new(lx + 22.0 * s, r.y, lw, r.h), 12.5 * s, 600, Align::Left, fg);
         hits.push((r, Hit::QBgMode(k as u8)));
     }
-    *y = seg.b() + 16.0 * s;
+    *y = seg.b() + 12.0 * s;
     // 2. the recent pictures with Browse and the AI box, or the slideshow's folder with Next
     if bg.slideshow {
         let r = R::new(ix, *y, iw, (56.0 * s).round());
@@ -1364,10 +1411,10 @@ pub fn draw_bg_page(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache
         cv.stroke_round(cb, 9.0 * s, t.tile_border, 1.0);
         cv.text("Change", cb, 12.0 * s, 500, Align::Center, t.text);
         hits.push((cb, Hit::QBgPick));
-        *y = r.b() + 16.0 * s;
+        *y = r.b() + 12.0 * s;
     } else {
         bg_head(cv, t, "Recent pictures", ix, *y, iw, s);
-        *y += 26.0 * s;
+        *y += 22.0 * s;
         let (tw, th) = bg_thumb(iw, s);
         let n = bg_cells(m);
         let pics = n - 2;
@@ -1397,29 +1444,33 @@ pub fn draw_bg_page(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache
             hits.push((r, hit));
         }
         let rows = n.div_ceil(BG_COLS) as f32;
-        *y += rows * th + (rows - 1.0) * 8.0 * s + 16.0 * s;
+        *y += rows * th + (rows - 1.0) * 8.0 * s + 12.0 * s;
     }
-    // 3. how the picture fits: six chips, the one in use filled
+    // 3. how the picture fits: one row of six, the mark slides to the one in use (the whole page fits without
+    // scrolling, Sajjad 2026-11-28)
     bg_head(cv, t, "Fit", ix, *y, iw, s);
-    *y += 26.0 * s;
-    let cw = (iw - 16.0 * s) / 3.0;
+    *y += 22.0 * s;
+    let seg = R::new(ix, *y, iw, (34.0 * s).round());
+    cv.fill_round(seg, 11.0 * s, t.tile);
+    cv.stroke_round(seg, 11.0 * s, t.tile_border, 1.0);
+    let cw = (seg.w - 6.0 * s) / FIT_ORDER.len() as f32;
+    let cur = FIT_ORDER.iter().position(|(_, c)| bg.position == *c as u32);
+    let mk = m.fx.get("bgfit", cur.unwrap_or(0) as f32, 0.22);
+    if cur.is_some() {
+        cv.fill_round(R::new(seg.x + 3.0 * s + cw * mk, seg.y + 3.0 * s, cw, seg.h - 6.0 * s), 8.0 * s, t.accent);
+    }
     for (k, (name, code)) in FIT_ORDER.iter().enumerate() {
-        let r = R::new(ix + (k % 3) as f32 * (cw + 8.0 * s), *y + (k / 3) as f32 * 40.0 * s, cw, 32.0 * s).snap();
-        let on = bg.position == *code as u32;
+        let r = R::new(seg.x + 3.0 * s + k as f32 * cw, seg.y + 3.0 * s, cw, seg.h - 6.0 * s);
+        let on = (k as f32 - mk).abs() < 0.5 && cur.is_some();
         let hit = Hit::QBgFitTo(*code);
-        let ok = m.fx.get(&format!("bgf:{code}"), if on { 1.0 } else { 0.0 }, 0.18);
-        let hk = m.fx.get(&format!("bgfh:{code}"), if m.hover == Some(hit) || m.pressed == Some(hit) { 1.0 } else { 0.0 }, 0.12);
-        cv.fill_round(r, 10.0 * s, t.tile.mix(t.accent, ok));
-        if hk > 0.001 && !on {
-            cv.fill_round(r, 10.0 * s, t.hover.a(t.hover.3 * hk));
+        let hk = m.fx.get(&format!("bgfh:{code}"), if !on && (m.hover == Some(hit) || m.pressed == Some(hit)) { 1.0 } else { 0.0 }, 0.12);
+        if hk > 0.001 {
+            cv.fill_round(r, 8.0 * s, t.hover.a(t.hover.3 * hk));
         }
-        if ok < 0.999 {
-            cv.stroke_round(r, 10.0 * s, t.tile_border.a(t.tile_border.3 * (1.0 - ok)), 1.0);
-        }
-        cv.text(name, r, 12.5 * s, if on { 600 } else { 500 }, Align::Center, t.text.mix(t.on_accent, ok));
+        cv.text(name, r, 11.5 * s, if on { 600 } else { 500 }, Align::Center, if on { t.on_accent } else { t.text });
         hits.push((r, hit));
     }
-    *y += 2.0 * 40.0 * s + 8.0 * s;
+    *y = seg.b() + 8.0 * s;
 }
 
 /// The small AI box next to Browse: the accent running into a neighbouring hue, a sparkle and "AI"; while a picture is
@@ -2090,15 +2141,15 @@ pub fn dock_menu(d: &DockItem, m: &Model) -> Vec<(String, u32, MenuAct)> {
         v.push((name.clone(), g::DOC, MenuAct::OpenRecent(i)));
     }
     if d.app_id.is_some() {
-        // Windows shows the app's name here; it opens one more window
-        v.push((if d.name.is_empty() { "New window".to_string() } else { d.name.clone() }, g::NEW_WINDOW, MenuAct::NewWindow));
+        // no row with only the app's name: it did nothing anyone needs (Sajjad 2026-11-28); a middle click or
+        // Shift+click still opens one more window
         if d.pinned {
             v.push(("Unpin from the bar".to_string(), g::UNPIN, MenuAct::Unpin));
         } else {
             v.push(("Pin to the bar".to_string(), g::PIN, MenuAct::Pin));
         }
         // a Store app cannot be run as administrator
-        if m.apps.iter().any(|a| Some(&a.id) == d.app_id.as_ref() && !a.path.is_empty()) {
+        if m.apps.iter().any(|a| Some(&a.id) == d.app_id.as_ref() && (!a.path.is_empty() || a.desktop)) {
             v.push(("Run as administrator".to_string(), g::ADMIN, MenuAct::RunAdmin));
         }
     }
@@ -2135,7 +2186,8 @@ pub fn tip_text(m: &Model, hit: Hit, dock: &[DockItem]) -> Option<String> {
         Hit::Desk(i) => format!("Desktop {}\nRight-click: new, close, Task view", i + 1),
         Hit::DeskAdd => "New desktop".into(),
         Hit::Search => "Search".into(),
-        Hit::Dock(d) => dock.get(d).filter(|x| x.windows.is_empty())?.name.clone(),
+        // a folder shows its name under it: no tooltip
+        Hit::Dock(d) => dock.get(d).filter(|x| x.windows.is_empty() && !x.folder)?.name.clone(),
         Hit::Lang => {
             let name = m.layouts.iter().find(|(_, l, _)| rtbcore::settings::lang_mark(*l) == st.kb_mark).map(|x| x.2.clone()).unwrap_or_else(|| st.kb_mark.clone());
             format!("{name}\nClick to switch the language")
@@ -2180,7 +2232,8 @@ pub fn draw_menu(cv: &Canvas, t: &Theme, m: &Model, rows: &[(String, u32, MenuAc
     let pad = 6.0 * s;
     let ph = pad * 2.0 + rows.len().max(1) as f32 * rh;
     let px = (anchor.cx() - pw / 2.0).clamp(8.0 * s, w - pw - 8.0 * s);
-    let py = (anchor.y - 12.0 * s - ph).max(8.0 * s);
+    // above its button; below it when the button sits at the top (the status island at the top), never over it
+    let py = if anchor.y - 12.0 * s - ph < 8.0 * s { anchor.b() + 12.0 * s } else { anchor.y - 12.0 * s - ph };
     let panel = R::new(px, py, pw, ph);
     glass(cv, t, panel, 14.0 * s, s, None, true, m.cfg.blur);
     let mut hits = vec![];

@@ -166,6 +166,10 @@ pub struct Canvas<'a> {
     pub dc: ID2D1DeviceContext,
     brush: ID2D1SolidColorBrush,
     formats: RefCell<HashMap<FmtKey, IDWriteTextFormat>>,
+    /// text widths already measured (a layout is made per measure; the bar measures the same labels every frame)
+    widths: RefCell<HashMap<(String, u32, u32), f32>>,
+    /// the icon shadow effect, made once (it was made again for every icon in every frame)
+    shadow: RefCell<Option<ID2D1Effect>>,
 }
 
 /// Round dots along a line (the dotted outlines).
@@ -191,7 +195,7 @@ impl<'a> Canvas<'a> {
                 }
             }
             let brush = dc.CreateSolidColorBrush(&C(0.0, 0.0, 0.0, 1.0).d2(), None)?;
-            Ok(Canvas { dev, dc, brush, formats: RefCell::new(HashMap::new()) })
+            Ok(Canvas { dev, dc, brush, formats: RefCell::new(HashMap::new()), widths: RefCell::new(HashMap::new()), shadow: RefCell::new(None) })
         }
     }
 
@@ -203,6 +207,13 @@ impl<'a> Canvas<'a> {
     /// Draw everything shifted by (dx, dy): panels keep monitor coordinates in a window of their own size.
     pub fn offset(&self, dx: f32, dy: f32) {
         unsafe { self.dc.SetTransform(&Matrix3x2::translation(dx, dy)) };
+    }
+
+    /// Like `offset`, then everything made `k` times as big around (cx, cy) in window pixels (a page growing out of
+    /// the button it came from).
+    pub fn offset_scaled(&self, dx: f32, dy: f32, k: f32, cx: f32, cy: f32) {
+        let m = Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: k * dx + cx * (1.0 - k), M32: k * dy + cy * (1.0 - k) };
+        unsafe { self.dc.SetTransform(&m) };
     }
 
     /// Move what follows by (dx, dy) on top of the current offset; give the returned value to `set_transform` after.
@@ -676,6 +687,21 @@ impl<'a> Canvas<'a> {
 
     /// Width of a text run.
     pub fn measure(&self, s: &str, size: f32, weight: u32) -> f32 {
+        let key = (s.to_string(), size.to_bits(), weight);
+        if let Some(w) = self.widths.borrow().get(&key) {
+            return *w;
+        }
+        let w = self.measure_now(s, size, weight);
+        let mut c = self.widths.borrow_mut();
+        // typed text and changing numbers keep adding new strings: start over now and then
+        if c.len() > 4000 {
+            c.clear();
+        }
+        c.insert(key, w);
+        w
+    }
+
+    fn measure_now(&self, s: &str, size: f32, weight: u32) -> f32 {
         let rtl = is_rtl_text(s);
         let fa = s.chars().any(|c| ('\u{0600}'..='\u{06FF}').contains(&c));
         let Some(f) = self.format(if fa { Font::Fa } else { Font::Ui }, size, weight, Align::Left, rtl) else { return 0.0 };
@@ -754,7 +780,15 @@ impl<'a> Canvas<'a> {
     pub fn bitmap_shadow(&self, bmp: &ID2D1Bitmap, r: R, blur: f32, dy: f32, alpha: f32) {
         let r = r.snap();
         unsafe {
-            let Ok(fx) = self.dc.CreateEffect(&CLSID_D2D1Shadow) else { return };
+            let cached = self.shadow.borrow().clone();
+            let fx = match cached {
+                Some(f) => f,
+                None => {
+                    let Ok(f) = self.dc.CreateEffect(&CLSID_D2D1Shadow) else { return };
+                    *self.shadow.borrow_mut() = Some(f.clone());
+                    f
+                }
+            };
             fx.SetInput(0, bmp, true);
             let px = bmp.GetPixelSize();
             let (sx, sy) = (r.w / px.width.max(1) as f32, r.h / px.height.max(1) as f32);
@@ -999,7 +1033,11 @@ pub fn blur_allowed() -> bool {
         scheme: *mut u16,
     }
     unsafe {
-        if windows::UI::ViewManagement::UISettings::new().and_then(|s| s.AdvancedEffectsEnabled()) == Ok(false) {
+        // one UISettings for the thread (a new WinRT object every second was wasted work)
+        thread_local! {
+            static UIS: Option<windows::UI::ViewManagement::UISettings> = windows::UI::ViewManagement::UISettings::new().ok();
+        }
+        if UIS.with(|u| u.as_ref().map(|s| s.AdvancedEffectsEnabled())) == Some(Ok(false)) {
             return false;
         }
         let mut p = SYSTEM_POWER_STATUS::default();

@@ -44,6 +44,8 @@ const WM_QDATA: u32 = WM_APP + 19;
 const WM_VDESK: u32 = WM_APP + 22;
 /// time.ir's occasions arrived (calendar page)
 const WM_CALDATA: u32 = WM_APP + 23;
+/// one motion frame, posted by the frame clock thread once per compositor frame
+const WM_FRAME: u32 = WM_APP + 24;
 
 /// Work for the quick worker: read a page's data (bool: Bluetooth also looks for nearby devices), or run a change
 /// for row `key` and read the page again.
@@ -157,7 +159,6 @@ pub const WM_RTB_SETTINGS: u32 = WM_APP + 21;
 const MAIN_CLASS: &str = "RustTaskbarMain";
 const T_TICK: usize = 1;
 const T_QUIT: usize = 2;
-const T_ANIM: usize = 3;
 const T_PREVIEW: usize = 4;
 const T_PREVIEW_CLOSE: usize = 5;
 const T_SELFTEST: usize = 6;
@@ -228,11 +229,59 @@ const MAG_S: f32 = 0.16;
 const FOLD_S: f32 = 0.22;
 
 /// Run the 60 fps animation timer (stops itself when nothing moves).
+/// Motion is wanted (the frame clock runs while this is on), and a frame message waits in the queue.
+static ANIM_ON: AtomicBool = AtomicBool::new(false);
+static FRAME_PENDING: AtomicBool = AtomicBool::new(false);
+static FRAME_CLOCK: std::sync::OnceLock<std::thread::Thread> = std::sync::OnceLock::new();
+
+/// Motion frames come from the compositor's own clock (60, 120 or 144 Hz, whatever the screen shows), one per
+/// frame, on a thread of their own: the UI thread never waits for it, and a hidden desktop only slows the clock
+/// (the wait ends after 25 ms). A 15 ms timer was not in step with the screen and every mouse move restarted it,
+/// so the magnifier skipped frames (Sajjad 2026-11-28; Fable advisor).
 fn start_anim() {
-    let main = HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _);
-    unsafe {
-        SetTimer(Some(main), T_ANIM, 15, None);
+    if ANIM_ON.swap(true, Ordering::SeqCst) {
+        return;
     }
+    let th = FRAME_CLOCK.get_or_init(|| {
+        std::thread::spawn(|| {
+            use windows::Win32::Graphics::DirectComposition::DCompositionWaitForCompositorClock;
+            let mut clock_ok = true;
+            loop {
+                if !ANIM_ON.load(Ordering::SeqCst) {
+                    std::thread::park();
+                    continue;
+                }
+                let t0 = std::time::Instant::now();
+                if clock_ok {
+                    // WAIT_OBJECT_0 (0): the compositor began a frame; WAIT_TIMEOUT after 25 ms: no compositor frame
+                    // (a hidden desktop draws none), so motion still runs at 40 frames a second there
+                    let r = unsafe { DCompositionWaitForCompositorClock(None, 25) };
+                    if r == u32::MAX {
+                        clock_ok = false;
+                    }
+                }
+                if !clock_ok {
+                    // older Windows: DWM's own flush, or a plain 8 ms when that does not wait either
+                    let _ = unsafe { windows::Win32::Graphics::Dwm::DwmFlush() };
+                }
+                if t0.elapsed().as_micros() < 1000 {
+                    std::thread::sleep(std::time::Duration::from_millis(8));
+                }
+                let main_h = MAIN_HWND.load(Ordering::SeqCst);
+                if main_h != 0 && ANIM_ON.load(Ordering::SeqCst) && !FRAME_PENDING.swap(true, Ordering::SeqCst) {
+                    let main = HWND(main_h as *mut _);
+                    unsafe {
+                        if PostMessageW(Some(main), WM_FRAME, WPARAM(0), LPARAM(0)).is_err() {
+                            FRAME_PENDING.store(false, Ordering::SeqCst);
+                        }
+                    }
+                }
+            }
+        })
+        .thread()
+        .clone()
+    });
+    th.unpark();
 }
 
 /// A DWM live thumbnail of `src` drawn into `dst` at `r` (window coordinates), keeping its shape.
@@ -379,12 +428,38 @@ struct Panel {
     /// the dock item a tile menu or preview was opened for
     item_key: Option<String>,
     glide: Option<(R, R, std::time::Instant)>,
-    /// closing: the page sinks and fades for CLOSE_S, then the window goes
+    /// closing: the page goes back into its button for CLOSE_S, then the window goes
     out: Option<std::time::Instant>,
+    /// the bar button the page came out of (it grows out of it and goes back into it)
+    from: Option<Hit>,
 }
 
-/// How long a closing page fades (Windows' flyouts take about as long).
-const CLOSE_S: f32 = 0.11;
+/// How long a page takes to come out of its button, and to go back into it (Sajjad 2026-11-28: everything that comes
+/// out of an island comes out of it with a motion, and goes back the same way).
+const OPEN_S: f32 = 0.24;
+const CLOSE_S: f32 = 0.17;
+/// how big a page starts when it comes out of its button
+const FLY_FROM: f32 = 0.42;
+
+/// The bar button a page belongs to.
+fn panel_from(kind: PanelKind) -> Option<Hit> {
+    Some(match kind {
+        PanelKind::Start => Hit::Start,
+        PanelKind::Launcher => Hit::Search,
+        PanelKind::Quick => Hit::Quick,
+        PanelKind::Tray => Hit::Tray,
+        PanelKind::Calendar => Hit::Clock,
+        PanelKind::Settings => Hit::QSettings,
+        PanelKind::Menu(i) => Hit::Dock(i),
+        PanelKind::WsMenu(i) => Hit::Workspace(i),
+        PanelKind::BarMenu(BarMenu::Lang) => Hit::Lang,
+        PanelKind::BarMenu(BarMenu::Clock) => Hit::Clock,
+        PanelKind::BarMenu(BarMenu::Start) => Hit::Start,
+        PanelKind::BarMenu(BarMenu::Status) => Hit::Quick,
+        // a window preview holds DWM's live pictures (they cannot grow): it only fades, like a tooltip
+        PanelKind::BarMenu(BarMenu::Bar) | PanelKind::Preview(_) | PanelKind::Tip(_) => return None,
+    })
+}
 
 struct App {
     dev: &'static Dev,
@@ -400,8 +475,6 @@ struct App {
     /// file search requests (search generation, text, how many) and the answer of the newest one
     files_tx: std::sync::mpsc::Sender<(u64, String, usize)>,
     files_slot: Arc<Mutex<Option<(u64, Result<(u32, Vec<search::Hit>), String>)>>>,
-    /// a brightness drag applies at most every 120 ms (a WMI call each); the last value applies on release
-    bright_at: Option<std::time::Instant>,
     /// the AI wallpaper's answer (a saved picture, or one short line)
     ai_slot: Arc<Mutex<Option<Result<String, String>>>>,
     /// the graphics device is gone: everything is made again on the next tick
@@ -584,6 +657,60 @@ fn launch_bg(id: &str) {
 }
 
 /// Run a setting change on a worker (radios take 1-3 s), then read the status again and repaint.
+/// Brightness and volume go to one worker that applies only the newest value: a WMI or COM call takes tens of ms,
+/// and the UI thread never waits for it (a slider drag stayed smooth only while nothing blocked).
+static LEVELS: std::sync::OnceLock<Arc<(Mutex<(Option<u32>, Option<u32>)>, std::sync::Condvar)>> = std::sync::OnceLock::new();
+
+/// When a slider last set a level: status reads made before the worker applied it would show the old level.
+static LEVEL_AT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+fn set_level(brightness: Option<u32>, volume: Option<u32>) {
+    if let Ok(mut g) = LEVEL_AT.lock() {
+        *g = Some(std::time::Instant::now());
+    }
+    let lv = LEVELS.get_or_init(|| {
+        let lv = Arc::new((Mutex::new((None, None)), std::sync::Condvar::new()));
+        let w = lv.clone();
+        std::thread::spawn(move || {
+            let _c = util::Com::init();
+            // a test copy never changes the PC
+            let mode = if std::env::var("RTB_SELFTEST").is_ok() { Mode::DryRun } else { Mode::Apply };
+            loop {
+                let (b, v) = {
+                    let Ok(mut g) = w.0.lock() else { return };
+                    while g.0.is_none() && g.1.is_none() {
+                        g = match w.1.wait(g) {
+                            Ok(g) => g,
+                            Err(_) => return,
+                        };
+                    }
+                    (g.0.take(), g.1.take())
+                };
+                if let Some(b) = b {
+                    if let Err(e) = settings::set_brightness(b, mode) {
+                        taskbar::log(&format!("brightness {b}: {e}"));
+                    }
+                }
+                if let Some(v) = v {
+                    if let Err(e) = audio::set_volume(v, mode) {
+                        taskbar::log(&format!("volume {v}: {e}"));
+                    }
+                }
+            }
+        });
+        lv
+    });
+    if let Ok(mut g) = lv.0.lock() {
+        if brightness.is_some() {
+            g.0 = brightness;
+        }
+        if volume.is_some() {
+            g.1 = volume;
+        }
+        lv.1.notify_one();
+    }
+}
+
 fn on_worker(slot: Arc<Mutex<Option<Status>>>, f: impl FnOnce() + Send + 'static) {
     std::thread::spawn(move || {
         let _c = util::Com::init();
@@ -615,6 +742,7 @@ fn blur_now(transp: u8) -> bool {
 
 impl App {
     fn destroy_bars(&mut self) {
+        winlist::clear_min_rects();
         for b in self.bars.drain(..) {
             for w in [b.magwin, b.shade].into_iter().flatten() {
                 unsafe {
@@ -652,10 +780,24 @@ impl App {
         if self.m.standalone {
             return;
         }
+        // tests: how long each bar frame takes (RTB_SELFTEST / RTB_TRACE_FRAMES)
+        let t0 = std::time::Instant::now();
+        self.paint_bar_now(i);
+        if trace_frames() {
+            if let Ok(mut v) = PAINT_MS.lock() {
+                v.push(t0.elapsed().as_secs_f32() * 1000.0);
+            }
+        }
+    }
+
+    fn paint_bar_now(&mut self, i: usize) {
         let t = bar_theme(&self.m);
+        let multi = self.bars.len() > 1;
+        self.m.bar_i = i;
         let Some(b) = self.bars.get_mut(i) else { return };
         let s = b.mon.scale();
-        let monitor = if monitors::list().len() > 1 { Some(b.mon.handle) } else { None };
+        // one bar per monitor: more than one bar means more than one screen (no monitor walk on every frame)
+        let monitor = if multi { Some(b.mon.handle) } else { None };
         let old_keys: Vec<String> = b.dock.iter().map(|d| d.key.clone()).collect();
         let mut lost = false;
         b.dock = dock(&self.m.cfg.pins, &self.m.apps, &self.m.windows, self.m.fg, monitor);
@@ -697,6 +839,8 @@ impl App {
         let t_glass = Theme { glass_shadow: 0.0, ..t };
         let blur = self.m.cfg.blur;
         let show = if b.hidden_for_fullscreen { SWP_HIDEWINDOW } else { SWP_SHOWWINDOW };
+        let t_prep = std::time::Instant::now();
+        let mut flush_ms = 0.0f32;
         // one window per island: add and remove to match the layout
         while b.isl.len() > pills.len() {
             if let Some(i) = b.isl.pop() {
@@ -775,13 +919,16 @@ impl App {
                 Some(PanelKind::Settings) => Some(Hit::QSettings),
                 _ => None,
             };
+            self.m.draw_only = Some(pill);
             draw_bar(cv, &t_glass, &mut self.m, &mut isl.surf.icons, &b.dock, &lay, s, None, b.hover);
+            self.m.draw_only = None;
             cv.unclip();
             // the grown icons, in the same picture as the island under them: one present shows both
             if roomy && lay.mag_on {
                 draw_mag(cv, &t_glass, &mut self.m, &mut isl.surf.icons, &b.dock, &lay, s);
             }
             cv.offset(0.0, 0.0);
+            let tf = std::time::Instant::now();
             let drawn = unsafe { cv.dc.EndDraw(None, None) };
             if drawn.is_err_and(|e| e.code() == windows::Win32::Foundation::D2DERR_RECREATE_TARGET) {
                 lost = true;
@@ -789,12 +936,18 @@ impl App {
             if let Some(sw) = &isl.surf.swap {
                 lost |= !sw.present();
             }
+            flush_ms += tf.elapsed().as_secs_f32() * 1000.0;
             // the blur behind the glass takes the plate's own shape (after the present, so both go together)
             if let Some(g) = isl.surf.glass.as_mut() {
                 let shape = plates.get(k).copied().flatten().filter(|_| blur).map(|(r, rad)| (R::new(r.x - win.x, r.y - win.y, r.w, r.h), rad));
                 if g.set(shape, 1.0) {
                     g.commit();
                 }
+            }
+        }
+        if trace_frames() {
+            if let Ok(mut v) = PART_MS.lock() {
+                v.push((t_prep.elapsed().as_secs_f32() * 1000.0, flush_ms));
             }
         }
         // the shadows: a soft shadow under every island, in one window below them all
@@ -980,6 +1133,17 @@ impl App {
                 }
             }
         }
+        // where each window's button is on the screen: Windows minimizes the window into it and brings it back out
+        // of it (the tile's resting place, also while its island is away)
+        let mut mins = vec![];
+        for (k, d) in b.dock.iter().enumerate() {
+            if let Some(r) = lay.rest_hit(Hit::Dock(k)) {
+                let (x, y) = (b.origin.0 as f32 + r.x, b.origin.1 as f32 + r.y);
+                let rc = [x.round() as i16, y.round() as i16, (x + r.w).round() as i16, (y + r.h).round() as i16];
+                mins.extend(d.windows.iter().map(|w| (*w, rc)));
+            }
+        }
+        winlist::set_min_rects(b.mon.handle, mins);
         b.lay = lay;
         if lost {
             self.device_lost = true;
@@ -1128,6 +1292,7 @@ impl App {
             m.ai_gemini = rtbcore::aiwall::use_gemini();
         }
         if kind == PanelKind::Start {
+            m.page_centre = m.open_from_search && m.cfg.launcher_center;
             m.sel = 0;
             m.query.set("");
             m.undo = None;
@@ -1156,7 +1321,12 @@ impl App {
                 SetTimer(Some(main), T_CARET, 530, None);
             }
         }
+        // Quick Settings shows everything: full status reads while it is open, and one right now
+        crate::model::STATUS_FULL.store(kind == PanelKind::Quick, Ordering::SeqCst);
         if kind == PanelKind::Quick {
+            unsafe {
+                SetTimer(Some(HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _)), T_SETTING, 1, None);
+            }
             self.load_thumbs();
             m_reset_qpage(&mut self.m);
             let _ = self.q_tx.send(QJob::Load(QPage::Project, false));
@@ -1186,7 +1356,7 @@ impl App {
                 SetTimer(Some(main), T_CARET, 530, None);
             }
         }
-        self.panel = Some(Panel { kind, surf, bar, origin: (x, y), rect: R::default(), hits: vec![], hover: None, sliders: vec![], drag: None, born: std::time::Instant::now(), rise: 0, thumbs: vec![], thumbs_for: vec![], sel_rect: None, sel_key: (usize::MAX, 0, 0), glide: None, item_key, out: None });
+        self.panel = Some(Panel { kind, surf, bar, origin: (x, y), rect: R::default(), hits: vec![], hover: None, sliders: vec![], drag: None, born: std::time::Instant::now(), rise: 0, thumbs: vec![], thumbs_for: vec![], sel_rect: None, sel_key: (usize::MAX, 0, 0), glide: None, item_key, out: None, from: if kind == PanelKind::Start && self.m.open_from_search { Some(Hit::Search) } else { panel_from(kind) } });
         self.paint_panel();
         unsafe {
             if matches!(kind, PanelKind::Tip(_)) {
@@ -1226,6 +1396,12 @@ impl App {
                 }
             }
         }
+        // only what is not there yet: every apps refresh used to read every icon at every size again
+        let have: std::collections::HashSet<String> = self.m.icons.iter().filter(|(_, v)| v.is_some()).map(|(k, _)| k.clone()).collect();
+        ids.retain(|id| sizes.iter().any(|n| !have.contains(&format!("{n}|app:{id}"))));
+        if ids.is_empty() {
+            return;
+        }
         let slot = self.icon_slot.clone();
         std::thread::spawn(move || {
             let _c = util::Com::init();
@@ -1233,6 +1409,9 @@ impl App {
             for (i, id) in ids.iter().enumerate() {
                 for &n in &sizes {
                     let key = format!("{n}|app:{id}");
+                    if have.contains(&key) {
+                        continue;
+                    }
                     batch.push((key, rtbcore::icons::shell_icon(&format!("shell:AppsFolder\\{id}"), n)));
                 }
                 // hand over in parts so the first icons are there soon
@@ -1390,6 +1569,7 @@ impl App {
     }
 
     fn close_panel(&mut self) {
+        crate::model::STATUS_FULL.store(false, Ordering::SeqCst);
         self.commit_rename();
         self.drop_drag_state();
         if self.kind() == Some(PanelKind::Settings) && self.panel.as_ref().is_some_and(|p| p.drag.is_some()) {
@@ -1430,7 +1610,11 @@ impl App {
             return;
         }
         if !here {
+            // a page opened from Search sits where "Search page" says from its first frame, and comes out of the
+            // Search button (it never jumps while open)
+            self.m.open_from_search = true;
             self.open_panel(PanelKind::Start, bar);
+            self.m.open_from_search = false;
         }
         self.start_view(StartView::Search);
         self.paint_panel();
@@ -1477,17 +1661,27 @@ impl App {
         if self.m.ctx_out.as_ref().is_some_and(|(_, t)| t.elapsed().as_secs_f32() > 0.2) {
             self.m.ctx_out = None;
         }
-        // motion: a panel rises 10 px and fades in over 170 ms
-        let k = (p.born.elapsed().as_secs_f32() / 0.17).min(1.0);
-        let mut ease = 1.0 - (1.0 - k).powi(3);
-        // the blur behind the page comes and goes with the page (a page that only changes keeps it)
-        let mut glass_op = ease;
+        // motion: a page grows out of the button it belongs to and fades in (a soft landing), and goes back into
+        // it when it closes; one without a button only fades
+        let k = (p.born.elapsed().as_secs_f32() / OPEN_S).min(1.0);
+        let grow_in = 1.0 - (1.0 - k).powi(4);
+        let mut ease = (k / 0.55).min(1.0);
+        let mut grow = grow_in;
         if let Some(t0) = p.out {
-            // closing: the reverse, faster
+            // closing: back into the button, faster, picking up speed
             let ko = (t0.elapsed().as_secs_f32() / CLOSE_S).min(1.0);
-            ease = (1.0 - ko).powi(2);
-            glass_op = ease;
+            grow = grow.min(1.0 - ko * ko);
+            ease = ease.min(1.0 - ko.powi(3));
         }
+        // the blur behind the page comes and goes with the page (a page that only changes keeps it)
+        let glass_op = ease;
+        // where the page grows from: the point of its edge nearest its button (monitor coordinates)
+        let fly = p.from.and_then(|hh| hit_rect(hh).or_else(|| if let Hit::Workspace(i) = hh { hit_rect(Hit::Desk(i)) } else { None })).filter(|_| p.rect.w > 0.0 && grow < 0.999).map(|a| {
+            let r = p.rect;
+            let cx = a.cx().clamp(r.x + 12.0 * s, r.r() - 12.0 * s);
+            let cy = if a.cy() >= r.b() { r.b() } else if a.cy() <= r.y { r.y } else { a.cy() };
+            (FLY_FROM + (1.0 - FLY_FROM) * grow, cx, cy)
+        });
         // the selection plate glides 90 ms to a new item
         self.m.plate = match p.glide {
             Some((from, to, t0)) => {
@@ -1511,7 +1705,10 @@ impl App {
             cv.clear(C(0.0, 0.0, 0.0, 0.0));
         }
         let layer = p.rect.w > 0.0 && ease < 1.0 && cv.push_opacity(R::new(0.0, 0.0, p.rect.w, p.rect.h), ease);
-        cv.offset(-ox, -oy);
+        match fly {
+            Some((k, cx, cy)) => cv.offset_scaled(-ox, -oy, k, cx - ox, cy - oy),
+            None => cv.offset(-ox, -oy),
+        }
         let mut frames = vec![];
         let mut new_sel: Option<R> = None;
         let (panel_r, hits, sliders) = match p.kind {
@@ -1521,6 +1718,7 @@ impl App {
                 (l.panel, l.hits, vec![])
             }
             PanelKind::Start => {
+                self.m.scr_h = h;
                 let l = draw_start(cv, &t, &mut self.m, &mut p.surf.icons, w, s, shift(b.lay.rest[APPS]), None);
                 new_sel = l.sel;
                 (l.panel, l.hits, vec![])
@@ -1610,7 +1808,7 @@ impl App {
         // the window follows the panel: same place, same size, rounded like it
         let want = R::new(panel_r.x.floor(), panel_r.y.floor(), panel_r.w.ceil(), panel_r.h.ceil());
         let (mx, my) = (b.mon.rect.left, b.mon.rect.top);
-        let rise = ((1.0 - ease) * 10.0 * s).round() as i32;
+        let rise = 0;
         // the page's corner radius, as its glass is drawn
         let rad = match p.kind {
             PanelKind::Launcher => 26.0,
@@ -1665,9 +1863,19 @@ impl App {
                 self.device_lost = true;
             }
         }
-        // the blur behind the page, in the page's own rounded shape (after the present: both go together)
+        // the blur behind the page, in the page's own rounded shape (after the present: both go together); it
+        // grows with the page
         if let Some(g) = p.surf.glass.as_mut() {
-            let shape = (self.m.cfg.blur && panel_r.w > 0.0).then(|| (R::new(panel_r.x - want.x, panel_r.y - want.y, panel_r.w, panel_r.h), rad));
+            let shape = (self.m.cfg.blur && panel_r.w > 0.0).then(|| {
+                let r = R::new(panel_r.x - want.x, panel_r.y - want.y, panel_r.w, panel_r.h);
+                match fly {
+                    Some((k, cx, cy)) => {
+                        let (cx, cy) = (cx - want.x, cy - want.y);
+                        (R::new(cx + (r.x - cx) * k, cy + (r.y - cy) * k, r.w * k, r.h * k), rad * k)
+                    }
+                    None => (r, rad),
+                }
+            });
             if g.set(shape, glass_op) {
                 g.commit();
             }
@@ -1918,8 +2126,8 @@ impl App {
             "setting" => {
                 let st = self.m.status.clone();
                 let nums: Option<u32> = self.m.query.text.split_whitespace().filter_map(|w| util::to_ascii_digits(w).trim_end_matches('%').parse().ok()).next();
-                let on_word = self.m.query.text.split_whitespace().any(|w| w == "on" || w == "روشن");
-                let off_word = self.m.query.text.split_whitespace().any(|w| w == "off" || w == "خاموش");
+                let on_word = self.m.query.text.split_whitespace().any(|w| w.eq_ignore_ascii_case("on") || w == "روشن");
+                let off_word = self.m.query.text.split_whitespace().any(|w| w.eq_ignore_ascii_case("off") || w == "خاموش");
                 let flip = move |cur: bool| if on_word { true } else if off_word { false } else { !cur };
                 let target = hit.target.clone();
                 // on a worker (a radio takes 1-3 s); the page repaints when the new status is read
@@ -1963,7 +2171,8 @@ impl App {
     /// Enter (or a click) on the selected thing of the Start page or the search page.
     fn launcher_enter(&mut self, second: bool) {
         if let Some(c) = &self.m.results.calc {
-            if !self.m.query.text.trim().is_empty() && self.m.sel == 0 && self.searching() {
+            // only where its card shows (the All scope)
+            if !self.m.query.text.trim().is_empty() && self.m.sel == 0 && self.m.scope == 0 && self.searching() {
                 copy_text(&c.text);
                 remember_search(&mut self.m.searches, &self.m.query.text);
                 self.close_panel();
@@ -2223,9 +2432,11 @@ impl App {
         let app_rows = |id: &str, on_start: bool, start_i: Option<usize>| {
             let a = m.apps.iter().find(|a| a.id == id);
             let mut v = vec![("Open".to_string(), g::OPEN_EXT, CtxAct::Launch(id.to_string()))];
-            // a Store app has no program file to run as administrator or to show
-            if a.is_some_and(|a| !a.path.is_empty()) {
+            // a Store app has no program file to show; a packaged desktop program (Terminal) still runs as administrator
+            if a.is_some_and(|a| !a.path.is_empty() || a.desktop) {
                 v.push(("Run as administrator".to_string(), g::ADMIN, CtxAct::RunAdmin(id.to_string())));
+            }
+            if a.is_some_and(|a| !a.path.is_empty()) {
                 v.push(("Open file location".to_string(), g::FOLDER, CtxAct::Locate(id.to_string())));
             }
             v.push((String::new(), 0, CtxAct::Separator));
@@ -2284,7 +2495,9 @@ impl App {
                 let id = self.folder_app(pin, i)?;
                 let name = self.folder_name(pin)?;
                 let mut v = app_rows(&id, true, None);
-                v.insert(4, ("Move out of the folder".to_string(), 0xE8C6, CtxAct::RemoveFromFolder(id.clone(), name)));
+                // first row after the line, whatever the app offers above it
+                let at = v.iter().position(|r| matches!(r.2, CtxAct::Separator)).map(|k| k + 1).unwrap_or(v.len());
+                v.insert(at, ("Move out of the folder".to_string(), 0xE8C6, CtxAct::RemoveFromFolder(id.clone(), name)));
                 v
             }
             Hit::AllApp(ai) => {
@@ -2782,7 +2995,8 @@ impl App {
             }
             Hit::QTile(i) => {
                 let tiles = quick_tiles(&self.m);
-                if let Some(tl) = tiles.get(i) {
+                // a greyed tile (no proxy server, no radio) does nothing: it never flips and fails silently
+                if let Some(tl) = tiles.get(i).filter(|t| t.enabled || t.on) {
                     let st = self.m.status.clone();
                     let name = tl.name;
                     // the tile shows its new state at once; the change itself runs on a worker
@@ -3623,37 +3837,56 @@ impl App {
     /// Motion frame: hover plates gliding, panels opening.
     fn anim_frame(&mut self) -> bool {
         let mut moving = false;
+        // each bar is drawn at most once per frame (it used to be drawn up to four times: once per reason)
+        let mut dirty = vec![false; self.bars.len()];
         if let Some((_, t0)) = &self.m.kb_anim {
             let running = t0.elapsed().as_secs_f32() < 0.2;
             if !running {
                 self.m.kb_anim = None;
             }
-            for i in 0..self.bars.len() {
-                self.paint_bar(i);
-            }
+            dirty.iter_mut().for_each(|d| *d = true);
             moving |= running;
         }
         if self.look_dirty {
             self.look_dirty = false;
             self.paint_all();
+            dirty.iter_mut().for_each(|d| *d = false);
         }
         if self.m.fxb.running() {
-            for i in 0..self.bars.len() {
-                self.paint_bar(i);
-            }
+            dirty.iter_mut().for_each(|d| *d = true);
             moving = true;
         }
+        // the magnifier follows the pointer where it is now, not where the last mouse message said
+        let cursor = unsafe {
+            let mut p = POINT::default();
+            GetCursorPos(&mut p).is_ok().then_some((p.x, p.y))
+        };
+        let (a, bb, c) = LANG_POP_S;
+        let pop = self.m.lang_pop.is_some_and(|t| t.elapsed().as_secs_f32() < a + bb + c);
         for i in 0..self.bars.len() {
-            if self.bars[i].glide.is_some() {
-                self.paint_bar(i);
-                moving |= self.bars[i].glide.is_some();
+            let b = &mut self.bars[i];
+            if b.glide.is_some() {
+                dirty[i] = true;
             }
-            if self.bars[i].moving {
-                let b = &self.bars[i];
-                let (a, bb, c) = LANG_POP_S;
-                let pop = self.m.lang_pop.is_some_and(|t| t.elapsed().as_secs_f32() < a + bb + c);
+            if b.moving {
+                if let (Some((cx, cy)), true) = (cursor, b.mag.1 >= 1.0) {
+                    let (x, y) = ((cx - b.origin.0) as f32, (cy - b.origin.1) as f32);
+                    if b.lay.apps_isl.has(x, y) {
+                        b.mag_x = x;
+                    }
+                }
+                dirty[i] = true;
+            }
+        }
+        for i in 0..self.bars.len() {
+            if !dirty[i] {
+                continue;
+            }
+            self.paint_bar(i);
+            let b = &self.bars[i];
+            moving |= b.glide.is_some();
+            if b.moving {
                 let running = ease_val(&b.mag, MAG_S).1 || b.fold.iter().any(|f| ease_val(f, FOLD_S).1) || pop;
-                self.paint_bar(i);
                 self.bars[i].moving = running;
                 moving |= running;
             }
@@ -3673,7 +3906,7 @@ impl App {
         }
         // a page: opening (rise and fade), the Start page's views sliding, the plate gliding, the list scrolling
         let Some(p) = self.panel.as_ref() else { return moving };
-        let opening = p.born.elapsed().as_secs_f32() < 0.2 || (p.kind == PanelKind::Quick && self.m.qpage_t0.is_some_and(|t| t.elapsed().as_secs_f32() < crate::ui::QPAGE_S + 0.02));
+        let opening = p.born.elapsed().as_secs_f32() < OPEN_S + 0.02 || (p.kind == PanelKind::Quick && self.m.qpage_t0.is_some_and(|t| t.elapsed().as_secs_f32() < crate::ui::QPAGE_S + 0.02));
         let gliding = p.glide.is_some();
         let sliding = p.kind == PanelKind::Start && self.m.view_t0.is_some_and(|t| t.elapsed().as_secs_f32() < 0.26);
         let d = self.m.all_target - self.m.all_scroll;
@@ -4045,7 +4278,7 @@ impl App {
             let v = (((x - tr.x) / tr.w).clamp(0.0, 1.0) * 100.0).round() as u32;
             if i == 0 {
                 self.m.status.volume = v;
-                let _ = audio::set_volume(v, Mode::Apply);
+                set_level(None, Some(v));
             } else if let Some(ss) = self.m.qdata.sessions.get_mut(i - 1) {
                 ss.volume = v;
                 let _ = self.q_tx.send(QJob::Mix(ss.pid, v, ss.muted));
@@ -4058,14 +4291,10 @@ impl App {
         let v = (((x - tr.x) / tr.w).clamp(0.0, 1.0) * 100.0).round() as u32;
         if i == 0 && self.m.status.brightness.is_some() {
             self.m.status.brightness = Some(v);
-            let dragging = self.panel.as_ref().is_some_and(|p| p.drag.is_some());
-            if !dragging || self.bright_at.is_none_or(|t| t.elapsed().as_millis() >= 120) {
-                self.bright_at = Some(std::time::Instant::now());
-                let _ = settings::set_brightness(v, Mode::Apply);
-            }
+            set_level(Some(v), None);
         } else {
             self.m.status.volume = v;
-            let _ = audio::set_volume(v, Mode::Apply);
+            set_level(None, Some(v));
         }
         self.paint_panel();
     }
@@ -4107,7 +4336,14 @@ fn draw_tray(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, ancho
         if !icons.0.contains_key(&k) {
             // a light bar: tray apps still send white icons for Windows' dark taskbar; those turn dark
             let light = !m.dark();
-            let b = icons::hicon_to_image(windows::Win32::UI::WindowsAndMessaging::HICON(ic.icon as *mut _), isz as u32).map(|img| if light { img.for_light_bar() } else { img }).and_then(|img| cv.make_bitmap(img.w, img.h, &img.px));
+            // an icon that comes out empty (a handle that failed to copy, or a picture with nothing in it: v2rayN's,
+            // Sajjad 2026-11-28) shows the app's own program icon instead of a hole
+            let own = (ic.icon != 0).then(|| icons::hicon_to_image(windows::Win32::UI::WindowsAndMessaging::HICON(ic.icon as *mut _), isz as u32)).flatten().filter(|img| img.px.chunks_exact(4).any(|p| p[3] > 8));
+            if own.is_none() {
+                taskbar::log(&format!("tray: the icon of {} is empty; its program icon is shown", if ic.exe.is_empty() { "an app" } else { &ic.exe }));
+            }
+            let img = own.map(|img| if light { img.for_light_bar() } else { img }).or_else(|| (!ic.exe.is_empty()).then(|| icons::file_icon(&ic.exe, isz as u32)).flatten());
+            let b = img.and_then(|img| cv.make_bitmap(img.w, img.h, &img.px));
             icons.0.insert(k.clone(), b);
         }
         if let Some(Some(b)) = icons.0.get(&k) {
@@ -4564,7 +4800,9 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                         }
                     }
                     a.bars[i].hover = hit;
-                    a.paint_bar(i);
+                    // drawn on the next screen frame, once (not here and again on the frame)
+                    a.bars[i].moving = true;
+                    start_anim();
                     // tooltips: after 600 ms of rest; at once while one is showing (like Windows)
                     let tip_open = matches!(a.kind(), Some(PanelKind::Tip(_)));
                     let tippable = hit.is_some_and(|hh| tip_text(&a.m, hh, &a.bars[i].dock).is_some());
@@ -4575,7 +4813,15 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                     }
                     if tip_open {
                         if let (true, Some(hh)) = (tippable, hit) {
-                            a.open_panel(PanelKind::Tip(hh), i);
+                            // the open tooltip moves to the new tile and takes its text: no new window per tile
+                            // (making one cost a frame while the pointer ran along the magnified icons)
+                            match a.panel.as_mut().filter(|p| matches!(p.kind, PanelKind::Tip(_)) && p.bar == i) {
+                                Some(p) => {
+                                    p.kind = PanelKind::Tip(hh);
+                                    a.paint_panel();
+                                }
+                                None => a.open_panel(PanelKind::Tip(hh), i),
+                            }
                         } else {
                             a.close_panel();
                         }
@@ -4742,6 +4988,9 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                                 }
                             }
                         }
+                    } else {
+                        // no Rust Task Manager: Windows' own (the tooltip promises a task manager)
+                        shell_open("taskmgr.exe");
                     }
                 }
                 Hit::Workspace(w) => {
@@ -4791,7 +5040,7 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                 if a.bars[i].lay.hit(pt.x as f32 + ox, pt.y as f32 + oy) == Some(Hit::Quick) {
                     let v = (a.m.status.volume as i32 + delta.signum() * 2).clamp(0, 100) as u32;
                     a.m.status.volume = v;
-                    let _ = audio::set_volume(v, Mode::Apply);
+                    set_level(None, Some(v));
                     a.paint_bar(i);
                 }
             }
@@ -4882,14 +5131,19 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             }
         })
         .is_some(),
-        WM_TIMER if wp.0 == T_ANIM => with_app(|a| {
-            if !a.anim_frame() {
-                unsafe {
-                    let _ = KillTimer(Some(h), T_ANIM);
+        WM_FRAME => {
+            let r = with_app(|a| {
+                if !a.anim_frame() {
+                    // nothing moves: the clock stops until the next motion starts
+                    ANIM_ON.store(false, Ordering::SeqCst);
                 }
-            }
-        })
-        .is_some(),
+            })
+            .is_some();
+            // only now: a frame that took longer than a screen frame skips a tick (a waiting frame message would
+            // come before every mouse and key message and starve them)
+            FRAME_PENDING.store(false, Ordering::SeqCst);
+            r
+        }
         WM_TIMER if wp.0 == T_PREVIEW => with_app(|a| {
             unsafe {
                 let _ = KillTimer(Some(h), T_PREVIEW);
@@ -5015,7 +5269,24 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             true
         }
         WM_STATUS => with_app(|a| {
-            if let Some(st) = a.status_slot.lock().ok().and_then(|mut s| s.take()) {
+            if let Some(mut st) = a.status_slot.lock().ok().and_then(|mut s| s.take()) {
+                if LEVEL_AT.lock().ok().and_then(|g| *g).is_some_and(|t| t.elapsed().as_millis() < 1500) {
+                    st.volume = a.m.status.volume;
+                    st.brightness = a.m.status.brightness;
+                }
+                if st.light {
+                    // a quick read: everything it did not read stays as the bar has it (an action's own full read
+                    // may be newer than the reader's last full one)
+                    let cur = &a.m.status;
+                    st.quick = cur.quick.clone();
+                    st.wifi_radio = cur.wifi_radio;
+                    st.bt_radio = cur.bt_radio;
+                    st.brightness = cur.brightness;
+                    st.vpns = cur.vpns.clone();
+                    st.media = cur.media.clone();
+                    st.background = cur.background.clone();
+                    st.light = false;
+                }
                 let new_picture = st.background.current != a.m.status.background.current;
                 // the language mark is fresher than a status read on a worker
                 let mark = std::mem::take(&mut a.m.status.kb_mark);
@@ -5032,8 +5303,11 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
         .is_some(),
         WM_APPS => with_app(|a| {
             if let Some(v) = a.apps_slot.lock().ok().and_then(|mut s| s.take()) {
-                if !a.m.cfg.pins_set {
+                // the default pins come once (an empty list at logon is no answer yet); later lists never replace
+                // what the user pinned meanwhile
+                if !a.m.cfg.pins_set && !v.is_empty() {
                     a.m.cfg.pins = default_pins(&v);
+                    a.m.cfg.pins_set = true;
                     a.m.cfg.save();
                 }
                 if a.m.cfg.start_pins.is_none() && !v.is_empty() {
@@ -5069,7 +5343,11 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             let got: Vec<(String, Option<rtbcore::icons::Image>)> = a.icon_slot.lock().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default();
             let thumbs = got.iter().any(|(k, _)| k.contains("|thumb:"));
             for (k, img) in got {
-                a.m.icons.entry(k).or_insert(img);
+                // a good picture replaces one that failed before
+                let e = a.m.icons.entry(k).or_insert(None);
+                if e.is_none() {
+                    *e = img;
+                }
             }
             if thumbs && a.kind() == Some(PanelKind::Quick) {
                 a.paint_panel();
@@ -5426,9 +5704,6 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             let dragged = a.panel.as_mut().and_then(|p| p.drag.take());
             if dragged.is_some() && a.kind() == Some(PanelKind::Settings) {
                 a.m.cfg.save();
-            }
-            if let (Some(0), Some(v)) = (dragged, a.m.status.brightness) {
-                let _ = settings::set_brightness(v, Mode::Apply);
             }
             unsafe {
                 let _ = ReleaseCapture();
@@ -5808,7 +6083,7 @@ pub fn run(target: Option<taskbar::Target>, quit_after: Option<u64>, win_key: bo
         let slot = q_slot.clone();
         std::thread::spawn(move || q_worker(q_rx, slot));
     }
-    let app = App { dev, meas, m, bars: vec![], panel: None, acts: acts.clone(), status_slot: status_slot.clone(), apps_slot: apps_slot.clone(), recent_slot, files_tx, files_slot, bright_at: None, ai_slot: Arc::new(Mutex::new(None)), device_lost: false, apps_at: Some(std::time::Instant::now()), setting_due: false, high_surrogate: None, icon_slot: Arc::new(Mutex::new(vec![])), selftest_i: 0, menu_at: R::default(), lang_target: 0, q_tx, q_slot, q_age: 0, closing: None, drag_pin: None, tip_wait: None, look_dirty: false, cal_fail: None, test_win: 0, meter: meter::Meter::new(), last_minute: String::new(), no_layout_fix: false, tray_on: target.is_some() };
+    let app = App { dev, meas, m, bars: vec![], panel: None, acts: acts.clone(), status_slot: status_slot.clone(), apps_slot: apps_slot.clone(), recent_slot, files_tx, files_slot, ai_slot: Arc::new(Mutex::new(None)), device_lost: false, apps_at: Some(std::time::Instant::now()), setting_due: false, high_surrogate: None, icon_slot: Arc::new(Mutex::new(vec![])), selftest_i: 0, menu_at: R::default(), lang_target: 0, q_tx, q_slot, q_age: 0, closing: None, drag_pin: None, tip_wait: None, look_dirty: false, cal_fail: None, test_win: 0, meter: meter::Meter::new(), last_minute: String::new(), no_layout_fix: false, tray_on: target.is_some() };
     APP.with(|a| *a.borrow_mut() = Some(app));
     with_app(|a| {
         a.build_bars();
@@ -5860,9 +6135,17 @@ pub fn run(target: Option<taskbar::Target>, quit_after: Option<u64>, win_key: bo
         let stop2 = stop.clone();
         std::thread::spawn(move || {
             let _c = util::Com::init();
+            // a full read every 15 s, or every 3 s while Quick Settings shows it all; the quick part every 3 s
+            let mut last: Option<Status> = None;
+            let mut n = 0u32;
             while !stop2.load(Ordering::SeqCst) {
                 std::thread::sleep(std::time::Duration::from_secs(3));
-                let st = read_status();
+                n += 1;
+                let st = match &last {
+                    Some(prev) if n % 5 != 0 && !crate::model::STATUS_FULL.load(Ordering::SeqCst) => crate::model::read_status_light(prev),
+                    _ => read_status(),
+                };
+                last = Some(st.clone());
                 *slot.lock().unwrap() = Some(st);
                 post(WM_STATUS);
             }
@@ -5983,6 +6266,8 @@ enum Step {
     Expect(&'static str, fn(&StSnap, &StSnap) -> bool),
     /// the self-test's own window on its hidden desktop: maximized (true) or gone (false)
     MaxWin(bool),
+    /// the test window minimizes (Windows asks the shell hook where its button is) and comes back
+    MinWin,
 }
 
 /// The Start page's pins as shown, and its folders.
@@ -6315,6 +6600,7 @@ fn selftest_steps() -> Vec<Step> {
         Check("all shown"),
         MaxWin(true),
         Check("maximized app"),
+        MinWin,
         // a page of an island keeps it out over the maximized app (the test window took the focus: the
         // settings page closed)
         Open(PanelKind::Start),
@@ -6334,6 +6620,16 @@ fn selftest_steps() -> Vec<Step> {
         Check("settings scrolled"),
         Key(VK_ESCAPE),
     ]
+}
+
+/// Bar frame times (ms), kept only in tests.
+static PAINT_MS: Mutex<Vec<f32>> = Mutex::new(Vec::new());
+/// per bar frame: the islands' part (ms), and of it EndDraw + Present (ms)
+static PART_MS: Mutex<Vec<(f32, f32)>> = Mutex::new(Vec::new());
+
+fn trace_frames() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("RTB_SELFTEST").is_ok() || std::env::var("RTB_TRACE_FRAMES").is_ok())
 }
 
 fn selftest_log(line: &str) {
@@ -6383,6 +6679,19 @@ impl App {
     fn selftest_step(&mut self, i: usize) -> bool {
         let steps = selftest_steps();
         let Some(st) = steps.get(i).copied() else {
+            if let Ok(mut v) = PAINT_MS.lock() {
+                v.sort_by(|a, b| a.total_cmp(b));
+                let q = |p: f32| v.get(((v.len() as f32 - 1.0) * p).round() as usize).copied().unwrap_or(0.0);
+                selftest_log(&format!("bar frames: {} drawn, median {:.2} ms, 90% {:.2} ms, 99% {:.2} ms, max {:.2} ms", v.len(), q(0.5), q(0.9), q(0.99), q(1.0)));
+            }
+            if let Ok(v) = PART_MS.lock() {
+                let mut a: Vec<f32> = v.iter().map(|x| x.0).collect();
+                let mut b: Vec<f32> = v.iter().map(|x| x.1).collect();
+                a.sort_by(|x, y| x.total_cmp(y));
+                b.sort_by(|x, y| x.total_cmp(y));
+                let med = |v: &Vec<f32>| v.get(v.len() / 2).copied().unwrap_or(0.0);
+                selftest_log(&format!("bar frame parts: islands median {:.2} ms, of it EndDraw+Present median {:.2} ms", med(&a), med(&b)));
+            }
             selftest_log("done");
             return false;
         };
@@ -6433,6 +6742,20 @@ impl App {
                     Ok(true) => format!("expect {name}: ok"),
                     _ => format!("expect {name}: FAIL, before {before:?}, now {now:?}"),
                 }
+            }
+            Step::MinWin => {
+                // our own window is not on the bar (our own events are skipped): give it a button for this test
+                let r = self.bars.first().and_then(|b| b.lay.rest_hit(Hit::Start).map(|r| (b.origin, r)));
+                if let (Some(((ox, oy), r)), true) = (r, self.test_win != 0) {
+                    let (x, y) = (ox as f32 + r.x, oy as f32 + r.y);
+                    winlist::set_min_rects(-1, vec![(self.test_win, [x as i16, y as i16, (x + r.w) as i16, (y + r.h) as i16])]);
+                    unsafe {
+                        let _ = ShowWindow(HWND(self.test_win as *mut _), SW_MINIMIZE);
+                        let _ = ShowWindow(HWND(self.test_win as *mut _), SW_RESTORE);
+                    }
+                    winlist::set_min_rects(-1, vec![]);
+                }
+                format!("test window minimized and back; Windows asked for a button {} time(s), {} for ours, last {}", winlist::min_rect_asks().0, winlist::min_rect_asks().1, winlist::min_rect_last())
             }
             Step::MaxWin(on) => {
                 self.selftest_window(on);

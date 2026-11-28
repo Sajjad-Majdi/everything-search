@@ -15,11 +15,13 @@ pub struct App {
     pub path: String,
     /// packaged (Store / MSIX) app
     pub packaged: bool,
+    /// a packaged app that runs as a desktop program (Terminal): it can run as administrator, like in Windows' Start
+    pub desktop: bool,
 }
 
 impl App {
     pub fn json(&self) -> Value {
-        json!({"name": self.name, "id": self.id, "path": self.path, "packaged": self.packaged})
+        json!({"name": self.name, "id": self.id, "path": self.path, "packaged": self.packaged, "desktop": self.desktop})
     }
     /// Grouping key matching `winlist::WinInfo::group`: the AUMID, or the exe path in lower case.
     pub fn group_key(&self) -> String {
@@ -85,7 +87,18 @@ pub fn list() -> Res<Vec<App>> {
                         }
                     }
                 }
-                out.push(App { packaged: is_packaged_id(&id), name, id, path });
+                let packaged = is_packaged_id(&id);
+                // System.AppUserModel.HostEnvironment is 1 for a Store app (Calculator); a desktop program inside a package
+                // (Terminal, Notepad) has none
+                let mut desktop = false;
+                if packaged {
+                    use windows::core::Interface;
+                    const HOST_ENV: windows::Win32::Foundation::PROPERTYKEY = windows::Win32::Foundation::PROPERTYKEY { fmtid: windows::core::GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3), pid: 14 };
+                    if let Ok(i2) = it.cast::<IShellItem2>() {
+                        desktop = !matches!(i2.GetUInt32(&HOST_ENV), Ok(1));
+                    }
+                }
+                out.push(App { packaged, desktop, name, id, path });
             }
             if hr.is_err() || got == 0 {
                 break;

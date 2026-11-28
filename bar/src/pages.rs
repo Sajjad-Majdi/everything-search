@@ -394,8 +394,13 @@ pub fn start_size(m: &Model, s: f32) -> (f32, f32) {
 pub fn draw_start(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, w: f32, s: f32, island: R, backdrop: Option<&ID2D1Image>) -> LauncherLayout {
     let (pw, ph) = start_size(m, s);
     let pw = pw.min(w - 16.0 * s);
-    let px = (island.cx() - pw / 2.0).clamp(8.0 * s, w - pw - 8.0 * s).round();
-    let py = (island.y - 10.0 * s - ph).round().max((8.0 * s).round());
+    let above = island.y - 10.0 * s - ph;
+    let (px, py) = if m.page_centre && m.scr_h > 0.0 {
+        // "Search page: Centre": the middle of the screen (never over the bar)
+        (((w - pw) / 2.0).round(), ((m.scr_h - ph) / 2.0).min(above).round().max((8.0 * s).round()))
+    } else {
+        ((island.cx() - pw / 2.0).clamp(8.0 * s, w - pw - 8.0 * s).round(), above.round().max((8.0 * s).round()))
+    };
     let panel = R::new(px, py, pw, ph);
     let mut hits: Vec<(R, Hit)> = vec![];
     let mut sel_rect = None;
@@ -649,7 +654,28 @@ fn draw_results(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, ix
             } else {
                 action_button(cv, t, b, &label, true, s);
             }
-            bx = b.x - 10.0 * s;
+            bx = b.x - 8.0 * s;
+            // an app: Run as administrator and Open file location, the same height as Open, left of it
+            if top.kind == "app" && !armed {
+                let acts = app_acts(m, &top.target);
+                for (k, (_, gl, act)) in acts.iter().enumerate().rev().filter(|(_, a)| in_card(&a.2)) {
+                    let lb = card_label(act);
+                    let bw = (cv.measure(lb, 12.0 * s, 500) + 42.0 * s).round();
+                    let br = R::new(bx - bw, r.cy() - 16.0 * s, bw, 32.0 * s).snap();
+                    let hit = Hit::BestAct(k);
+                    let hk = m.fx.get(&format!("bca:{k}"), if m.hover == Some(hit) || m.pressed == Some(hit) { 1.0 } else { 0.0 }, 0.12);
+                    cv.fill_round(br, 10.0 * s, t.field);
+                    if hk > 0.001 {
+                        cv.fill_round(br, 10.0 * s, t.hover.a(t.hover.3 * hk));
+                    }
+                    cv.stroke_round(br, 10.0 * s, t.tile_border, 1.0);
+                    cv.glyph(*gl, R::new(br.x + 10.0 * s, br.y, 16.0 * s, br.h), 12.0 * s, t.text2);
+                    cv.text(lb, R::new(br.x + 30.0 * s, br.y, br.w - 36.0 * s, br.h), 12.0 * s, 500, Align::Left, t.text);
+                    hits.push((br, hit));
+                    bx = br.x - 6.0 * s;
+                }
+            }
+            bx -= 2.0 * s;
         }
         let title = if armed { format!("{}?", top.title) } else { top.title.clone() };
         cv.text_marked(&title, R::new(r.x + 68.0 * s, r.y + 14.0 * s, bx - r.x - 76.0 * s, 26.0 * s), 15.5 * s, 600, if armed { t.danger } else { t.text }, t.accent, &top.matched);
@@ -665,7 +691,7 @@ fn draw_results(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, ix
             let ph = (28.0 * s).round();
             let mut x = ix;
             let armed_id = m.armed.clone();
-            for (k, (label, gl, act)) in acts.iter().enumerate() {
+            for (k, (label, gl, act)) in acts.iter().enumerate().filter(|(_, a)| !in_card(&a.2)) {
                 let w = pill_w(cv, label, s);
                 if x > ix && x + w > ix + iw {
                     x = ix;
@@ -682,7 +708,7 @@ fn draw_results(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, ix
                 hits.push((pr, Hit::BestAct(k)));
                 x += w + (6.0 * s).round();
             }
-            if !acts.is_empty() {
+            if acts.iter().any(|a| !in_card(&a.2)) {
                 y += (34.0 * s).round() + (6.0 * s).round();
             }
         }
@@ -1239,8 +1265,10 @@ pub fn row_acts(m: &Model, h: &SHit) -> Vec<(u32, CtxAct)> {
 pub fn app_acts(m: &Model, id: &str) -> Vec<(String, u32, CtxAct)> {
     let a = m.apps.iter().find(|a| a.id == id);
     let mut v = vec![];
-    if a.is_some_and(|a| !a.path.is_empty()) {
+    if a.is_some_and(|a| !a.path.is_empty() || a.desktop) {
         v.push(("Run as administrator".to_string(), g::ADMIN, CtxAct::RunAdmin(id.to_string())));
+    }
+    if a.is_some_and(|a| !a.path.is_empty()) {
         v.push(("Open file location".to_string(), g::FOLDER, CtxAct::Locate(id.to_string())));
     }
     if m.cfg.on_start(id) {
@@ -1262,8 +1290,19 @@ pub fn app_acts(m: &Model, id: &str) -> Vec<(String, u32, CtxAct)> {
 
 /// Height of the labelled actions under an app's best match (wrapped pills).
 pub fn best_acts_h(cv: &Canvas, m: &Model, id: &str, iw: f32, s: f32) -> f32 {
-    let rows = pill_rows(cv, &app_acts(m, id), iw, s);
+    let acts: Vec<_> = app_acts(m, id).into_iter().filter(|a| !in_card(&a.2)).collect();
+    let rows = pill_rows(cv, &acts, iw, s);
     if rows == 0 { 0.0 } else { rows as f32 * (34.0 * s).round() + (6.0 * s).round() }
+}
+
+/// Run as administrator and Open file location sit inside the best match's card, left of Open (Sajjad 2026-11-28).
+fn in_card(act: &CtxAct) -> bool {
+    matches!(act, CtxAct::RunAdmin(_) | CtxAct::Locate(_))
+}
+
+/// The short label of an action button inside the best match's card.
+fn card_label(act: &CtxAct) -> &'static str {
+    if matches!(act, CtxAct::RunAdmin(_)) { "Run as admin" } else { "File location" }
 }
 
 fn pill_w(cv: &Canvas, label: &str, s: f32) -> f32 {

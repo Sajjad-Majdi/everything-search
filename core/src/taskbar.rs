@@ -632,6 +632,9 @@ unsafe extern "system" fn owner_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                             let _ = KillTimer(Some(h), T_REHIDE);
                             rehide(&t);
                             fix_work_area(&t);
+                            // Explorer's new taskbar registered its shell hook: ours goes after it again, so windows
+                            // still minimize into our icons
+                            crate::winlist::reregister_shell_hook();
                         }
                         T_WORKAREA => {
                             let _ = KillTimer(Some(h), T_WORKAREA);

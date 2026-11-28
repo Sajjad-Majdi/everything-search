@@ -204,18 +204,19 @@ fn wifi_open_h(m: &Model, n: &rtbcore::wlan::Network, s: f32) -> f32 {
 pub fn draw_qpage(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, panel: R, s: f32) -> QuickLayout {
     let (pw, ph, px, py) = (panel.w, panel.h, panel.x, panel.y);
     let pad = 14.0 * s;
-    let head = 50.0 * s;
+    // the header band: back, title and switch in its middle, as much room above as below (Sajjad 2026-11-28)
+    let head = 52.0 * s;
     let foot = 46.0 * s;
     let full = body_h(cv, m, s);
-    let chrome = pad + head + 8.0 * s + foot;
+    let chrome = head + 4.0 * s + 8.0 * s + foot;
     let body_vis = (ph - chrome).max(40.0 * s);
     m.qscroll = m.qscroll.clamp(0.0, (full - body_vis).max(0.0));
     let mut hits = vec![];
     let mut sliders = vec![];
     let ix = px + pad;
     let iw = pw - 2.0 * pad;
-    // header: back, title, the radio switch
-    let mut y = py + pad;
+    // header: back, title, the radio switch, centred in the band above the line
+    let mut y = py + head / 2.0 - 21.0 * s;
     let back = R::new(ix - 4.0 * s, y + 4.0 * s, 34.0 * s, 34.0 * s);
     if m.hover == Some(Hit::QBack) {
         cv.fill_round(back, 8.0 * s, t.hover);
@@ -234,14 +235,15 @@ pub fn draw_qpage(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, 
         switch_fx(cv, t, m, "qradio", sw, on, hot, s);
         hits.push((sw.inset(-6.0 * s, -6.0 * s), Hit::QPageToggle));
     }
-    y += head;
+    y = py + head + 4.0 * s;
     cv.line(px, y - 4.0 * s, px + pw, y - 4.0 * s, t.line, 1.0);
     let row = ROW * s;
     let body_r = R::new(px, y - 3.0 * s, pw, body_vis + 3.0 * s);
     cv.clip(body_r);
     let head_hits = hits.len();
     y -= m.qscroll;
-    if !m.qdata.loaded && !matches!(m.qpage, QPage::Background | QPage::AiWall) {
+    if !m.qdata.loaded && !matches!(m.qpage, QPage::Background | QPage::AiWall | QPage::Wifi | QPage::Bt) {
+        // (Wi-Fi and Bluetooth say "Looking for …" themselves: two lines on top of each other before)
         cv.text("Loading…", R::new(ix + 10.0 * s, y, iw, row), 13.0 * s, 400, Align::Left, t.text2);
     }
     match m.qpage {

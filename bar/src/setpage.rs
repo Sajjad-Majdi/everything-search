@@ -123,9 +123,12 @@ pub fn draw_settings(cv: &Canvas, t: &Theme, m: &mut Model, w: f32, h: f32, s: f
         cv.fill_round(badge, 12.0 * s, if on { t.accent } else { t.track });
         cv.glyph(g::POWER, badge, 18.0 * s, if on { t.on_accent } else { t.text2 });
         let tx = badge.r() + 14.0 * s;
-        cv.text("Rust Taskbar", R::new(tx, card.y + 13.0 * s, card.w - 200.0 * s, 24.0 * s), 16.0 * s, 600, Align::Left, t.text);
+        cv.text("Rust Taskbar", R::new(tx, card.y + 13.0 * s, card.r() - 82.0 * s - tx, 24.0 * s), 16.0 * s, 600, Align::Left, t.text);
+        // the long line on a wide page, a short one when it would be cut (one column)
+        let room = card.r() - 82.0 * s - tx;
         let sub = if on { "On: replaces the Windows taskbar and starts with Windows" } else { "Off: the Windows taskbar is in use, also after a restart" };
-        cv.text(sub, R::new(tx, card.y + 38.0 * s, card.w - 200.0 * s, 20.0 * s), 12.5 * s, 400, Align::Left, t.text2);
+        let sub = if cv.measure(sub, 12.5 * s, 400) <= room { sub } else if on { "On: replaces the Windows taskbar" } else { "Off: the Windows taskbar is in use" };
+        cv.text(sub, R::new(tx, card.y + 38.0 * s, room, 20.0 * s), 12.5 * s, 400, Align::Left, t.text2);
         let hot = hov(Hit::SetOpt(8, 0));
         switch_fx(cv, t, m, "set:onoff", R::new(card.r() - 16.0 * s - 50.0 * s, card.cy() - 13.0 * s, 50.0 * s, 26.0 * s), on, hot, s);
         hits.push((card, Hit::SetOpt(8, 0)));
@@ -357,31 +360,23 @@ fn theme_tile(cv: &Canvas, t: &Theme, r: R, k: usize, s: f32, accent: u32) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// the Islands card (Sajjad 2026-11-28): everything about showing and hiding the three islands in one place. On
-// top a picture of the screen with the three islands as they are set (an island set to hide is a dotted place
-// and a handle at its edge; it slides there when the choice changes). Under each island its own choices, as
-// picture tiles like the theme's: what it holds or where it is, then Shown or Auto-hide. The card's head holds
-// the switch for all of them: away while an app is maximized.
+// the Islands card (Sajjad 2026-11-28, made simple the same day: «گیج کننده و شلوغ ... نقاشی ها»): one live picture
+// of the screen with the three islands as they are set, then plain rows like the rest of the page. Left: each
+// island Shown or Auto-hide (the left one also Off). Right: what the left island holds, where the status island
+// sits, the magnifier. The card's head holds the switch for all of them: away while an app is maximized.
 
-/// the screen picture's height, a choice picture's height, the name under it, an island's head
-const PV_H: f32 = 76.0;
-const PIC_H: f32 = 40.0;
-const LBL_H: f32 = 20.0;
-const BLK_HEAD: f32 = 26.0;
-const BLK_GAP: f32 = 14.0;
+/// the screen picture's height
+const PV_H: f32 = 84.0;
 const MAX_LABEL: &str = "Hide all when an app is maximized";
 
+/// One column of rows (a narrow page) or two.
 fn stacked(w: f32, s: f32) -> bool {
     w < 700.0 * s
 }
 
-fn block_h(s: f32) -> f32 {
-    (BLK_HEAD + PIC_H + LBL_H + 10.0 + PIC_H + LBL_H) * s
-}
-
 fn islands_h(w: f32, s: f32) -> f32 {
-    let blocks = if stacked(w, s) { 3.0 * block_h(s) + 2.0 * BLK_GAP * s + ROW * s } else { block_h(s) };
-    CARD_HEAD * s + PV_H * s + 14.0 * s + blocks + 12.0 * s
+    let rows = if stacked(w, s) { 7.0 } else { 3.0 };
+    CARD_HEAD * s + PV_H * s + 8.0 * s + rows * ROW * s + 6.0 * s
 }
 
 /// The island a settings item belongs to (its picture on the screen is marked while the pointer is there).
@@ -508,160 +503,6 @@ fn pic_bg(cv: &Canvas, p: &Pic, r: R, rad: f32) {
     cv.fill_round_vgrad(r, rad, p.top, p.bottom, 1.0);
 }
 
-/// How a choice's name starts: with nothing, an eye (open or dotted), or a glyph.
-#[derive(Clone, Copy)]
-enum Mark {
-    None,
-    Eye(bool),
-    Glyph(u32),
-}
-
-/// A row of picture tiles, one of them chosen: a ring slides to the chosen one and its name turns the accent
-/// colour. `pic` draws a tile's picture.
-#[allow(clippy::too_many_arguments)]
-fn choices(cv: &Canvas, t: &Theme, m: &mut Model, key: &str, r: R, names: &[(&str, Mark)], cur: Option<usize>, opt: u8, s: f32, hover: Option<Hit>, hits: &mut Vec<(R, Hit)>, live: bool, pic: &dyn Fn(R, usize)) {
-    let n = names.len();
-    let gap = 8.0 * s;
-    let tw = ((r.w - gap * (n - 1) as f32) / n as f32).floor();
-    let ph = PIC_H * s;
-    let rad = 10.0 * s;
-    let p = pic_colours(t);
-    for (j, (name, mark)) in names.iter().enumerate() {
-        let tile = R::new(r.x + j as f32 * (tw + gap), r.y, tw, ph);
-        let hh = Hit::SetOpt(opt, j as u8);
-        let hot = live && hover == Some(hh);
-        let pk = m.fx.get(&format!("{key}:p{j}"), if live && m.pressed == Some(hh) { 1.0 } else { 0.0 }, 0.08);
-        let tile = tile.inset(1.5 * s * pk, 1.5 * s * pk);
-        pic_bg(cv, &p, tile, rad);
-        pic(tile, j);
-        // pressed: a little smaller and darker
-        if pk > 0.001 {
-            cv.fill_round(tile, rad, C(0.0, 0.0, 0.0, 0.10 * pk));
-        }
-        let hk = m.fx.get(&format!("{key}:h{j}"), if hot { 1.0 } else { 0.0 }, 0.12);
-        cv.stroke_round(tile, rad, t.tile_border.mix(t.text3, hk), 1.0);
-        let on = m.fx.get(&format!("{key}:o{j}"), if Some(j) == cur { 1.0 } else { 0.0 }, 0.2);
-        let col = t.text2.mix(t.accent, on);
-        let weight = if Some(j) == cur { 600 } else { 500 };
-        let fs = 12.0 * s;
-        let tw_txt = cv.measure(name, fs, weight);
-        let icon_w = if matches!(mark, Mark::None) { 0.0 } else { 18.0 * s };
-        let lx = (tile.cx() - (tw_txt + icon_w) / 2.0).round();
-        let ly = R::new(lx + icon_w, r.y + ph + 2.0 * s, tw_txt + 4.0 * s, LBL_H * s - 2.0 * s);
-        match mark {
-            Mark::Eye(dotted) => cv.eye(lx + 7.5 * s, ly.cy(), 15.0 * s, col, 1.3 * s, *dotted),
-            Mark::Glyph(gl) => cv.glyph(*gl, R::new(lx, ly.y, 14.0 * s, ly.h), 11.0 * s, col),
-            Mark::None => {}
-        }
-        cv.text(name, ly, fs, weight, Align::Left, col);
-        if live {
-            hits.push((R::new(r.x + j as f32 * (tw + gap), r.y, tw, (PIC_H + LBL_H) * s), hh));
-        }
-    }
-    // the ring slides to the chosen tile (none chosen: it fades where it was)
-    let ra = m.fx.get(&format!("{key}:ra"), if cur.is_some() { 1.0 } else { 0.0 }, 0.2);
-    let v = m.fx.get(&format!("{key}:ring"), cur.map(|c| c as f32).unwrap_or_else(|| m.fx.peek(&format!("{key}:ring"))), 0.24);
-    if ra > 0.001 {
-        let ring = R::new(r.x + v * (tw + gap), r.y, tw, ph).inset(-3.0 * s, -3.0 * s);
-        cv.stroke_round(ring, rad + 3.0 * s, t.accent.a(ra), 2.0 * s);
-    }
-}
-
-/// One island's part of the card: its name, then what it holds or where it is, then Shown or Auto-hide.
-#[allow(clippy::too_many_arguments)]
-fn island_block(cv: &Canvas, t: &Theme, m: &mut Model, k: usize, r: R, s: f32, hover: Option<Hit>, hits: &mut Vec<(R, Hit)>) {
-    let (glyph, name) = match k {
-        LEFT => (0xE7C4, "Left island"),
-        APPS => (0xE71D, "Apps island"),
-        _ => (0xE823, "Status island"),
-    };
-    let chip = R::new(r.x, r.y + 1.0 * s, 22.0 * s, 22.0 * s);
-    cv.fill_round(chip, 7.0 * s, t.accent.a(if t.dark { 0.18 } else { 0.12 }));
-    cv.glyph(glyph, chip, 11.0 * s, t.accent);
-    cv.text(name, R::new(chip.r() + 9.0 * s, r.y, r.w - 32.0 * s, 24.0 * s), 13.0 * s, 600, Align::Left, t.text);
-    let p = pic_colours(t);
-    let row_a = R::new(r.x, r.y + BLK_HEAD * s, r.w, (PIC_H + LBL_H) * s);
-    let row_b = R::new(r.x, row_a.b() + 10.0 * s, r.w, (PIC_H + LBL_H) * s);
-    let top = m.cfg.status_top;
-    // where the island sits on a choice's picture
-    let spot = |pic: R, k: usize| match k {
-        LEFT => R::new(pic.x + 8.0 * s, pic.cy() - 8.0 * s, 48.0 * s, 16.0 * s),
-        APPS => R::new(pic.cx() - 34.0 * s, pic.b() - 6.0 * s - 16.0 * s, 68.0 * s, 16.0 * s),
-        _ => R::new(pic.r() - 8.0 * s - 46.0 * s, if top { pic.y + 6.0 * s } else { pic.b() - 6.0 * s - 16.0 * s }, 46.0 * s, 16.0 * s),
-    };
-    let left = m.cfg.left.min(2);
-    match k {
-        LEFT => {
-            // what it holds: workspaces by name, or Windows' desktops by number (off: none chosen; a choice turns
-            // it on with that)
-            let names = [("Spaces", Mark::None), ("Desktops", Mark::None)];
-            choices(cv, t, m, "isl:lc", row_a, &names, (left < 2).then_some(left as usize), 12, s, hover, hits, true, &|pic, j| {
-                mini_island(cv, &p, R::new(pic.cx() - 30.0 * s, pic.cy() - 9.0 * s, 60.0 * s, 18.0 * s), LEFT, j as u8, s);
-            });
-        }
-        APPS => {
-            // the magnifier: one switch tile, its picture a row of icons growing in the middle
-            let card = R::new(row_a.x, row_a.y, row_a.w, (PIC_H + LBL_H - 4.0) * s);
-            let hh = Hit::SetOpt(14, 0);
-            let hot = hover == Some(hh);
-            let pk = m.fx.get("isl:mag:p", if m.pressed == Some(hh) { 1.0 } else { 0.0 }, 0.08);
-            let hk = m.fx.get("isl:mag:h", if hot { 1.0 } else { 0.0 }, 0.12);
-            let card = card.inset(1.5 * s * pk, 1.5 * s * pk);
-            cv.fill_round(card, 10.0 * s, t.field.mix(t.hover, hk * 0.6));
-            cv.stroke_round(card, 10.0 * s, t.tile_border.mix(t.text3, hk), 1.0);
-            let pill = R::new(card.x + 8.0 * s, card.cy() - 9.0 * s, 70.0 * s, 18.0 * s);
-            cv.fill_round(pill, 9.0 * s, p.isl);
-            cv.stroke_round(pill, 9.0 * s, p.rim, 1.0);
-            let on = m.cfg.magnify;
-            let grow = m.fx.get("isl:mag:k", if on { 1.0 } else { 0.0 }, 0.2);
-            let mut x = pill.x + 8.0 * s;
-            for (i, base) in [1.0f32, 1.0, 1.0, 1.0, 1.0].iter().enumerate() {
-                let g = [1.0, 1.35, 1.8, 1.35, 1.0][i];
-                let sz = 7.0 * s * (base + (g - 1.0) * grow);
-                cv.fill_round(R::new(x + (11.0 * s - sz) / 2.0, pill.cy() + 3.5 * s - sz, sz, sz), 2.5 * s, if i == 2 { p.acc.a(0.9) } else { p.mark.a(0.8) });
-                x += 11.0 * s;
-            }
-            cv.text("Magnify icons", R::new(pill.r() + 12.0 * s, card.y, card.w - 150.0 * s, card.h), 12.5 * s, 500, Align::Left, t.text);
-            if pk > 0.001 {
-                cv.fill_round(card, 10.0 * s, C(0.0, 0.0, 0.0, 0.10 * pk));
-            }
-            crate::ui::switch_fx(cv, t, m, "set:14", R::new(card.r() - 12.0 * s - 40.0 * s, card.cy() - 11.0 * s, 40.0 * s, 22.0 * s), on, hot, s);
-            hits.push((card, hh));
-        }
-        _ => {
-            let names = [("Bottom", Mark::Glyph(0xE74B)), ("Top", Mark::Glyph(0xE74A))];
-            choices(cv, t, m, "isl:sp", row_a, &names, Some(if top { 1 } else { 0 }), 5, s, hover, hits, true, &|pic, j| {
-                // the apps island stays at the bottom; the status island at the bottom or the top
-                let a = R::new(pic.cx() - 26.0 * s, pic.b() - 5.0 * s - 12.0 * s, 52.0 * s, 12.0 * s);
-                cv.fill_round(a, 6.0 * s, p.isl.a(0.55));
-                let st = R::new(pic.r() - 7.0 * s - 40.0 * s, if j == 1 { pic.y + 5.0 * s } else { pic.b() - 5.0 * s - 14.0 * s }, 40.0 * s, 14.0 * s);
-                mini_island(cv, &p, st, STATUS, 0, s);
-            });
-        }
-    }
-    // Shown, Auto-hide, and for the left island Off (not there at all)
-    let mut names = vec![("Shown", Mark::Eye(false)), ("Auto-hide", Mark::Eye(true))];
-    if k == LEFT {
-        names.push(("Off", Mark::Glyph(0xED1A)));
-    }
-    let content = if left < 2 { left } else { m.cfg.left_was.min(1) };
-    let cur = if k == LEFT && left >= 2 { 2 } else { m.cfg.autohide[k] as usize };
-    let pal = &p;
-    choices(cv, t, m, &format!("isl:v{k}"), row_b, &names, Some(cur), 30 + k as u8, s, hover, hits, true, &|pic, j| {
-        if j < 2 {
-            island_on(cv, t, pal, pic, 10.0 * s, spot(pic, k), k, content, if j == 0 { 1.0 } else { 0.0 }, s);
-        } else {
-            // off: the island's place is empty, with a "no" sign
-            let c = spot(pic, k);
-            let rr = 6.5 * s;
-            let (cx, cy) = (c.cx(), c.cy());
-            cv.circle(cx, cy, rr, pal.mark, false, 1.6 * s);
-            let d = rr * std::f32::consts::FRAC_1_SQRT_2;
-            cv.line(cx - d, cy + d, cx + d, cy - d, pal.mark, 1.6 * s);
-        }
-    });
-}
-
 /// The screen picture: the three islands where they are, each out or away as set; the one whose choices the
 /// pointer is on gets a ring.
 fn islands_picture(cv: &Canvas, t: &Theme, m: &mut Model, pv: R, s: f32, hover: Option<Hit>) {
@@ -743,25 +584,39 @@ fn draw_islands(cv: &Canvas, t: &Theme, m: &mut Model, cr: R, s: f32, hover: Opt
     }
     let pv = R::new(cr.x + 12.0 * s, cr.y + CARD_HEAD * s, cr.w - 24.0 * s, PV_H * s);
     islands_picture(cv, t, m, pv, s, hover);
-    let by = pv.b() + 14.0 * s;
-    let inner = R::new(cr.x + 16.0 * s, by, cr.w - 32.0 * s, block_h(s));
+    let left = m.cfg.left.min(2) as usize;
+    let vis = |k: usize| m.cfg.autohide[k] as usize;
+    let (shown, auto, off) = ((0xE890u32, "Shown"), (0xED1Au32, "Auto-hide"), (0xE711u32, "Off"));
+    let show_rows = [
+        Row::Seg(30, 0xE7C4, "Left island", vec![shown, auto, off], if left >= 2 { 2 } else { vis(LEFT) }),
+        Row::Seg(31, 0xE71D, "Apps island", vec![shown, auto], vis(APPS)),
+        Row::Seg(32, 0xE823, "Status island", vec![shown, auto], vis(STATUS)),
+    ];
+    // the left island off: neither is chosen (a choice turns it on with that)
+    let what_rows = [
+        Row::Seg(12, 0xE8FD, "Left island shows", vec![(0xE8FD, "Spaces"), (0xE7C4, "Desktops")], if left < 2 { left } else { usize::MAX }),
+        Row::Seg(5, 0xE8AB, "Status island at", vec![(0xE74B, "Bottom"), (0xE74A, "Top")], m.cfg.status_top as usize),
+        Row::Switch(14, 0xE71E, "Magnify icons", m.cfg.magnify),
+    ];
+    let y0 = pv.b() + 8.0 * s;
+    let inner = R::new(cr.x + 16.0 * s, y0, cr.w - 32.0 * s, 0.0);
+    let rh = ROW * s;
     if one {
-        for k in 0..3 {
-            let r = R::new(inner.x, by + k as f32 * (block_h(s) + BLK_GAP * s), inner.w, block_h(s));
-            island_block(cv, t, m, k, r, s, hover, hits);
+        for (i, row) in show_rows.iter().chain(what_rows.iter()).enumerate() {
+            draw_row(cv, t, m, row, R::new(inner.x, y0 + i as f32 * rh, inner.w, rh), s, hover, hits, &mut []);
         }
-        let yb = by + 3.0 * block_h(s) + 2.0 * BLK_GAP * s;
-        max_switch(cv, t, m, inner.r(), yb + ROW * s / 2.0, s, hover, hits);
+        max_switch(cv, t, m, inner.r(), y0 + 6.0 * rh + rh / 2.0, s, hover, hits);
     } else {
-        let cw = ((inner.w - 2.0 * 2.0 * BLK_GAP * s) / 3.0).floor();
-        for k in 0..3 {
-            let r = R::new(inner.x + k as f32 * (cw + 2.0 * BLK_GAP * s), by, cw, block_h(s));
-            island_block(cv, t, m, k, r, s, hover, hits);
-            // a soft line between the islands' parts
-            if k > 0 {
-                let x = (r.x - BLK_GAP * s).round() + 0.5;
-                cv.line(x, by + 4.0 * s, x, by + block_h(s) - 4.0 * s, t.line, 1.0);
+        let gap = 28.0 * s;
+        let cw = ((inner.w - gap) / 2.0).floor();
+        for (c, rows) in [&show_rows[..], &what_rows[..]].iter().enumerate() {
+            let x = inner.x + c as f32 * (cw + gap);
+            for (i, row) in rows.iter().enumerate() {
+                draw_row(cv, t, m, row, R::new(x, y0 + i as f32 * rh, cw, rh), s, hover, hits, &mut []);
             }
         }
+        // a soft line between the two halves
+        let x = (inner.x + cw + gap / 2.0).round() + 0.5;
+        cv.line(x, y0 + 8.0 * s, x, y0 + 3.0 * rh - 8.0 * s, t.line, 1.0);
     }
 }

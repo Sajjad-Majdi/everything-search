@@ -506,7 +506,7 @@ mod tests {
 
     #[test]
     fn a_program_of_a_known_app_pins_the_app() {
-        let apps = vec![apps::App { name: "Tool".into(), id: "Vendor.Tool".into(), path: r"C:\Tools\Tool.exe".into(), packaged: false }];
+        let apps = vec![apps::App { name: "Tool".into(), id: "Vendor.Tool".into(), path: r"C:\Tools\Tool.exe".into(), packaged: false, desktop: false }];
         assert_eq!(pin_for(r"c:\tools\tool.EXE", &apps), "Vendor.Tool");
         assert_eq!(pin_for(r"C:\Tools\other.exe", &apps), format!(r"{PATH_PIN}C:\Tools\other.exe"));
         assert_eq!(pin_for(r"C:\Work\plan.docx", &apps), format!(r"{PATH_PIN}C:\Work\plan.docx"));
@@ -546,7 +546,7 @@ mod tests {
             let lw = util::wide(&src.join("App link.lnk").to_string_lossy());
             pf.Save(PCWSTR(lw.as_ptr()), true).unwrap();
         }
-        let apps = vec![apps::App { name: "Note".into(), id: "Test.Note".into(), path: file_s.clone(), packaged: false }];
+        let apps = vec![apps::App { name: "Note".into(), id: "Test.Note".into(), path: file_s.clone(), packaged: false, desktop: false }];
         assert_eq!(pin_for(&src.join("App link.lnk").to_string_lossy(), &apps), "Test.Note");
         assert_eq!(path_pin_name(&src.join("App link.lnk").to_string_lossy()), "App link");
 

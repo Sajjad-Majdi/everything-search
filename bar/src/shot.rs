@@ -117,6 +117,8 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
         let n: f32 = v.parse().unwrap_or(0.0);
         match k.as_str() {
             "transp" => m.cfg.transp = n as u8,
+            // one more bar pin by its path (a folder shows its name under it)
+            "pinpath" => m.cfg.pins.insert(1.min(m.cfg.pins.len()), format!("{PATH_PIN}{v}")),
             "strength" => m.cfg.strength = n as u8,
             "left" => m.cfg.left = n as u8,
             "top" => m.cfg.status_top = n > 0.0,
@@ -205,7 +207,7 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
             "launcher" | "search" => {
                 let _ = draw_launcher(&cv, &t, &mut m, &mut icons, w as f32, h as f32, s, lay.apps_isl.y, Some(&blurred));
             }
-            "start" | "start-all" | "start-letters" | "start-power" | "start-menu" | "start-search" | "start-folder" | "start-folders" | "start-drag-gap" | "start-drag-row" | "start-drag-merge" | "start-drag-folder" | "start-drag-out" => {
+            "start" | "start-all" | "start-letters" | "start-power" | "start-menu" | "start-search" | "start-search-centre" | "start-folder" | "start-folders" | "start-drag-gap" | "start-drag-row" | "start-drag-merge" | "start-drag-folder" | "start-drag-out" => {
                 // a carried tile (pictures of the drop marks): gap/row = between two tiles, merge = on a tile,
                 // folder = a new place inside the open folder, out = carried out of the folder to the main grid
                 let drag = o.panel.strip_prefix("start-drag-");
@@ -213,8 +215,12 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
                     m.start_view = StartView::AllApps;
                     m.letters = o.panel == "start-letters";
                 }
-                if o.panel == "start-search" {
+                if o.panel == "start-search" || o.panel == "start-search-centre" {
                     m.start_view = StartView::Search;
+                }
+                if o.panel == "start-search-centre" {
+                    m.page_centre = true;
+                    m.scr_h = h as f32;
                 }
                 if o.panel == "start-folder" || o.panel == "start-folders" || matches!(drag, Some("folder" | "out")) {
                     // in memory only: a folder made of pins 2..4 (bar.json is not written by shots)
@@ -348,7 +354,16 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
                 let anchor = want.and_then(|wh| lay.hits.iter().find(|(_, x)| *x == wh).map(|(r, _)| *r)).unwrap_or(R::new(lay.apps_isl.cx() + 200.0 * s, lay.apps_isl.y, 2.0, 2.0));
                 let _ = draw_menu(&cv, &t, &m, &rows, anchor, w as f32, s, None);
             }
-            "quick" | "quick-p2" | "quick-drag" | "quick-ai-done" | "quick-ai-working" | "quick-ai-error" => {
+            "quick" | "quick-p2" | "quick-drag" | "quick-bg" | "quick-bt" | "quick-ai-done" | "quick-ai-working" | "quick-ai-error" => {
+                // a page of the panel (pictures of the header and of the Background page)
+                if o.panel == "quick-bg" {
+                    m.qpage = QPage::Background;
+                    m.qpage_prev = QPage::Background;
+                }
+                if o.panel == "quick-bt" {
+                    m.qpage = QPage::Bt;
+                    m.qpage_prev = QPage::Bt;
+                }
                 m.ai_prompt = "Misty mountains at dawn, soft light".into();
                 m.ai = match o.panel.as_str() {
                     "quick-ai-done" => AiState::Done(m.status.background.current.clone()),

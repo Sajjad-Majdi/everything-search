@@ -401,11 +401,183 @@ unsafe extern "system" fn win_event(_hk: HWINEVENTHOOK, ev: u32, h: HWND, id_obj
     }
 }
 
+/// Each window's button on our bar, in screen pixels, per bar (monitor): Windows animates a minimize into it and a
+/// restore out of it (HSHELL_GETMINRECT). Sajjad 2026-11-28: apps fly into their icon and back out of it.
+static MIN_RECTS: std::sync::Mutex<Vec<(isize, Vec<(isize, [i16; 4])>)>> = std::sync::Mutex::new(Vec::new());
+
+/// The buttons of one bar (`bar` = its monitor): (window, [left, top, right, bottom]).
+pub fn set_min_rects(bar: isize, v: Vec<(isize, [i16; 4])>) {
+    if let Ok(mut all) = MIN_RECTS.lock() {
+        // a window moved to this bar's screen is no longer answered by the other bar
+        for (b, list) in all.iter_mut() {
+            if *b != bar {
+                list.retain(|(h, _)| !v.iter().any(|(w, _)| w == h));
+            }
+        }
+        match all.iter_mut().find(|(b, _)| *b == bar) {
+            Some((_, old)) => {
+                if *old != v {
+                    *old = v;
+                }
+            }
+            None => all.push((bar, v)),
+        }
+    }
+}
+
+/// How many times Windows asked where a window's button is (tests).
+static MIN_ASKS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static MIN_ASKS_ALL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static MIN_LAST: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+/// (all questions, questions about a window on our bar)
+pub fn min_rect_asks() -> (u32, u32) {
+    (MIN_ASKS_ALL.load(std::sync::atomic::Ordering::SeqCst), MIN_ASKS.load(std::sync::atomic::Ordering::SeqCst))
+}
+
+/// The last question: the window and the rectangle Windows had (tests).
+pub fn min_rect_last() -> String {
+    MIN_LAST.lock().map(|g| g.clone()).unwrap_or_default()
+}
+
+/// The bars went away (rebuilt for new screens): no old answers.
+pub fn clear_min_rects() {
+    if let Ok(mut all) = MIN_RECTS.lock() {
+        all.clear();
+    }
+}
+
+fn min_rect(hwnd: isize) -> Option<[i16; 4]> {
+    let all = MIN_RECTS.lock().ok()?;
+    all.iter().flat_map(|(_, v)| v.iter()).find(|(h, _)| *h == hwnd).map(|(_, r)| *r)
+}
+
+static PROBE_ASKS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static PROBE_MSG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static PROBE_LAST: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+/// Does Windows ask a shell hook window (not Explorer's) where a minimizing window goes? A window far off every
+/// screen, with Windows' own animation turned off for it, shows itself without taking the focus, minimizes and
+/// comes back; nothing of it is ever on a screen. Read-only for everything else.
+pub fn probe_minrect() -> Res<serde_json::Value> {
+    use windows::Win32::Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    unsafe extern "system" fn hook(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        if m != 0 && m == PROBE_MSG.load(std::sync::atomic::Ordering::SeqCst) && wp.0 == 5 && lp.0 != 0 {
+            PROBE_ASKS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let info = lp.0 as *const ShellHookInfo;
+            if let Ok(mut g) = PROBE_LAST.lock() {
+                *g = unsafe { format!("{:#x} {:?}", (*info).hwnd, (*info).rc) };
+            }
+            return LRESULT(0);
+        }
+        unsafe { DefWindowProcW(h, m, wp, lp) }
+    }
+    unsafe extern "system" fn plain(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        unsafe { DefWindowProcW(h, m, wp, lp) }
+    }
+    let pump = |ms: u64| {
+        let t0 = std::time::Instant::now();
+        while t0.elapsed().as_millis() < ms as u128 {
+            let mut msg = MSG::default();
+            while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+                unsafe {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+    unsafe {
+        let inst = GetModuleHandleW(None).map_err(|e| e.message())?;
+        PROBE_MSG.store(RegisterWindowMessageW(windows::core::w!("SHELLHOOK")), std::sync::atomic::Ordering::SeqCst);
+        let hc = windows::core::w!("RtbMinRectProbeHook");
+        RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(hook), hInstance: inst.into(), lpszClassName: hc, ..Default::default() });
+        let hw = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, hc, hc, WS_POPUP, 0, 0, 0, 0, None, None, Some(inst.into()), None).map_err(|e| e.message())?;
+        let _ = RegisterShellHookWindow(hw);
+        let tc = windows::core::w!("RtbMinRectProbeWin");
+        RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(plain), hInstance: inst.into(), lpszClassName: tc, ..Default::default() });
+        // a normal app window (Windows asks only for windows that would have a taskbar button), cloaked: no bar
+        // shows it and nothing of it is drawn
+        // past the right edge of all screens (not -32000: minimized windows are parked there); no extended style,
+        // or Windows does not count it as a taskbar window and asks nobody
+        let right = GetSystemMetrics(SM_XVIRTUALSCREEN) + GetSystemMetrics(SM_CXVIRTUALSCREEN) + 200;
+        let tw = CreateWindowExW(WINDOW_EX_STYLE(0), tc, tc, WS_OVERLAPPEDWINDOW, right, 0, 160, 120, None, None, Some(inst.into()), None).map_err(|e| e.message())?;
+        let on = windows::core::BOOL(1);
+        let _ = DwmSetWindowAttribute(tw, windows::Win32::Graphics::Dwm::DWMWA_CLOAK, &on as *const _ as *const _, 4);
+        if std::env::var("RTB_PROBE_NOANIM").is_ok() {
+            let _ = DwmSetWindowAttribute(tw, DWMWA_TRANSITIONS_FORCEDISABLED, &on as *const _ as *const _, 4);
+        }
+        let _ = ShowWindow(tw, SW_SHOWNOACTIVATE);
+        pump(150);
+        let _ = ShowWindow(tw, SW_SHOWMINNOACTIVE);
+        pump(300);
+        let _ = ShowWindow(tw, SW_SHOWNOACTIVATE);
+        pump(300);
+        let _ = DestroyWindow(tw);
+        let _ = DeregisterShellHookWindow(hw);
+        let _ = DestroyWindow(hw);
+    }
+    Ok(serde_json::json!({"asked": PROBE_ASKS.load(std::sync::atomic::Ordering::SeqCst), "last": PROBE_LAST.lock().map(|g| g.clone()).unwrap_or_default()}))
+}
+
+/// What Windows hands a shell hook window with HSHELL_GETMINRECT (its rectangle is four SHORTs, not a RECT).
+#[repr(C)]
+struct ShellHookInfo {
+    hwnd: isize,
+    rc: [i16; 4],
+}
+
+/// Register the shell hook window again: the last one registered answers HSHELL_GETMINRECT, so after Explorer
+/// starts again (its taskbar registers anew) ours must come after it.
+pub fn reregister_shell_hook() {
+    let h = SHELL_WND.load(std::sync::atomic::Ordering::SeqCst);
+    if h != 0 {
+        // the hook window's own thread does it (this is called from the taskbar owner's thread)
+        unsafe {
+            let _ = PostMessageW(Some(HWND(h as *mut _)), WM_REREGISTER, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+const WM_REREGISTER: u32 = WM_APP + 77;
+
+/// The shell hook window (any thread may register it again).
+static SHELL_WND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
 unsafe extern "system" fn shell_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if m == WM_REREGISTER {
+        unsafe {
+            let _ = DeregisterShellHookWindow(h);
+            let _ = RegisterShellHookWindow(h);
+        }
+        return LRESULT(0);
+    }
     let sm = TRACKER.with(|t| t.borrow().as_ref().map(|t| t.shell_msg).unwrap_or(0));
     if m != 0 && m == sm {
         let code = wp.0 as u32;
         let target = lp.0;
+        // HSHELL_GETMINRECT: a window minimizes or comes back; give it its button on our bar
+        if code == 5 && lp.0 != 0 {
+            let info = lp.0 as *mut ShellHookInfo;
+            MIN_ASKS_ALL.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let had = unsafe { format!("{:#x} {:?}", (*info).hwnd, (*info).rc) };
+            if let Ok(mut g) = MIN_LAST.lock() {
+                *g = had.clone();
+            }
+            let ours = min_rect(unsafe { (*info).hwnd });
+            // the first questions of a run go to the log: they show that Windows asks us, and what Explorer said
+            if MIN_ASKS_ALL.load(std::sync::atomic::Ordering::SeqCst) <= 12 {
+                crate::taskbar::log(&format!("minimize target asked: {had} -> {}", ours.map(|r| format!("{r:?}")).unwrap_or_else(|| "not ours".into())));
+            }
+            if let Some(r) = ours {
+                MIN_ASKS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                unsafe { (*info).rc = r };
+                return LRESULT(1);
+            }
+            return LRESULT(0);
+        }
         match code {
             0x8006 => set_attention(target, true), // HSHELL_FLASH
             4 | 0x8004 => set_attention(target, false), // HSHELL_WINDOWACTIVATED / RUDEAPPACTIVATED
@@ -435,6 +607,7 @@ pub fn start(cb: impl FnMut(&Change) + 'static) -> Res<()> {
         let shell_msg = RegisterWindowMessageW(windows::core::w!("SHELLHOOK"));
         TRACKER.with(|t| *t.borrow_mut() = Some(Tracker { wins: HashMap::new(), next_seq: 0, cb: Box::new(cb), shell_msg, hooks: vec![], shell_wnd }));
         let _ = RegisterShellHookWindow(shell_wnd);
+        SHELL_WND.store(shell_wnd.0 as isize, std::sync::atomic::Ordering::SeqCst);
         let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
         let mut hooks = vec![];
         for (a, b) in [(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND), (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND), (EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE), (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE), (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED)] {
@@ -466,6 +639,7 @@ pub fn stop() {
             }
             let _ = DeregisterShellHookWindow(t.shell_wnd);
             let _ = DestroyWindow(t.shell_wnd);
+            SHELL_WND.store(0, std::sync::atomic::Ordering::SeqCst);
         }
     }
 }
@@ -479,11 +653,21 @@ pub fn resync() {
     for k in known {
         recheck(HWND(k as *mut _));
     }
-    let mut now = snapshot();
-    now.reverse();
-    for w in now {
-        if TRACKER.with(|t| t.borrow().as_ref().is_some_and(|t| !t.wins.contains_key(&w.hwnd))) {
-            recheck(HWND(w.hwnd as *mut _));
+    // only the handles: reading every window's details (property store, process, path) each second was wasted
+    // work, since only a missed window needs them
+    unsafe extern "system" fn cb(h: HWND, lp: LPARAM) -> windows::core::BOOL {
+        let v = unsafe { &mut *(lp.0 as *mut Vec<HWND>) };
+        v.push(h);
+        windows::core::BOOL(1)
+    }
+    let mut hs: Vec<HWND> = vec![];
+    unsafe {
+        let _ = EnumWindows(Some(cb), LPARAM(&mut hs as *mut _ as isize));
+    }
+    for h in hs.into_iter().rev() {
+        let new = TRACKER.with(|t| t.borrow().as_ref().is_some_and(|t| !t.wins.contains_key(&(h.0 as isize))));
+        if new && is_app_window(h) {
+            recheck(h);
         }
     }
 }
