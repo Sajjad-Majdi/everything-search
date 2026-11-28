@@ -471,7 +471,10 @@ pub fn draw_mag(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
         // an icon out of the magnifier's reach keeps its own 1:1 picture: it looks exactly as it does at rest
         // (drawn smaller from the big picture it changed a little each time the magnifier came and went)
         match icons.get(cv, m, &d.icon, if size == icon_px { icon_px as u32 } else { big }) {
-            Some(b) => cv.bitmap(&b, ir, 1.0),
+            Some(b) => {
+                cv.bitmap_shadow(&b, ir, 1.6 * s * (ir.w / (ICON * s)).max(1.0), 1.5 * s * (ir.w / (ICON * s)).max(1.0), if t.dark { 0.55 } else { 0.32 });
+                cv.bitmap(&b, ir, 1.0);
+            }
             None => {
                 cv.fill_round(ir, 7.0 * s * sc, t.tile);
                 cv.text(&d.name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default(), ir, 13.0 * s * sc, 600, Align::Center, t.text);
@@ -591,17 +594,21 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
     }
     for (r, h) in &lay.hits {
         match h {
-            Hit::Start => {
-                if hov(*h) {
+            Hit::Start | Hit::Search => {
+                // its page open: the plate and the accent pill an app in front has (fading in and out)
+                let on = m.fxb.get(if *h == Hit::Start { "pg:start" } else { "pg:search" }, if m.page_on == Some(*h) { 1.0 } else { 0.0 }, 0.16);
+                if on > 0.001 {
+                    cv.fill_round(*r, 13.0 * s, t.accent_soft.a(t.accent_soft.3 * 0.8 * on));
+                    let mw = 16.0 * s * on;
+                    cv.fill_round(R::new(r.cx() - mw / 2.0, r.b() - 5.5 * s, mw, 3.0 * s), 1.5 * s, t.accent.a(on));
+                } else if hov(*h) {
                     cv.fill_round(*r, 13.0 * s, t.hover);
                 }
-                start_logo(cv, t, *r, s);
-            }
-            Hit::Search => {
-                if hov(*h) {
-                    cv.fill_round(*r, 13.0 * s, t.hover);
+                if *h == Hit::Start {
+                    start_logo(cv, t, *r, s);
+                } else {
+                    cv.glyph(g::SEARCH, *r, 17.0 * s * (lay.tile / (TILE * s)), t.text);
                 }
-                cv.glyph(g::SEARCH, *r, 17.0 * s * (lay.tile / (TILE * s)), t.text);
             }
             _ => {}
         }
@@ -644,7 +651,11 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
         let ir = R::new(r.cx() - icon_px as f32 / 2.0, r.cy() - icon_px as f32 / 2.0 - 2.0 * s, icon_px as f32, icon_px as f32);
         if !lay.mag_on {
             match icons.get(cv, m, &d.icon, icon_px) {
-                Some(b) => cv.bitmap(&b, ir, 1.0),
+                Some(b) => {
+                    // a soft shadow of the icon's own shape lifts it off the glass
+                    cv.bitmap_shadow(&b, ir, 1.6 * s, 1.5 * s, if t.dark { 0.55 } else { 0.32 });
+                    cv.bitmap(&b, ir, 1.0);
+                }
                 None => {
                     cv.fill_round(ir, 7.0 * s, t.tile);
                     cv.text(&d.name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default(), ir, 13.0 * s, 600, Align::Center, t.text);
@@ -995,8 +1006,8 @@ pub fn quick_tiles(m: &Model) -> Vec<Tile> {
     v.push(Tile { page: None, name: "Dark mode", glyph: g::COLOR, on: st.dark, detail: onoff(st.dark), link: false, enabled: true });
     v.push(Tile { page: None, name: "Proxy", glyph: g::SHIELD, on: st.proxy_on, detail: if st.proxy_on { format!("v2rayN · {}", st.proxy_server) } else { "Off".into() }, link: false, enabled: v2.is_some_and(|v| v.installed_running) || !st.proxy_server.is_empty() });
     if let Some(w) = ws {
-        // read-only (hub rule): shows the state, never toggles
-        v.push(Tile { page: None, name: "Windscribe", glyph: g::VPN, on: w.connected, detail: if w.connected { "Connected".into() } else if w.installed_running { "Off".into() } else { "Not running".into() }, link: false, enabled: false });
+        // shows the state; a click opens Windscribe itself (never switched from here: hub rule)
+        v.push(Tile { page: None, name: "Windscribe", glyph: g::VPN, on: w.connected, detail: if w.connected { "Connected".into() } else if w.installed_running { "Off".into() } else { "Not running".into() }, link: true, enabled: true });
     }
     v
 }
@@ -1296,7 +1307,9 @@ pub fn draw_quick(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, 
     let tile_h = 70.0 * s;
     let has_media = m.status.media.as_ref().is_some_and(|t| !t.title.is_empty());
     let sliders = if m.status.brightness.is_some() { 2 } else { 1 };
-    let ph = pad + 34.0 * s + rows as f32 * (tile_h + 8.0 * s) + 6.0 * s + sliders as f32 * 40.0 * s + BG_ROW * s + if has_media { 82.0 * s } else { 0.0 } + pad;
+    // the top line holds only the battery (settings moved to the tray popup, power left: Sajjad 2026-11-28)
+    let top_h = if m.status.battery.present { 34.0 * s } else { 0.0 };
+    let ph = pad + top_h + rows as f32 * (tile_h + 8.0 * s) + 6.0 * s + sliders as f32 * 40.0 * s + BG_ROW * s + if has_media { 82.0 * s } else { 0.0 } + pad;
     let px = anchor.r() - pw;
     let py = if anchor.y < 200.0 { anchor.b() + 10.0 * s } else { anchor.y - 10.0 * s - ph };
     let panel = R::new(px, py, pw, ph);
@@ -1312,19 +1325,7 @@ pub fn draw_quick(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, 
         let left = b.seconds_left.map(rtbcore::settings::format_duration).map(|d| format!(" · {d}")).unwrap_or_else(|| if b.on_ac { " · Plugged in".into() } else { String::new() });
         cv.text(&format!("{}%{left}", b.percent), R::new(ix + 30.0 * s, y, iw - 120.0 * s, 26.0 * s), 12.5 * s, 500, Align::Left, t.text);
     }
-    // the bar's settings (Quit is there), power
-    for (i, (gl, hit)) in [(g::SETTINGS, Hit::QSettings), (g::POWER, Hit::QPower)].iter().enumerate() {
-        let r = R::new(ix + iw - (2 - i) as f32 * 34.0 * s, y - 2.0 * s, 30.0 * s, 30.0 * s);
-        let hk = m.fx.get(&format!("qtop:{i}"), if m.hover == Some(*hit) || m.pressed == Some(*hit) { 1.0 } else { 0.0 }, 0.12);
-        cv.fill_round(r, 15.0 * s, t.tile);
-        if hk > 0.001 {
-            cv.fill_round(r, 15.0 * s, t.hover.a(t.hover.3 * hk));
-        }
-        cv.stroke_round(r, 15.0 * s, t.tile_border, 1.0);
-        cv.glyph(*gl, r, 13.0 * s, t.text2);
-        hits.push((r, *hit));
-    }
-    y += 34.0 * s;
+    y += top_h;
     let tw = (iw - 16.0 * s) / 3.0;
     for (i, tl) in tiles.iter().enumerate() {
         let r0 = R::new(ix + (i % 3) as f32 * (tw + 8.0 * s), y + (i / 3) as f32 * (tile_h + 8.0 * s), tw, tile_h);

@@ -721,7 +721,8 @@ pub fn set_brightness(level: u32, mode: Mode) -> Res<Value> {
         let mut in_def = None;
         class.GetMethod(windows::core::w!("WmiSetBrightness"), 0, &mut in_def, std::ptr::null_mut()).map_err(|e| e.message())?;
         let args = in_def.ok_or("no method")?.SpawnInstance(0).map_err(|e| e.message())?;
-        let vt = VARIANT::from(0u32);
+        // WMI takes a uint32 argument as VT_I4 (a VT_UI4 is refused as a type mismatch: the slider did nothing)
+        let vt = VARIANT::from(0i32);
         let vb = VARIANT::from(level as u8);
         args.Put(windows::core::w!("Timeout"), 0, &vt, 0).map_err(|e| e.message())?;
         args.Put(windows::core::w!("Brightness"), 0, &vb, 0).map_err(|e| e.message())?;
@@ -1094,6 +1095,16 @@ mod tests {
         assert!(power_action("shutdown", Mode::DryRun).unwrap()["dry_run"].as_bool().unwrap());
         assert!(set_vpn("windscribe", true, Mode::Apply).unwrap()["blocked"].as_bool().unwrap()); // never acts
         assert_eq!((dark_mode(), proxy().enabled, crate::audio::volume().ok().map(|v| (v.level, v.muted))), before);
+    }
+
+    /// Run by hand only (`cargo test -p rtbcore set_brightness_to_its_own_value -- --ignored`): sets the panel to the
+    /// brightness it already has, so the screen does not change, and proves WmiSetBrightness accepts the call.
+    #[test]
+    #[ignore]
+    fn set_brightness_to_its_own_value() {
+        let Some(b) = brightness() else { return };
+        set_brightness(b, Mode::Apply).unwrap();
+        assert_eq!(brightness(), Some(b));
     }
 }
 

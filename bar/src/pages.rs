@@ -790,22 +790,39 @@ fn draw_folder(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, pin
     // the name: plain text, or a field while it is being renamed (click it to rename)
     let nr = R::new(br.r() + 12.0 * s, top, iw - bw - 12.0 * s, hh);
     match &m.renaming {
-        Some(buf) => {
-            let w = (cv.measure(buf, 14.0 * s, 600) + 28.0 * s).max(160.0 * s).min(nr.w).round();
+        Some(_) => {
+            let size = 14.0 * s;
+            let caret_on = m.caret;
+            let ptr = m.rename_ptr.take();
+            let Some(fld) = m.renaming.as_mut() else { return (hits, None) };
+            let w = (cv.measure(&fld.text, size, 600) + 28.0 * s).max(160.0 * s).min(nr.w).round();
             let f = R::new(nr.x, nr.y - 2.0 * s, w, hh + 4.0 * s).snap();
             cv.fill_round(f, 8.0 * s, t.field);
             cv.stroke_round(f, 8.0 * s, t.accent.a(0.7), 1.0);
-            if m.rename_fresh && !buf.is_empty() {
-                // all selected: the first key replaces it
-                let sw = cv.measure(buf, 14.0 * s, 600);
-                cv.fill_round(R::new(f.x + 8.0 * s, f.y + 6.0 * s, sw + 4.0 * s, f.h - 12.0 * s), 3.0 * s, t.accent.a(0.35));
+            let view = R::new(f.x + 10.0 * s, f.y, f.w - 20.0 * s, f.h);
+            let rtl = is_rtl_text(&fld.text);
+            // where the text starts: a Persian name that fits sits at the right, a long one scrolls
+            let start_x = |tw: f32, scroll: f32| if tw <= view.w { if rtl { view.r() - tw } else { view.x } } else { view.x - scroll };
+            // a press, drag or double-click from the last event: the character under the pointer
+            if let Some((px, shift, kind)) = ptr {
+                let (tw, _) = cv.field_caret(&fld.text, size, 600, 0, false);
+                let (i, lead) = cv.field_index(&fld.text, size, 600, px - start_x(tw, fld.scroll));
+                match kind {
+                    0 => fld.click(i, shift, lead),
+                    1 => fld.drag(i, lead),
+                    _ => {
+                        fld.click(i, false, lead);
+                        fld.double_click(false);
+                    }
+                }
             }
-            cv.text(buf, R::new(f.x + 10.0 * s, f.y, f.w - 20.0 * s, f.h), 14.0 * s, 600, Align::Left, t.text);
-            if m.caret && !m.rename_fresh {
-                // a Persian name is right to left: its end is on the left
-                let bw = cv.measure(buf, 14.0 * s, 600);
-                let cx = if is_rtl_text(buf) { (f.r() - 10.0 * s - bw - 2.0).round() } else { (f.x + 10.0 * s + bw + 1.0).round() };
-                cv.fill(R::new(cx, (f.cy() - 9.0 * s).round(), (1.0 * s).round().max(1.0), (18.0 * s).round()), t.accent);
+            let (tw, cx) = cv.field_caret(&fld.text, size, 600, fld.caret, fld.lead);
+            fld.scroll = if tw <= view.w { 0.0 } else { fld.scroll_for(cx, tw, view.w) };
+            let x0 = start_x(tw, fld.scroll);
+            cv.field_text(&fld.text, x0, view, size, 600, t.text, fld.sel_range(), t.accent.a(0.35));
+            if caret_on {
+                let x = (x0 + cx).clamp(view.x - 1.0, view.r() + 1.0).round();
+                cv.fill(R::new(x, (f.cy() - 9.0 * s).round(), (1.0 * s).round().max(1.0), (18.0 * s).round()), t.accent);
             }
             hits.push((f, Hit::FolderName));
         }

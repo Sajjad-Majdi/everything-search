@@ -507,6 +507,85 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    /// An editable line laid out at its own width (no trimming): Persian text reads right to left inside it.
+    fn field_layout(&self, s: &str, size: f32, weight: u32, h: f32) -> Option<IDWriteTextLayout> {
+        let rtl = is_rtl_text(s);
+        let fa = s.chars().any(|c| ('\u{0600}'..='\u{06FF}').contains(&c));
+        let f = self.format(if fa { Font::Fa } else { Font::Ui }, size, weight, Align::Left, rtl)?;
+        let w: Vec<u16> = s.encode_utf16().collect();
+        unsafe {
+            let l = self.dev.dw.CreateTextLayout(&w, &f, 10000.0, h).ok()?;
+            let mut m = DWRITE_TEXT_METRICS::default();
+            l.GetMetrics(&mut m).ok()?;
+            let _ = l.SetMaxWidth(m.widthIncludingTrailingWhitespace + 1.0);
+            Some(l)
+        }
+    }
+
+    /// Width of an editable line and the x (from its start) of the caret before UTF-16 unit `i` (`lead`: at the
+    /// near edge of the character after it).
+    pub fn field_caret(&self, s: &str, size: f32, weight: u32, i: usize, lead: bool) -> (f32, f32) {
+        if s.is_empty() {
+            return (0.0, 0.0);
+        }
+        let Some(l) = self.field_layout(s, size, weight, size * 2.0) else { return (0.0, 0.0) };
+        let n = s.encode_utf16().count();
+        unsafe {
+            let mut m = DWRITE_TEXT_METRICS::default();
+            let _ = l.GetMetrics(&mut m);
+            let (mut x, mut y) = (0.0f32, 0.0f32);
+            let mut hm = DWRITE_HIT_TEST_METRICS::default();
+            // the caret after the last unit is the trailing edge of that unit
+            let _ = if i >= n || (i > 0 && !lead) {
+                l.HitTestTextPosition(i.min(n).saturating_sub(1) as u32, true, &mut x, &mut y, &mut hm)
+            } else {
+                l.HitTestTextPosition(i as u32, false, &mut x, &mut y, &mut hm)
+            };
+            (m.widthIncludingTrailingWhitespace, x)
+        }
+    }
+
+    /// The UTF-16 caret place nearest to `dx` (from the start of an editable line) and whether the pointer is on
+    /// the near half of the character there.
+    pub fn field_index(&self, s: &str, size: f32, weight: u32, dx: f32) -> (usize, bool) {
+        let Some(l) = self.field_layout(s, size, weight, size * 2.0) else { return (0, false) };
+        unsafe {
+            let (mut trailing, mut inside) = (windows::core::BOOL(0), windows::core::BOOL(0));
+            let mut hm = DWRITE_HIT_TEST_METRICS::default();
+            if l.HitTestPoint(dx, size, &mut trailing, &mut inside, &mut hm).is_err() {
+                return (0, false);
+            }
+            let i = hm.textPosition as usize + if trailing.as_bool() { hm.length as usize } else { 0 };
+            (i, !trailing.as_bool())
+        }
+    }
+
+    /// An editable line drawn from `x` inside `clip` (centred on its height): the selection `sel` behind it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn field_text(&self, s: &str, x: f32, clip: R, size: f32, weight: u32, c: C, sel: (usize, usize), sel_c: C) {
+        if s.is_empty() {
+            return;
+        }
+        let h = clip.h + size * 0.6;
+        let Some(l) = self.field_layout(s, size, weight, h) else { return };
+        let y = clip.y - size * 0.3;
+        self.clip(clip);
+        unsafe {
+            if sel.1 > sel.0 {
+                let mut cnt = 0u32;
+                let _ = l.HitTestTextRange(sel.0 as u32, (sel.1 - sel.0) as u32, 0.0, 0.0, None, &mut cnt);
+                let mut v = vec![DWRITE_HIT_TEST_METRICS::default(); cnt as usize];
+                if l.HitTestTextRange(sel.0 as u32, (sel.1 - sel.0) as u32, 0.0, 0.0, Some(&mut v), &mut cnt).is_ok() {
+                    for hm in v.iter().take(cnt as usize) {
+                        self.fill(R::new(x + hm.left, clip.y + clip.h * 0.18, hm.width, clip.h * 0.64), sel_c);
+                    }
+                }
+            }
+            self.dc.DrawTextLayout(Vector2 { X: x, Y: y }, &l, self.b(c), D2D1_DRAW_TEXT_OPTIONS_NONE);
+        }
+        self.unclip();
+    }
+
     /// Width of a text run.
     pub fn measure(&self, s: &str, size: f32, weight: u32) -> f32 {
         let rtl = is_rtl_text(s);
@@ -580,6 +659,31 @@ impl<'a> Canvas<'a> {
             let same = px.width as f32 == r.w && px.height as f32 == r.h;
             let mode = if same { D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR } else { D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC };
             self.dc.DrawBitmap(bmp, Some(&r.d2()), opacity, mode, None, None);
+        }
+    }
+
+    /// The soft shadow of an icon's own shape (its alpha), `dy` below it: the bar's app icons sit on the glass.
+    pub fn bitmap_shadow(&self, bmp: &ID2D1Bitmap, r: R, blur: f32, dy: f32, alpha: f32) {
+        let r = r.snap();
+        unsafe {
+            let Ok(fx) = self.dc.CreateEffect(&CLSID_D2D1Shadow) else { return };
+            fx.SetInput(0, bmp, true);
+            let px = bmp.GetPixelSize();
+            let (sx, sy) = (r.w / px.width.max(1) as f32, r.h / px.height.max(1) as f32);
+            // the blur is in the bitmap's pixels: keep it the same on screen whatever the scale
+            let sigma = blur / sx.max(0.01);
+            let col: [f32; 4] = [0.0, 0.02, 0.06, alpha];
+            let colb: Vec<u8> = col.iter().flat_map(|v| v.to_le_bytes()).collect();
+            if fx.SetValue(0, D2D1_PROPERTY_TYPE_FLOAT, &sigma.to_le_bytes()).is_err() || fx.SetValue(1, D2D1_PROPERTY_TYPE_VECTOR4, &colb).is_err() {
+                return;
+            }
+            let Ok(img) = fx.GetOutput() else { return };
+            let mut old = windows_numerics::Matrix3x2::default();
+            self.dc.GetTransform(&mut old);
+            let m = windows_numerics::Matrix3x2 { M11: sx, M12: 0.0, M21: 0.0, M22: sy, M31: r.x, M32: r.y + dy };
+            self.dc.SetTransform(&(m * old));
+            self.dc.DrawImage(&img, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+            self.dc.SetTransform(&old);
         }
     }
 

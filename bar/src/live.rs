@@ -694,6 +694,11 @@ impl App {
             cv.offset(-win.x, -win.y);
             // this island only: the window may be wider than it, and every other island has its own window
             cv.clip(pill);
+            self.m.page_on = match self.panel.as_ref().filter(|p| p.bar == i).map(|p| p.kind) {
+                Some(PanelKind::Start) => Some(Hit::Start),
+                Some(PanelKind::Launcher) => Some(Hit::Search),
+                _ => None,
+            };
             draw_bar(cv, &t_glass, &mut self.m, &mut isl.surf.icons, &b.dock, &lay, s, None, b.hover);
             cv.unclip();
             // the grown icons, in the same picture as the island under them: one present shows both
@@ -953,6 +958,9 @@ impl App {
             self.m.set_scroll = 0.0;
         }
         self.open_panel_inner(kind, bar);
+        if matches!(kind, PanelKind::Start | PanelKind::Launcher) {
+            self.mark_page_buttons();
+        }
         // how long a page takes from the click (or key) to its first frame on screen
         if std::env::var("RTB_SELFTEST").is_ok() || std::env::var("RTB_TRACE_OPEN").is_ok() {
             selftest_log(&format!("open {kind:?}: {:.1} ms", t_open.elapsed().as_secs_f64() * 1000.0));
@@ -1285,6 +1293,15 @@ impl App {
         self.m.ctx = None;
         self.m.hover = None;
         self.m.pressed = None;
+        self.mark_page_buttons();
+    }
+
+    /// Start and Search show whether their page is open (the mark fades).
+    fn mark_page_buttons(&mut self) {
+        for i in 0..self.bars.len() {
+            self.paint_bar(i);
+        }
+        start_anim();
     }
 
     fn paint_panel(&mut self) {
@@ -1910,8 +1927,7 @@ impl App {
                 // open it with its name ready to type
                 if let Some(pin) = start_pins(&self.m).iter().position(|(x, _)| *x == format!("{FOLDER}{name}")) {
                     self.start_view(StartView::Folder(pin));
-                    self.m.renaming = Some(name);
-                    self.m.rename_fresh = true;
+                    self.m.renaming = Some(rename_field(&name));
                 }
                 false
             }
@@ -1949,8 +1965,7 @@ impl App {
                     if self.m.start_view != StartView::Folder(pin) {
                         self.start_view(StartView::Folder(pin));
                     }
-                    self.m.renaming = Some(n);
-                    self.m.rename_fresh = true;
+                    self.m.renaming = Some(rename_field(&n));
                 }
                 false
             }
@@ -2147,7 +2162,7 @@ impl App {
         let Some(buf) = self.m.renaming.take() else { return };
         if let StartView::Folder(pin) = self.m.start_view {
             if let Some(old) = self.folder_name(pin) {
-                if self.m.cfg.rename_folder(&old, &buf) {
+                if self.m.cfg.rename_folder(&old, buf.text.trim()) {
                     self.m.cfg.save();
                 }
             }
@@ -2288,8 +2303,7 @@ impl App {
             Hit::FolderName => {
                 if self.m.renaming.is_none() {
                     if let StartView::Folder(pin) = self.m.start_view {
-                        self.m.renaming = self.folder_name(pin);
-                        self.m.rename_fresh = true;
+                        self.m.renaming = self.folder_name(pin).map(|n| rename_field(&n));
                     }
                 }
             }
@@ -2464,6 +2478,13 @@ impl App {
                         }
                         "Project" => {
                             self.open_qpage(QPage::Project);
+                            return;
+                        }
+                        // Windscribe is never switched from here (hub rule): the tile opens its own window, where the
+                        // user connects (a running Windscribe brings its window forward)
+                        "Windscribe" => {
+                            shell_open(r"C:\Program Files\Windscribe\Windscribe.exe");
+                            self.close_panel();
                             return;
                         }
                         "Energy saver" | "Cast" => {
@@ -3349,14 +3370,17 @@ impl App {
         let under = tiles.iter().find(|(r, _)| r.has(d.x, d.y)).and_then(|(r, k)| ids.get(*k).map(|id| (*r, id.clone())));
         match under {
             Some((r, id)) if id != d.id && !on_bar => {
-                let middle = r.inset(r.w * 0.27, r.h * 0.27).has(d.x, d.y);
+                // the icon's area (most of the tile) means "make a folder"; once armed it stays armed until the pointer
+                // leaves the tile, so the target never slides away under a pointer that wobbles to its edge
+                let armed = d.over.as_ref().is_some_and(|(o, _, mid)| *o == id && *mid);
+                let middle = armed || r.inset(r.w * 0.18, r.h * 0.12).has(d.x, d.y);
                 if !d.over.as_ref().is_some_and(|(o, _, mid)| *o == id && *mid == middle) {
                     d.over = Some((id.clone(), std::time::Instant::now(), middle));
                 }
                 // a folder never goes into another folder, and inside a folder there is no folder to form
                 let can_merge = d.folder.is_none() && !d.id.starts_with(FOLDER);
                 let rested = d.over.as_ref().map(|(_, t, _)| t.elapsed().as_secs_f32()).unwrap_or(0.0);
-                if (!middle || !can_merge) && rested >= 0.12 {
+                if (!middle || !can_merge) && rested >= 0.3 {
                     // take its place
                     let list: &mut Vec<String> = match &d.folder {
                         None => self.m.cfg.start_pins.get_or_insert_with(Vec::new),
@@ -3470,7 +3494,8 @@ impl App {
 
 fn draw_tray(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, anchor: R, s: f32) -> (R, Vec<(R, Hit)>, Vec<R>) {
     // compact like Windows' own (Sajjad 2026-11-28: it was too big), icons at their own pixel size (sharp)
-    let n = m.tray.len().max(1);
+    // the tray's icons, then the bar's own settings (Sajjad 2026-11-28: a place on the right island, not the quick panel)
+    let n = m.tray.len() + 1;
     let cols = n.min(6);
     let rows = n.div_ceil(6);
     let cell = (34.0 * s).round();
@@ -3506,9 +3531,16 @@ fn draw_tray(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, ancho
         }
         hits.push((r, hit));
     }
-    if tray.is_empty() {
-        cv.text("—", panel, 12.0 * s, 400, Align::Center, t.text3);
+    // the gear: Rust Taskbar's settings
+    let i = tray.len();
+    let r = R::new(panel.x + pad + (i % 6) as f32 * cell, panel.y + pad + (i / 6) as f32 * cell, cell, cell);
+    let hk = m.fx.get("tray:gear", if m.hover == Some(Hit::QSettings) { 1.0 } else { 0.0 }, 0.12);
+    let pk = m.fx.get("trayp:gear", if m.pressed == Some(Hit::QSettings) { 1.0 } else { 0.0 }, 0.08);
+    if hk > 0.001 {
+        cv.fill_round(r.inset(2.0 * s, 2.0 * s), 8.0 * s, t.hover.a(t.hover.3 * hk));
     }
+    cv.glyph(crate::ui::g::SETTINGS, r, 14.0 * s * (1.0 - 0.1 * pk), t.text2);
+    hits.push((r, Hit::QSettings));
     (panel, hits, vec![])
 }
 
@@ -3519,6 +3551,38 @@ fn switch_to_english() {
         unsafe {
             let _ = ActivateKeyboardLayout(hkl, ACTIVATE_KEYBOARD_LAYOUT_FLAGS(0));
         }
+    }
+}
+
+/// A folder name ready to type over: all of it selected, as Explorer's rename box opens.
+fn rename_field(name: &str) -> crate::field::Field {
+    let mut f = crate::field::Field::new(name);
+    f.select_all();
+    f
+}
+
+/// Put text on the clipboard (Ctrl+C / Ctrl+X in the folder name).
+fn set_clipboard_text(s: &str) {
+    use windows::Win32::System::DataExchange::*;
+    use windows::Win32::System::Memory::*;
+    let w: Vec<u16> = s.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            return;
+        }
+        let _ = EmptyClipboard();
+        if let Ok(g) = GlobalAlloc(GMEM_MOVEABLE, w.len() * 2) {
+            let p = GlobalLock(g) as *mut u16;
+            if !p.is_null() {
+                std::ptr::copy_nonoverlapping(w.as_ptr(), p, w.len());
+                let _ = GlobalUnlock(g);
+                // CF_UNICODETEXT = 13; the clipboard owns the memory from here
+                if SetClipboardData(13, Some(HANDLE(g.0))).is_err() {
+                    let _ = GlobalFree(Some(g));
+                }
+            }
+        }
+        let _ = CloseClipboard();
     }
 }
 
@@ -4017,8 +4081,23 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                     }
                 }
                 Hit::Meter => {
+                    // a toggle: the task manager opens, and a second click closes it
                     if let Some(app) = a.m.apps.iter().find(|x| x.name == "Rust Task Manager").cloned() {
-                        launch_bg(&app.id);
+                        let fg = unsafe { GetForegroundWindow() }.0 as isize;
+                        let open: Vec<isize> = crate::model::dock(std::slice::from_ref(&app.id), &a.m.apps, &a.m.windows, fg, None)
+                            .into_iter()
+                            .filter(|d| d.app_id.as_deref() == Some(app.id.as_str()))
+                            .flat_map(|d| d.windows)
+                            .collect();
+                        if open.is_empty() {
+                            launch_bg(&app.id);
+                        } else {
+                            for h in open {
+                                unsafe {
+                                    let _ = PostMessageW(Some(HWND(h as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0));
+                                }
+                            }
+                        }
                     }
                 }
                 Hit::Workspace(w) => {
@@ -4530,6 +4609,11 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                 a.slider_to(i, x);
                 return;
             }
+            if a.m.rename_drag && a.m.renaming.is_some() {
+                a.m.rename_ptr = Some((x, false, 1));
+                a.paint_panel();
+                return;
+            }
             if a.m.sdrag.is_some() {
                 let s = a.panel.as_ref().and_then(|p| a.bars.get(p.bar)).map(|b| b.mon.scale()).unwrap_or(1.0);
                 let Some(d) = a.m.sdrag.as_mut() else { return };
@@ -4591,6 +4675,7 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
         })
         .is_some(),
         WM_CAPTURECHANGED => with_app(|a| {
+            a.m.rename_drag = false;
             let dragged = a.panel.as_mut().and_then(|p| p.drag.take());
             if dragged.is_some() && a.kind() == Some(PanelKind::Settings) {
                 a.m.cfg.save();
@@ -4609,6 +4694,21 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             let (x, y) = panel_xy(a, lp);
             let Some(p) = a.panel.as_ref() else { return };
             let hit = p.hits.iter().find(|(r, _)| r.has(x, y)).map(|(_, h)| *h);
+            if a.m.renaming.is_some() && hit == Some(Hit::FolderName) {
+                let s = a.panel.as_ref().and_then(|p| a.bars.get(p.bar)).map(|b| b.mon.scale()).unwrap_or(1.0);
+                let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+                let dbl_ms = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime() } as u128;
+                let dbl = a.m.rename_last.is_some_and(|(t, x0)| t.elapsed().as_millis() <= dbl_ms && (x - x0).abs() < 4.0 * s);
+                a.m.rename_last = if dbl { None } else { Some((std::time::Instant::now(), x)) };
+                a.m.rename_ptr = Some((x, shift, if dbl { 2 } else { 0 }));
+                a.m.rename_drag = true;
+                a.m.caret = true;
+                unsafe {
+                    SetCapture(h);
+                }
+                a.paint_panel();
+                return;
+            }
             if a.m.renaming.is_some() && hit != Some(Hit::FolderName) {
                 a.commit_rename();
             }
@@ -4653,6 +4753,16 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
         .is_some(),
         WM_LBUTTONUP => with_app(|a| {
             let (x, y) = panel_xy(a, lp);
+            if a.m.rename_drag {
+                a.m.rename_drag = false;
+                if let Some(f) = a.m.renaming.as_mut() {
+                    f.end_drag();
+                }
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+                return;
+            }
             if let Some(d) = a.m.sdrag.take() {
                 if d.moved {
                     unsafe {
@@ -4757,26 +4867,24 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                 return;
             }
             // a folder name being typed takes the keys
-            if let Some(buf) = a.m.renaming.as_mut() {
+            if let Some(f) = a.m.renaming.as_mut() {
                 match c {
+                    // Backspace, Ctrl+Backspace
                     '\u{8}' => {
-                        if a.m.rename_fresh {
-                            buf.clear();
-                        } else {
-                            buf.pop();
-                        }
+                        f.key(0x08, false, false);
+                    }
+                    '\u{7f}' => {
+                        f.key(0x08, true, false);
                     }
                     c if !c.is_control() => {
-                        if a.m.rename_fresh {
-                            buf.clear();
-                        }
-                        if buf.chars().count() < 40 {
-                            buf.push(c);
+                        let (a0, b0) = f.sel_range();
+                        if f.len16() - (b0 - a0) < 40 {
+                            f.insert(&c.to_string());
                         }
                     }
                     _ => return,
                 }
-                a.m.rename_fresh = false;
+                a.m.caret = true;
                 a.paint_panel();
                 return;
             }
@@ -4863,7 +4971,39 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                 match k {
                     VK_RETURN => a.commit_rename(),
                     VK_ESCAPE => a.m.renaming = None,
-                    _ => return,
+                    // Backspace comes as a typed character
+                    VK_BACK => return,
+                    _ => {
+                        let Some(f) = a.m.renaming.as_mut() else { return };
+                        match k {
+                            VK_C | VK_X if ctrl => {
+                                let t = f.selected();
+                                if t.is_empty() {
+                                    return;
+                                }
+                                set_clipboard_text(&t);
+                                if k == VK_X {
+                                    f.delete_sel();
+                                }
+                            }
+                            VK_V if ctrl => {
+                                let t: String = clipboard_text().chars().filter(|c| !c.is_control()).collect();
+                                let (a0, b0) = f.sel_range();
+                                let room = 40usize.saturating_sub(f.len16() - (b0 - a0));
+                                let t: String = t.chars().take(room).collect();
+                                if t.is_empty() {
+                                    return;
+                                }
+                                f.insert(&t);
+                            }
+                            _ => {
+                                if !f.key(k.0, ctrl, shift) {
+                                    return;
+                                }
+                            }
+                        }
+                        a.m.caret = true;
+                    }
                 }
                 a.paint_panel();
                 return;
@@ -4927,13 +5067,7 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                     if text.is_empty() {
                         return;
                     }
-                    if let Some(buf) = a.m.renaming.as_mut() {
-                        if a.m.rename_fresh {
-                            buf.clear();
-                        }
-                        buf.extend(text.chars().take(40usize.saturating_sub(buf.chars().count())));
-                        a.m.rename_fresh = false;
-                    } else if start || kind == Some(PanelKind::Launcher) {
+                    if start || kind == Some(PanelKind::Launcher) {
                         if start && a.m.start_view != StartView::Search {
                             if text.trim().is_empty() {
                                 return;

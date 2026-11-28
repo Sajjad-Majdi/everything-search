@@ -9,6 +9,7 @@
 //!           Draws offscreen: no window is made at all.
 #![windows_subsystem = "windows"]
 mod calpage;
+mod field;
 mod gfx;
 mod live;
 mod model;

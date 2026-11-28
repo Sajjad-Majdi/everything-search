@@ -634,10 +634,10 @@ pub struct SDrag {
 }
 
 impl SDrag {
-    /// Resting over another tile's middle long enough: dropped there, the two make a folder.
+    /// Over another tile's icon for a moment (0.15 s): dropped there, the two make a folder.
     pub fn merge_on(&self) -> Option<&str> {
         match &self.over {
-            Some((id, t, true)) if t.elapsed().as_secs_f32() >= 0.4 && self.folder.is_none() && !self.id.starts_with(FOLDER) => Some(id.as_str()),
+            Some((id, t, true)) if t.elapsed().as_secs_f32() >= 0.15 && self.folder.is_none() && !self.id.starts_with(FOLDER) => Some(id.as_str()),
             _ => None,
         }
     }
@@ -693,8 +693,14 @@ pub struct Model {
     /// the view before the last change (it slides out)
     pub prev_view: StartView,
     /// a folder name being typed (folder view), and whether the first key replaces it
-    pub renaming: Option<String>,
-    pub rename_fresh: bool,
+    /// the folder name being typed (a real text box: caret, selection, words, undo)
+    pub renaming: Option<crate::field::Field>,
+    /// a press (0), drag (1) or double-click (2) in that box at page x, placed by the next paint (it measures)
+    pub rename_ptr: Option<(f32, bool, u8)>,
+    /// the button is down in the box: moves select
+    pub rename_drag: bool,
+    /// the last press in the box (a second one soon after, near it, is a double-click)
+    pub rename_last: Option<(std::time::Instant, f32)>,
     /// the text caret in the focused field is shown (blinks)
     pub caret: bool,
     pub view_t0: Option<std::time::Instant>,
@@ -756,6 +762,8 @@ pub struct Model {
     pub thumbs_sync: bool,
     /// how many results (best match first) the page could show; keys never select past them
     pub shown: usize,
+    /// the bar button whose page is open (Start or Search): it shows the mark an open app has
+    pub page_on: Option<crate::ui::Hit>,
     /// the search whose file results are still wanted
     pub search_gen: u64,
 }
@@ -790,7 +798,9 @@ impl Model {
             start_view: StartView::Home,
             prev_view: StartView::Home,
             renaming: None,
-            rename_fresh: false,
+            rename_ptr: None,
+            rename_drag: false,
+            rename_last: None,
             caret: true,
             view_t0: None,
             all_scroll: 0.0,
@@ -813,6 +823,7 @@ impl Model {
             plate: None,
             armed: None,
             shown: usize::MAX,
+            page_on: None,
             thumbs_sync: false,
             ai: AiState::Idle,
             ai_prompt: String::new(),
