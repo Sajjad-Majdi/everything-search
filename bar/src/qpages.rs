@@ -6,7 +6,7 @@ use crate::model::*;
 use crate::theme::Theme;
 use crate::ui::*;
 
-pub const PAGE_W: f32 = 372.0;
+pub const PAGE_W: f32 = crate::ui::QW;
 const ROW: f32 = 52.0;
 
 /// The rows of the Project page: (label, mode).

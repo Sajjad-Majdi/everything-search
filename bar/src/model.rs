@@ -4,6 +4,7 @@ use rtbcore::apps::App;
 use rtbcore::icons::Image;
 use rtbcore::winlist::WinInfo;
 use rtbcore::*;
+use crate::gfx::R;
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 
@@ -52,11 +53,13 @@ pub struct Config {
     /// the way back to DWM's own acrylic (blur over the whole window rectangle, square corners): only set by
     /// hand in bar.json ("old_glass": true) should the backdrop visual ever fail on a PC
     pub old_glass: bool,
+    /// the Quick Settings tiles in the user's order (tile names; empty = the default order), six to a page
+    pub quick_order: Vec<String>,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { theme: ThemeMode::Auto, accent: None, meter: true, meter_cpu: false, meter_ram: false, meter_gpu: false, launcher_center: true, status_top: false, pins: vec![], pins_set: false, blur: true, transp: 70, strength: 50, left: 0, status_fold: false, magnify: true, workspaces: vec!["Main".into()], start_pins: None, start_folders: vec![], old_glass: false }
+        Config { theme: ThemeMode::Auto, accent: None, meter: true, meter_cpu: false, meter_ram: false, meter_gpu: false, launcher_center: true, status_top: false, pins: vec![], pins_set: false, blur: true, transp: 70, strength: 50, left: 0, status_fold: false, magnify: true, workspaces: vec!["Main".into()], start_pins: None, start_folders: vec![], old_glass: false, quick_order: vec![] }
     }
 }
 
@@ -108,6 +111,7 @@ impl Config {
                 .map(|a| a.iter().filter_map(|f| Some((f["name"].as_str()?.to_string(), f["apps"].as_array()?.iter().filter_map(|x| x.as_str().map(String::from)).collect()))).collect())
                 .unwrap_or_default(),
             old_glass: v["old_glass"].as_bool().unwrap_or(false),
+            quick_order: v["quick_tiles"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default(),
         };
         let mut c = c;
         c.blur = c.transp > 0;
@@ -132,6 +136,9 @@ impl Config {
         if self.old_glass {
             v["old_glass"] = json!(true);
         }
+        if !self.quick_order.is_empty() {
+            v["quick_tiles"] = json!(self.quick_order);
+        }
         let _ = util::write_atomic(&cfg_path(), serde_json::to_string_pretty(&v).unwrap_or_default().as_bytes());
     }
 }
@@ -151,6 +158,77 @@ impl Model {
 }
 
 pub const FOLDER: &str = "folder:";
+
+/// The Quick Settings tiles in their default order: the first page (six) holds the ones used most.
+pub const QUICK_DEFAULT: [&str; 12] = ["Wi-Fi", "Bluetooth", "Night light", "Dark mode", "Proxy", "Windscribe", "Airplane mode", "Energy saver", "Accessibility", "Mobile hotspot", "Project", "Cast"];
+/// Tiles on one Quick Settings page (two rows of three).
+pub const QUICK_PER_PAGE: usize = 6;
+
+/// The full tile order: the saved one, then any tile it does not know yet (at the end of the last page).
+pub fn quick_order(saved: &[String]) -> Vec<String> {
+    let mut v: Vec<String> = vec![];
+    for n in saved.iter().map(String::as_str).chain(if saved.is_empty() { QUICK_DEFAULT.to_vec() } else { vec![] }).chain(QUICK_DEFAULT) {
+        if !v.iter().any(|x| x == n) {
+            v.push(n.to_string());
+        }
+    }
+    v
+}
+
+/// Move the shown tile `from` to shown place `to` (`shown`: the tiles this PC has, in order). Tiles this PC does not
+/// show keep their places in the full order.
+pub fn quick_move(saved: &[String], shown: &[&str], from: usize, to: usize) -> Vec<String> {
+    let full = quick_order(saved);
+    let mut vis: Vec<&str> = shown.to_vec();
+    if from >= vis.len() {
+        return full;
+    }
+    let n = vis.remove(from);
+    vis.insert(to.min(vis.len()), n);
+    let mut next = vis.into_iter();
+    full.iter().map(|x| if shown.contains(&x.as_str()) { next.next().map(String::from).unwrap_or_else(|| x.clone()) } else { x.clone() }).collect()
+}
+
+/// The Quick Settings tile grid as last drawn (page coordinates): the pointer finds its place with it.
+#[derive(Clone, Debug, Default)]
+pub struct QGrid {
+    /// the visible grid (one page)
+    pub r: R,
+    pub tw: f32,
+    pub th: f32,
+    pub gap: f32,
+    pub rows: usize,
+    pub pages: usize,
+    pub n: usize,
+    /// the page dots (clickable; a carried tile held over one turns to that page)
+    pub dots: Vec<R>,
+}
+
+impl QGrid {
+    /// The place (index in the order) under a point on the shown page `page`.
+    pub fn slot_at(&self, x: f32, y: f32, page: usize) -> usize {
+        let col = (((x - self.r.x) / (self.tw + self.gap)).floor().max(0.0) as usize).min(2);
+        let row = (((y - self.r.y) / (self.th + self.gap)).floor().max(0.0) as usize).min(self.rows.max(1) - 1);
+        (page * QUICK_PER_PAGE + row * 3 + col).min(self.n.saturating_sub(1))
+    }
+}
+
+/// A Quick Settings tile carried by the pointer (page coordinates).
+#[derive(Clone, Debug)]
+pub struct QDrag {
+    pub name: String,
+    /// the place (in the shown order) it would take now
+    pub to: usize,
+    pub x0: f32,
+    pub y0: f32,
+    pub x: f32,
+    pub y: f32,
+    /// where the pointer holds the tile
+    pub grab: (f32, f32),
+    pub moved: bool,
+    /// held at the grid's edge or over a dot: the page it turns to, since when
+    pub turn: Option<(usize, std::time::Instant)>,
+}
 
 /// Start page folders (Sajjad, 2026-11-28: apps grouped in folders). A folder is an entry "folder:<name>" in the
 /// pinned list; its apps live in `start_folders` and nowhere else on the page.
@@ -707,6 +785,13 @@ pub struct Model {
     pub fxb: Fx,
     /// a Start page tile being dragged
     pub sdrag: Option<SDrag>,
+    /// Quick Settings: the tile page shown, the grid as drawn, a carried tile, the tile that was just dropped (it
+    /// settles on top), the wheel turned so far and the last page turn by wheel
+    pub qtpage: usize,
+    pub qgrid: QGrid,
+    pub qdrag: Option<QDrag>,
+    pub qland: Option<(String, std::time::Instant)>,
+    pub qwheel: (f32, Option<std::time::Instant>, Option<std::time::Instant>),
     /// a pinned app carried along the bar: its id, the pointer's x (bar coordinates), above the bar (unpins)
     pub ddrag: Option<(String, f32, bool)>,
     /// where a Start page app would land on the bar (x of the mark)
@@ -875,6 +960,11 @@ impl Model {
             fx: Fx::default(),
             fxb: Fx::default(),
             sdrag: None,
+            qtpage: 0,
+            qgrid: QGrid::default(),
+            qdrag: None,
+            qland: None,
+            qwheel: (0.0, None, None),
             ddrag: None,
             dock_drop: None,
             ctx_t0: None,
@@ -1098,10 +1188,37 @@ mod tests {
         assert_eq!(c.start_pins.clone().unwrap(), ["a", "c"]);
     }
     #[test]
+    fn quick_tile_order() {
+        // the default: the six used most first
+        let d = quick_order(&[]);
+        assert_eq!(&d[..6], ["Wi-Fi", "Bluetooth", "Night light", "Dark mode", "Proxy", "Windscribe"]);
+        assert_eq!(d.len(), QUICK_DEFAULT.len());
+        // a saved order that lacks a tile: the new one goes to the end
+        let saved: Vec<String> = QUICK_DEFAULT.iter().filter(|n| **n != "Cast").rev().map(|n| n.to_string()).collect();
+        let o = quick_order(&saved);
+        assert_eq!(o.last().map(String::as_str), Some("Cast"));
+        assert_eq!(o[0], "Project");
+        // a move among the shown tiles; a tile this PC lacks (Windscribe) keeps its place
+        let shown = ["Wi-Fi", "Bluetooth", "Night light", "Dark mode", "Proxy", "Airplane mode", "Accessibility", "Project", "Cast"];
+        let m = quick_move(&[], &shown, 0, 6);
+        assert_eq!(&m[..6], ["Bluetooth", "Night light", "Dark mode", "Proxy", "Airplane mode", "Windscribe"].map(String::from));
+        let shown_after: Vec<&str> = m.iter().map(String::as_str).filter(|x| shown.contains(x)).collect();
+        assert_eq!(shown_after[6], "Wi-Fi");
+        // from page 2 to the front
+        let m2 = quick_move(&m, &shown_after, 8, 0);
+        assert_eq!(m2[0], "Cast");
+        assert_eq!(m2.len(), QUICK_DEFAULT.len());
+        // the grid's places
+        let g = QGrid { r: R::new(10.0, 20.0, 300.0, 132.0), tw: 94.0, th: 62.0, gap: 8.0, rows: 2, pages: 2, n: 9, dots: vec![] };
+        assert_eq!(g.slot_at(15.0, 25.0, 0), 0);
+        assert_eq!(g.slot_at(300.0, 140.0, 0), 5);
+        assert_eq!(g.slot_at(300.0, 400.0, 1), 8);
+    }
+    #[test]
     fn config_round_trip() {
         let dir = std::env::temp_dir().join(format!("rtb-bar-cfg-{}", std::process::id()));
         unsafe { std::env::set_var("RTB_DATA_DIR", &dir) };
-        let c = Config { theme: ThemeMode::Light, accent: Some(0x123456), pins: vec!["a".into()], status_top: true, ..Default::default() };
+        let c = Config { theme: ThemeMode::Light, accent: Some(0x123456), pins: vec!["a".into()], status_top: true, quick_order: vec!["Cast".into(), "Wi-Fi".into()], ..Default::default() };
         c.save();
         let (l, found) = Config::load();
         assert!(found);
@@ -1109,6 +1226,7 @@ mod tests {
         assert_eq!(l.accent, Some(0x123456));
         assert_eq!(l.pins, vec!["a".to_string()]);
         assert!(l.status_top && l.launcher_center);
+        assert_eq!(l.quick_order, ["Cast", "Wi-Fi"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

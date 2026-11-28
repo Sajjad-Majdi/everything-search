@@ -151,6 +151,8 @@ pub enum Hit {
     FolderName,
     // quick panel
     QTile(usize),
+    /// a Quick Settings tile page's dot
+    QDot(usize),
     QSlider(usize),
     QMedia(usize),
     QPower,
@@ -1078,6 +1080,9 @@ pub fn quick_tiles(m: &Model) -> Vec<Tile> {
         // shows the state; a click opens Windscribe itself (never switched from here: hub rule)
         v.push(Tile { page: None, name: "Windscribe", glyph: g::VPN, on: w.connected, detail: if w.connected { "Connected".into() } else if w.installed_running { "Off".into() } else { "Not running".into() }, link: true, enabled: true });
     }
+    // the user's order (Sajjad 2026-11-28: tiles moved by dragging, the ones used most on the first page)
+    let ord = quick_order(&m.cfg.quick_order);
+    v.sort_by_key(|t| ord.iter().position(|n| n == t.name).unwrap_or(usize::MAX));
     v
 }
 
@@ -1530,19 +1535,103 @@ fn page_depth(p: QPage) -> u8 {
     }
 }
 
-/// Where the quick panel sits and its size: the main page's. Its pages open in the same place at the same size.
-pub fn quick_rect(m: &Model, anchor: R, s: f32) -> R {
-    let pw = 372.0 * s;
-    let pad = 14.0 * s;
-    let rows = quick_tiles(m).len().div_ceil(3);
-    let tile_h = 70.0 * s;
+/// Quick Settings sizes (Sajjad 2026-11-28: a bit smaller; the tiles on pages of six).
+pub const QW: f32 = 336.0;
+const QPAD: f32 = 12.0;
+const QTILE_H: f32 = 62.0;
+const QGAP: f32 = 8.0;
+/// the page dots' row under the grid
+const QDOTS_H: f32 = 18.0;
+const QSLIDER: f32 = 38.0;
+/// How long the tile grid takes to turn to another page.
+pub const QTURN_S: f32 = 0.25;
+
+fn quick_top_h(m: &Model, s: f32) -> f32 {
+    if m.status.battery.present { 30.0 * s } else { 0.0 }
+}
+
+/// The tile grid of a quick panel at `panel` holding `n` tiles: one page shown, two rows of three.
+pub fn quick_grid_at(m: &Model, panel: R, n: usize, s: f32) -> QGrid {
+    let ix = panel.x + QPAD * s;
+    let iw = panel.w - 2.0 * QPAD * s;
+    let gap = (QGAP * s).round();
+    let th = (QTILE_H * s).round();
+    let tw = ((iw - 2.0 * gap) / 3.0).floor();
+    let gw = 3.0 * tw + 2.0 * gap;
+    let rows = n.div_ceil(3).clamp(1, 2);
+    let pages = n.div_ceil(QUICK_PER_PAGE).max(1);
+    let r = R::new(ix + ((iw - gw) / 2.0).floor(), panel.y + QPAD * s + quick_top_h(m, s), gw, rows as f32 * th + (rows - 1) as f32 * gap);
+    let dots = if pages > 1 {
+        let (dw, cy) = (16.0 * s, r.b() + 3.0 * s + QDOTS_H * s / 2.0);
+        let x0 = r.cx() - dw * pages as f32 / 2.0;
+        (0..pages).map(|k| R::new(x0 + k as f32 * dw, cy - 8.0 * s, dw, 16.0 * s)).collect()
+    } else {
+        vec![]
+    };
+    QGrid { r, tw, th, gap, rows, pages, n, dots }
+}
+
+/// Height of the quick panel's main page (its pages open at this size).
+fn quick_h(m: &Model, g: &QGrid, s: f32) -> f32 {
     let has_media = m.status.media.as_ref().is_some_and(|t| !t.title.is_empty());
     let sliders = if m.status.brightness.is_some() { 2 } else { 1 };
-    let top_h = if m.status.battery.present { 34.0 * s } else { 0.0 };
-    let ph = pad + top_h + rows as f32 * (tile_h + 8.0 * s) + 6.0 * s + sliders as f32 * 40.0 * s + BG_ROW * s + if has_media { 82.0 * s } else { 0.0 } + pad;
+    let dots = if g.pages > 1 { QDOTS_H * s } else { 0.0 };
+    QPAD * s + quick_top_h(m, s) + g.r.h + dots + 10.0 * s + sliders as f32 * QSLIDER * s + BG_ROW * s + if has_media { 82.0 * s } else { 0.0 } + QPAD * s
+}
+
+/// Where the quick panel sits and its size: the main page's. Its pages open in the same place at the same size.
+pub fn quick_rect(m: &Model, anchor: R, s: f32) -> R {
+    let pw = QW * s;
+    let g = quick_grid_at(m, R::new(0.0, 0.0, pw, 0.0), quick_tiles(m).len(), s);
+    let ph = quick_h(m, &g, s);
     let px = anchor.r() - pw;
     let py = if anchor.y < 200.0 { anchor.b() + 10.0 * s } else { anchor.y - 10.0 * s - ph };
     R::new(px, py, pw, ph)
+}
+
+/// One Quick Settings tile in `r0`: hover `hk`, pointer on its page button `mk` (the right 34 x 31 of its top),
+/// press `pk`.
+#[allow(clippy::too_many_arguments)]
+fn draw_qtile(cv: &Canvas, t: &Theme, m: &mut Model, tl: &Tile, r0: R, hk: f32, mk: f32, pk: f32, s: f32) {
+    // motion: a switch fades between off and on (200 ms), the pointer lightens a tile (120 ms), a press sinks it
+    let onk = m.fx.get(&format!("qon:{}", tl.name), if tl.on { 1.0 } else { 0.0 }, 0.2);
+    let r = r0.inset(r0.w * 0.025 * pk, r0.h * 0.04 * pk);
+    let rad = 12.0 * s;
+    let on_bg = if tl.enabled { t.accent } else { t.accent.a(0.45) };
+    let bg = t.tile.mix(on_bg, onk);
+    let fg = (if tl.enabled { t.text } else { t.text2 }).mix(t.on_accent, onk);
+    let fg2 = t.text3.mix(t.on_accent.a(0.8), onk);
+    cv.fill_round(r, rad, bg);
+    if hk > 0.001 && tl.enabled {
+        cv.fill_round(r, rad, t.hover.a(t.hover.3 * hk));
+    }
+    if onk < 0.999 {
+        cv.stroke_round(r, rad, t.tile_border.a(t.tile_border.3 * (1.0 - onk)), 1.0);
+    }
+    cv.glyph(tl.glyph, R::new(r.x + 9.0 * s, r.y + 7.0 * s, 20.0 * s, 20.0 * s), 14.0 * s, fg);
+    if tl.link {
+        cv.glyph(g::OPEN_EXT, R::new(r.r() - 25.0 * s, r.y + 7.0 * s, 18.0 * s, 18.0 * s), 10.0 * s, fg2);
+    }
+    if tl.page.is_some() {
+        // its page opens from a small button in the corner, so the name has the tile's whole width
+        let br = R::new(r.r() - 30.0 * s, r.y + 5.0 * s, 25.0 * s, 22.0 * s);
+        cv.fill_round(br, 8.0 * s, fg.a(0.07 + 0.11 * mk));
+        cv.glyph(g::CHEVRON_RIGHT, br, 9.5 * s, fg);
+    }
+    let tw = r.w - 18.0 * s;
+    // a long name gets a smaller size first ("Mobile hotspot" at 100 %), then "…"
+    let ns = [12.0 * s, 11.0 * s, 10.5 * s].into_iter().find(|z| cv.measure(tl.name, *z, 600) <= tw).unwrap_or(10.5 * s);
+    cv.text(tl.name, R::new(r.x + 10.0 * s, r.y + 29.0 * s, tw, 16.0 * s), ns, 600, Align::Left, fg);
+    cv.text(&tl.detail, R::new(r.x + 10.0 * s, r.y + 44.0 * s, tw, 14.0 * s), 11.0 * s, 400, Align::Left, fg2);
+}
+
+/// A tile above the others (carried, or settling after a drop): a little bigger, with a soft shadow.
+fn draw_qtile_lifted(cv: &Canvas, t: &Theme, m: &mut Model, tl: &Tile, r: R, lift: f32, s: f32) {
+    let r = r.inset(-r.w * 0.04 * lift, -r.h * 0.04 * lift);
+    if lift > 0.01 {
+        cv.shadow(r, 12.0 * s, 6.0 * s * lift, 16.0 * s, 0.34 * lift);
+    }
+    draw_qtile(cv, t, m, tl, r, 0.0, 0.0, 0.0, s);
 }
 
 /// The quick panel: the main page or one of its pages, always at the main page's size and place. A page slides in
@@ -1595,71 +1684,98 @@ fn quick_page(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, pane
     if m.qpage != QPage::None {
         return crate::qpages::draw_qpage(cv, t, m, icons, panel, s);
     }
-    let pw = 372.0 * s;
-    let pad = 14.0 * s;
+    let pw = QW * s;
+    let pad = QPAD * s;
     let tiles = quick_tiles(m);
-    let rows = tiles.len().div_ceil(3);
-    let tile_h = 70.0 * s;
     let has_media = m.status.media.as_ref().is_some_and(|t| !t.title.is_empty());
-    let sliders = if m.status.brightness.is_some() { 2 } else { 1 };
     // the top line holds only the battery (settings moved to the tray popup, power left: Sajjad 2026-11-28)
-    let top_h = if m.status.battery.present { 34.0 * s } else { 0.0 };
-    let ph = pad + top_h + rows as f32 * (tile_h + 8.0 * s) + 6.0 * s + sliders as f32 * 40.0 * s + BG_ROW * s + if has_media { 82.0 * s } else { 0.0 } + pad;
-    let _ = (ph, pw);
+    let top_h = quick_top_h(m, s);
     let (px, py) = (panel.x, panel.y);
     let mut hits = vec![];
     let ix = px + pad;
     let iw = pw - 2.0 * pad;
-    // top line: battery left, settings + power right
+    // top line: battery left
     let mut y = py + pad;
     let b = &m.status.battery;
     if b.present {
-        battery_shape(cv, t, ix + 2.0 * s, y + 13.0 * s, s, b.percent, b.charging);
+        battery_shape(cv, t, ix + 2.0 * s, y + 11.0 * s, s, b.percent, b.charging);
         let left = b.seconds_left.map(rtbcore::settings::format_duration).map(|d| format!(" · {d}")).unwrap_or_else(|| if b.on_ac { " · Plugged in".into() } else { String::new() });
-        cv.text(&format!("{}%{left}", b.percent), R::new(ix + 30.0 * s, y, iw - 120.0 * s, 26.0 * s), 12.5 * s, 500, Align::Left, t.text);
+        cv.text(&format!("{}%{left}", b.percent), R::new(ix + 30.0 * s, y, iw - 120.0 * s, 22.0 * s), 12.5 * s, 500, Align::Left, t.text);
     }
-    y += top_h;
-    let tw = (iw - 16.0 * s) / 3.0;
-    for (i, tl) in tiles.iter().enumerate() {
-        let r0 = R::new(ix + (i % 3) as f32 * (tw + 8.0 * s), y + (i / 3) as f32 * (tile_h + 8.0 * s), tw, tile_h);
-        // motion: a switch fades between off and on (200 ms), the pointer lightens a tile (120 ms), a press sinks it
-        let onk = m.fx.get(&format!("qon:{}", tl.name), if tl.on { 1.0 } else { 0.0 }, 0.2);
-        let hk = m.fx.get(&format!("qhv:{i}"), if matches!(m.hover, Some(Hit::QTile(j)) | Some(Hit::QMore(j)) if j == i) { 1.0 } else { 0.0 }, 0.12);
-        let pk = m.fx.get(&format!("qpr:{i}"), if matches!(m.pressed, Some(Hit::QTile(j)) | Some(Hit::QMore(j)) if j == i) { 1.0 } else { 0.0 }, 0.08);
-        let r = r0.inset(r0.w * 0.025 * pk, r0.h * 0.04 * pk);
-        let on_bg = if tl.enabled { t.accent } else { t.accent.a(0.45) };
-        let bg = t.tile.mix(on_bg, onk);
-        let fg = (if tl.enabled { t.text } else { t.text2 }).mix(t.on_accent, onk);
-        let fg2 = t.text3.mix(t.on_accent.a(0.8), onk);
-        cv.fill_round(r, 12.0 * s, bg);
-        if hk > 0.001 && tl.enabled {
-            cv.fill_round(r, 12.0 * s, t.hover.a(t.hover.3 * hk));
+    let _ = y + top_h;
+    // the tiles: pages of six that turn up and down (wheel, the dots, or a carried tile held at the edge)
+    let n = tiles.len();
+    let gd = quick_grid_at(m, panel, n, s);
+    m.qtpage = m.qtpage.min(gd.pages - 1);
+    let step = gd.r.h + gd.gap;
+    let off = m.fx.get("qgrid", m.qtpage as f32, QTURN_S) * step;
+    let (tw, th, gap) = (gd.tw, gd.th, gd.gap);
+    let slot = |k: usize| -> (f32, f32) {
+        let w = k % QUICK_PER_PAGE;
+        ((w % 3) as f32 * (tw + gap), (k / QUICK_PER_PAGE) as f32 * step + (w / 3) as f32 * (th + gap))
+    };
+    // a carried tile leaves its place and the others make room for it where it would land
+    let carried = m.qdrag.clone().filter(|d| d.moved);
+    let cfrom = carried.as_ref().and_then(|d| tiles.iter().position(|t| t.name == d.name));
+    let mut order: Vec<usize> = (0..n).collect();
+    if let (Some(d), Some(f)) = (&carried, cfrom) {
+        let v = order.remove(f);
+        order.insert(d.to.min(n - 1), v);
+    }
+    if m.qland.as_ref().is_some_and(|(_, t0)| t0.elapsed().as_secs_f32() > 0.3) {
+        m.qland = None;
+    }
+    let lift = m.fx.get("qlift", if carried.is_some() { 1.0 } else { 0.0 }, if carried.is_some() { 0.14 } else { 0.22 });
+    let mut on_top: Option<(usize, R)> = None;
+    cv.clip(R::new(panel.x, gd.r.y - 1.0, panel.w, gd.r.h + 2.0));
+    for (k, &i) in order.iter().enumerate() {
+        let tl = &tiles[i];
+        let (sx, sy) = slot(k);
+        let (kx, ky) = (format!("qtx:{}", tl.name), format!("qty:{}", tl.name));
+        if let Some(d) = carried.as_ref().filter(|_| cfrom == Some(i)) {
+            // it follows the pointer; dropped, it glides from there to its place
+            let cx = (d.x - d.grab.0).clamp(panel.x + 4.0 * s, panel.r() - 4.0 * s - tw);
+            let cy = (d.y - d.grab.1).clamp(panel.y + 4.0 * s, panel.b() - 4.0 * s - th);
+            m.fx.snap(&kx, cx - gd.r.x);
+            m.fx.snap(&ky, cy - gd.r.y + off);
+            on_top = Some((i, R::new(cx.round(), cy.round(), tw, th)));
+            continue;
         }
-        if onk < 0.999 {
-            cv.stroke_round(r, 12.0 * s, t.tile_border.a(t.tile_border.3 * (1.0 - onk)), 1.0);
-        }
-        cv.glyph(tl.glyph, R::new(r.x + 10.0 * s, r.y + 8.0 * s, 20.0 * s, 20.0 * s), 14.0 * s, fg);
-        if tl.link {
-            cv.glyph(g::OPEN_EXT, R::new(r.r() - 26.0 * s, r.y + 8.0 * s, 18.0 * s, 18.0 * s), 10.0 * s, fg2);
-        }
-        if tl.page.is_some() {
-            // the right part opens the tile's page, like Windows
-            let ar = R::new(r.r() - 26.0 * s, r.y, 26.0 * s, r.h);
-            cv.line(ar.x, r.y + 12.0 * s, ar.x, r.b() - 12.0 * s, fg2.a(0.35), 1.0);
-            if m.hover == Some(Hit::QMore(i)) {
-                cv.fill_round(ar.inset(2.0 * s, 4.0 * s), 8.0 * s, t.hover);
+        let r = R::new((gd.r.x + m.fx.get(&kx, sx, 0.2)).round(), (gd.r.y + m.fx.get(&ky, sy, 0.2) - off).round(), tw, th);
+        // the pointer finds a tile at its place (not where it glides through)
+        let place = R::new(gd.r.x + sx, (gd.r.y + sy - off).round(), tw, th);
+        if gd.r.has(place.cx(), place.cy()) && carried.is_none() {
+            if tl.page.is_some() {
+                hits.push((R::new(place.r() - 34.0 * s, place.y, 34.0 * s, 31.0 * s), Hit::QMore(i)));
             }
-            cv.glyph(g::CHEVRON_RIGHT, ar, 10.0 * s, fg);
-            hits.push((ar, Hit::QMore(i)));
+            hits.push((place, Hit::QTile(i)));
         }
-        let tw = if tl.page.is_some() { r.w - 40.0 * s } else { r.w - 18.0 * s };
-        // a long name gets a smaller size rather than "…"
-        let ns = if cv.measure(tl.name, 12.5 * s, 600) > tw { 11.0 * s } else { 12.5 * s };
-        cv.text(tl.name, R::new(r.x + 12.0 * s, r.y + 32.0 * s, tw + 4.0 * s, 18.0 * s), ns, 600, Align::Left, fg);
-        cv.text(&tl.detail, R::new(r.x + 12.0 * s, r.y + 49.0 * s, tw, 16.0 * s), 11.0 * s, 400, Align::Left, fg2);
-        hits.push((r0, Hit::QTile(i)));
+        if m.qland.as_ref().is_some_and(|(nm, _)| nm == tl.name) {
+            on_top = Some((i, r));
+            continue;
+        }
+        let here = matches!(m.hover, Some(Hit::QTile(j)) | Some(Hit::QMore(j)) if j == i) && carried.is_none();
+        let hk = m.fx.get(&format!("qhv:{}", tl.name), if here { 1.0 } else { 0.0 }, 0.12);
+        let mk = m.fx.get(&format!("qmh:{}", tl.name), if m.hover == Some(Hit::QMore(i)) && carried.is_none() { 1.0 } else { 0.0 }, 0.12);
+        let pressed = matches!(m.pressed, Some(Hit::QTile(j)) | Some(Hit::QMore(j)) if j == i) && carried.is_none();
+        let pk = m.fx.get(&format!("qpr:{}", tl.name), if pressed { 1.0 } else { 0.0 }, 0.08);
+        draw_qtile(cv, t, m, tl, r, hk, mk, pk, s);
     }
-    y += rows as f32 * (tile_h + 8.0 * s) + 6.0 * s;
+    cv.unclip();
+    // the page dots: the shown one is a longer pill (it stretches as the grid turns)
+    for (k, dr) in gd.dots.iter().enumerate() {
+        let a = m.fx.get(&format!("qdot:{k}"), if m.qtpage == k { 1.0 } else { 0.0 }, QTURN_S);
+        let hv = m.fx.get(&format!("qdh:{k}"), if m.hover == Some(Hit::QDot(k)) { 1.0 } else { 0.0 }, 0.12);
+        let (w, h) = ((5.0 + 9.0 * a) * s, 5.0 * s);
+        let c = t.text3.a(0.55 + 0.35 * hv).mix(t.accent, a);
+        cv.fill_round(R::new(dr.cx() - w / 2.0, dr.cy() - h / 2.0, w, h), h / 2.0, c);
+        hits.push((*dr, Hit::QDot(k)));
+    }
+    if let Some((i, r)) = on_top {
+        draw_qtile_lifted(cv, t, m, &tiles[i], r, lift, s);
+    }
+    y = gd.r.b() + if gd.pages > 1 { QDOTS_H * s } else { 0.0 } + 10.0 * s;
+    m.qgrid = gd;
     let mut srs = vec![];
     let knob: Vec<f32> = (0..2).map(|k| m.fx.get(&format!("qsl:{k}"), if m.hover == Some(Hit::QSlider(k)) || m.pressed == Some(Hit::QSlider(k)) { 1.0 } else { 0.0 }, 0.12)).collect();
     let sound_k = m.fx.get("qsm", if m.hover == Some(Hit::QSoundMore) { 1.0 } else { 0.0 }, 0.12);
@@ -1680,7 +1796,7 @@ fn quick_page(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, pane
     };
     if let Some(bv) = m.status.brightness {
         slider(y, g::SUN, bv, 0);
-        y += 40.0 * s;
+        y += QSLIDER * s;
     }
     let vol_glyph = if m.status.muted { g::MUTE } else { g::VOL[3] };
     slider(y, vol_glyph, m.status.volume, 1);
@@ -1693,7 +1809,7 @@ fn quick_page(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, pane
         cv.glyph(g::CHEVRON_RIGHT, ar, 10.0 * s, t.text2);
         hits.push((ar.inset(-4.0 * s, 0.0), Hit::QSoundMore));
     }
-    y += 40.0 * s;
+    y += QSLIDER * s;
     y = draw_bg_row(cv, t, m, icons, ix, iw, y, &mut hits, s);
     if has_media {
         let tr = m.status.media.clone().unwrap_or_default();

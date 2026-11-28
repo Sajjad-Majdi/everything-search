@@ -1024,6 +1024,14 @@ impl App {
         m.flast = None;
         if kind == PanelKind::Quick {
             m.ai_last = rtbcore::aiwall::last_saved();
+            // it always opens on the first tile page
+            m.qtpage = 0;
+            m.qdrag = None;
+            m.qland = None;
+            m.fx.snap("qgrid", 0.0);
+            for k in 0..4 {
+                m.fx.snap(&format!("qdot:{k}"), if k == 0 { 1.0 } else { 0.0 });
+            }
         }
         if matches!(kind, PanelKind::Quick | PanelKind::Settings) {
             m.ai_on = rtbcore::aiwall::enabled();
@@ -2620,15 +2628,17 @@ impl App {
                         }
                         _ => {}
                     }
+                    // a test copy never changes the PC
+                    let mode = if std::env::var_os("RTB_SELFTEST").is_some() { Mode::DryRun } else { Mode::Apply };
                     on_worker(self.status_slot.clone(), move || {
                         let r = match name {
-                            "Wi-Fi" => settings::set_radio("wifi", st.wifi_radio != Some(true), Mode::Apply),
-                            "Bluetooth" => settings::set_radio("bluetooth", st.bt_radio != Some(true), Mode::Apply),
-                            "Dark mode" => settings::set_dark_mode(!st.dark, Mode::Apply),
-                            "Proxy" => settings::set_vpn("v2rayn", !st.proxy_on, Mode::Apply),
-                            "Airplane mode" => rtbcore::quick::set_airplane(st.quick.airplane != Some(true), Mode::Apply),
-                            "Mobile hotspot" => rtbcore::quick::set_hotspot(st.quick.hotspot != Some(true), Mode::Apply),
-                            "Night light" => settings::open_uri("ms-settings:nightlight", Mode::Apply),
+                            "Wi-Fi" => settings::set_radio("wifi", st.wifi_radio != Some(true), mode),
+                            "Bluetooth" => settings::set_radio("bluetooth", st.bt_radio != Some(true), mode),
+                            "Dark mode" => settings::set_dark_mode(!st.dark, mode),
+                            "Proxy" => settings::set_vpn("v2rayn", !st.proxy_on, mode),
+                            "Airplane mode" => rtbcore::quick::set_airplane(st.quick.airplane != Some(true), mode),
+                            "Mobile hotspot" => rtbcore::quick::set_hotspot(st.quick.hotspot != Some(true), mode),
+                            "Night light" => settings::open_uri("ms-settings:nightlight", mode),
                             // Windscribe: read-only by rule
                             _ => Ok(serde_json::Value::Null),
                         };
@@ -2752,6 +2762,12 @@ impl App {
                 if let Some(p) = quick_tiles(&self.m).get(i).and_then(|t| t.page) {
                     self.open_qpage(p);
                 }
+                return;
+            }
+            Hit::QDot(k) => {
+                self.m.qtpage = k;
+                start_anim();
+                self.paint_panel();
                 return;
             }
             Hit::QSoundMore => {
@@ -3395,7 +3411,13 @@ impl App {
             self.sdrag_tick();
             moving = true;
         }
-        if opening || gliding || sliding || scrolling || fx || self.m.sdrag.as_ref().is_some_and(|d| d.moved) {
+        // a carried Quick Settings tile held at the grid's edge turns the page, with no pointer move
+        let qcarry = self.m.qdrag.as_ref().is_some_and(|d| d.moved);
+        if qcarry {
+            self.qdrag_tick();
+        }
+        let qcarry = qcarry || self.m.qland.is_some();
+        if opening || gliding || sliding || scrolling || fx || qcarry || self.m.sdrag.as_ref().is_some_and(|d| d.moved) {
             self.paint_panel();
             moving = true;
         } else if self.m.view_t0.is_some() {
@@ -3411,11 +3433,108 @@ impl App {
         if self.m.sdrag.take().is_some_and(|d| d.moved) {
             self.m.cfg.save();
         }
+        if let Some(d) = self.m.qdrag.take().filter(|d| d.moved) {
+            self.qdrag_commit(&d);
+        }
         if self.m.dock_drop.take().is_some() {
             for i in 0..self.bars.len() {
                 self.paint_bar(i);
             }
         }
+    }
+
+    /// A press on a Quick Settings tile may become a drag (it starts once the pointer moves a few pixels; a plain
+    /// click still switches it, and its corner button still opens its page).
+    fn start_qdrag(&mut self, hit: Hit, x: f32, y: f32) {
+        if self.kind() != Some(PanelKind::Quick) || self.m.qpage != QPage::None {
+            return;
+        }
+        let (Hit::QTile(i) | Hit::QMore(i)) = hit else { return };
+        let Some(r) = self.panel.as_ref().and_then(|p| p.hits.iter().find(|(_, h)| *h == Hit::QTile(i)).map(|(r, _)| *r)) else { return };
+        let Some(name) = quick_tiles(&self.m).get(i).map(|t| t.name.to_string()) else { return };
+        self.m.qland = None;
+        self.m.qdrag = Some(QDrag { name, to: i, x0: x, y0: y, x, y, grab: (x - r.x, y - r.y), moved: false, turn: None });
+    }
+
+    /// The carried Quick Settings tile: the place it would take, and the page turning while it is held at the grid's
+    /// bottom or top edge or over a page dot.
+    fn qdrag_tick(&mut self) {
+        let Some(mut d) = self.m.qdrag.clone() else { return };
+        let s = self.panel.as_ref().and_then(|p| self.bars.get(p.bar)).map(|b| b.mon.scale()).unwrap_or(1.0);
+        let g = self.m.qgrid.clone();
+        let page = self.m.qtpage;
+        let want = match g.dots.iter().position(|r| r.inset(-2.0 * s, -4.0 * s).has(d.x, d.y)) {
+            Some(k) => Some(k),
+            None if d.y >= g.r.b() - 3.0 * s && page + 1 < g.pages => Some(page + 1),
+            None if d.y <= g.r.y + 3.0 * s && page > 0 => Some(page - 1),
+            None => None,
+        }
+        .filter(|k| *k != page);
+        match (want, d.turn) {
+            (Some(k), Some((w, t0))) if w == k => {
+                if t0.elapsed().as_secs_f32() >= 0.45 {
+                    self.m.qtpage = k;
+                    d.turn = None;
+                }
+            }
+            (Some(k), _) => d.turn = Some((k, std::time::Instant::now())),
+            (None, _) => d.turn = None,
+        }
+        d.to = g.slot_at(d.x, d.y, self.m.qtpage);
+        self.m.qdrag = Some(d);
+    }
+
+    /// The carried tile's new place goes into the saved order.
+    fn qdrag_commit(&mut self, d: &QDrag) {
+        let tiles = quick_tiles(&self.m);
+        let shown: Vec<&str> = tiles.iter().map(|t| t.name).collect();
+        let Some(from) = shown.iter().position(|n| *n == d.name) else { return };
+        if from != d.to {
+            self.m.cfg.quick_order = quick_move(&self.m.cfg.quick_order, &shown, from, d.to);
+            self.m.cfg.save();
+        }
+    }
+
+    /// The carried tile let go: it takes its place and settles there (it glides down from the pointer).
+    fn drop_qdrag(&mut self, d: QDrag) {
+        self.qdrag_commit(&d);
+        self.m.qland = Some((d.name, std::time::Instant::now()));
+        self.m.pressed = None;
+        self.m.hover = None;
+        if let Some(p) = self.panel.as_mut() {
+            p.hover = None;
+        }
+        start_anim();
+        self.paint_panel();
+    }
+
+    /// The wheel over the tiles turns their page (one turn per notch or touchpad swipe; it never stops between).
+    fn quick_wheel(&mut self, delta: f32, x: f32, y: f32) {
+        let s = self.panel.as_ref().and_then(|p| self.bars.get(p.bar)).map(|b| b.mon.scale()).unwrap_or(1.0);
+        let g = &self.m.qgrid;
+        let area = g.dots.iter().fold(g.r, |a, d| R::new(a.x, a.y, a.w, a.h.max(d.b() - a.y))).inset(-4.0 * s, -4.0 * s);
+        if g.pages < 2 || !area.has(x, y) || self.m.qdrag.as_ref().is_some_and(|d| d.moved) {
+            return;
+        }
+        let pages = g.pages;
+        let (acc, last, mut turned) = self.m.qwheel;
+        let now = std::time::Instant::now();
+        let mut acc = if last.is_some_and(|t| t.elapsed().as_millis() < 300) { acc + delta } else { delta };
+        if acc.abs() >= 60.0 {
+            // a touchpad swipe sends many small turns: one page per swipe
+            if !turned.is_some_and(|t| t.elapsed().as_secs_f32() < 0.35) {
+                let p = (self.m.qtpage as i32 - acc.signum() as i32).clamp(0, pages as i32 - 1) as usize;
+                if p != self.m.qtpage {
+                    self.m.qtpage = p;
+                    self.m.ctx = None;
+                    turned = Some(now);
+                    start_anim();
+                    self.paint_panel();
+                }
+            }
+            acc = 0.0;
+        }
+        self.m.qwheel = (acc, Some(now), turned);
     }
 
     /// A press on a Start tile may become a drag (it starts once the pointer moves a few pixels).
@@ -4814,6 +4933,23 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                 a.paint_panel();
                 return;
             }
+            if a.m.qdrag.is_some() {
+                let s = a.panel.as_ref().and_then(|p| a.bars.get(p.bar)).map(|b| b.mon.scale()).unwrap_or(1.0);
+                let Some(d) = a.m.qdrag.as_mut() else { return };
+                d.x = x;
+                d.y = y;
+                if !d.moved && ((x - d.x0).powi(2) + (y - d.y0).powi(2)).sqrt() > 6.0 * s {
+                    d.moved = true;
+                    a.m.pressed = None;
+                    a.m.ctx = None;
+                }
+                if a.m.qdrag.as_ref().is_some_and(|d| d.moved) {
+                    a.qdrag_tick();
+                    start_anim();
+                    a.paint_panel();
+                    return;
+                }
+            }
             if a.m.sdrag.is_some() {
                 let s = a.panel.as_ref().and_then(|p| a.bars.get(p.bar)).map(|b| b.mon.scale()).unwrap_or(1.0);
                 let Some(d) = a.m.sdrag.as_mut() else { return };
@@ -4884,6 +5020,10 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             if dragged.is_some() && a.kind() == Some(PanelKind::Settings) {
                 a.m.cfg.save();
             }
+            // a carried Quick Settings tile whose capture was taken away: it lands where it would have
+            if let Some(d) = a.m.qdrag.take().filter(|d| d.moved) {
+                a.drop_qdrag(d);
+            }
             // a carried tile whose capture was taken away: the order so far is kept, nothing else happens
             if a.m.sdrag.take().is_some_and(|d| d.moved) {
                 a.m.cfg.save();
@@ -4945,6 +5085,7 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                 // the action runs when the button comes up over the same thing (press effect meanwhile)
                 Some(hit) => {
                     a.start_carry(hit, x, y);
+                    a.start_qdrag(hit, x, y);
                     a.m.pressed = Some(hit);
                     unsafe {
                         SetCapture(h);
@@ -4967,6 +5108,15 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                     let _ = ReleaseCapture();
                 }
                 return;
+            }
+            if let Some(d) = a.m.qdrag.take() {
+                if d.moved {
+                    unsafe {
+                        let _ = ReleaseCapture();
+                    }
+                    a.drop_qdrag(d);
+                    return;
+                }
             }
             if let Some(d) = a.m.sdrag.take() {
                 if d.moved {
@@ -5023,6 +5173,17 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             let s = a.panel.as_ref().and_then(|p| a.bars.get(p.bar)).map(|b| b.mon.scale()).unwrap_or(1.0);
             a.m.set_scroll -= delta / 120.0 * 60.0 * s;
             a.paint_panel();
+        })
+        .is_some(),
+        WM_MOUSEWHEEL if with_app(|a| a.kind() == Some(PanelKind::Quick) && a.m.qpage == QPage::None).unwrap_or(false) => with_app(|a| {
+            // the wheel's place comes in screen pixels
+            let delta = ((wp.0 >> 16) & 0xFFFF) as i16 as f32;
+            let mut pt = POINT { x: (lp.0 & 0xFFFF) as i16 as i32, y: ((lp.0 >> 16) & 0xFFFF) as i16 as i32 };
+            unsafe {
+                let _ = ScreenToClient(h, &mut pt);
+            }
+            let (ox, oy) = a.panel.as_ref().map(|p| (p.rect.x, p.rect.y)).unwrap_or((0.0, 0.0));
+            a.quick_wheel(delta, pt.x as f32 + ox, pt.y as f32 + oy);
         })
         .is_some(),
         WM_MOUSEWHEEL if with_app(|a| a.kind() == Some(PanelKind::Quick) && a.m.qpage != QPage::None).unwrap_or(false) => with_app(|a| {
@@ -5498,6 +5659,8 @@ enum Step {
     Key(VIRTUAL_KEY),
     Char(char),
     Wheel(i32),
+    /// a wheel turn over a thing (the wheel's place in screen pixels, like Windows sends it)
+    WheelAt(fn(&Hit) -> bool, i32),
     Click(fn(&Hit) -> bool),
     RClick(fn(&Hit) -> bool),
     Move(fn(&Hit) -> bool),
@@ -5598,6 +5761,28 @@ fn selftest_steps() -> Vec<Step> {
         Check("sound page"),
         Click(|h| matches!(h, Hit::QBack)),
         Check("quick tiles again"),
+        // the tile pages (Sajjad 2026-11-28): the wheel and the dots turn them; a dragged tile takes a new place,
+        // also on the other page (only presses and drags: no tile is switched)
+        WheelAt(|h| matches!(h, Hit::QTile(0)), -120),
+        Check("quick tiles page 2"),
+        WheelAt(|h| matches!(h, Hit::QTile(_)), 120),
+        Check("quick tiles page 1"),
+        Click(|h| matches!(h, Hit::QDot(1))),
+        Check("quick dot page 2"),
+        Click(|h| matches!(h, Hit::QDot(0))),
+        Press(|h| matches!(h, Hit::QTile(0))),
+        DragTo(|h| matches!(h, Hit::QTile(2)), 0),
+        DragTo(|h| matches!(h, Hit::QTile(2)), 5),
+        Release,
+        Check("quick tile dragged"),
+        Press(|h| matches!(h, Hit::QTile(1))),
+        DragTo(|h| matches!(h, Hit::QDot(1)), 0),
+        DragTo(|h| matches!(h, Hit::QDot(1)), 5),
+        DragTo(|h| matches!(h, Hit::QDot(1)), 0),
+        Check("quick carried to page 2"),
+        DragTo(|h| matches!(h, Hit::QDot(1)), 0),
+        Release,
+        Check("quick tile on page 2"),
         Key(VK_ESCAPE),
         Open(PanelKind::BarMenu(BarMenu::Lang)),
         Check("language list"),
@@ -5760,7 +5945,7 @@ impl App {
             Step::Check(name) => {
                 let p = self.panel.as_ref();
                 format!(
-                    "check {name}: page {:?}, view {:?}, sel {}, scope {}, query {:?}, hits {}, menu {}, letters {}, scroll {:.0}/{:.0}, rect {:?}, renaming {:?}, folders {:?}, qpage {:?}, best acts {}, pins {:?}",
+                    "check {name}: page {:?}, view {:?}, sel {}, scope {}, query {:?}, hits {}, menu {}, letters {}, scroll {:.0}/{:.0}, rect {:?}, renaming {:?}, folders {:?}, qpage {:?}, best acts {}, pins {:?}, tile page {} of {}, carried {:?}, tiles {:?}",
                     p.map(|p| p.kind),
                     self.m.start_view,
                     self.m.sel,
@@ -5776,7 +5961,11 @@ impl App {
                     self.m.cfg.start_folders,
                     self.m.qpage,
                     p.map(|p| p.hits.iter().filter(|(_, h)| matches!(h, Hit::BestAct(_))).count()).unwrap_or(0),
-                    start_pins(&self.m).iter().map(|x| x.0.clone()).collect::<Vec<_>>()
+                    start_pins(&self.m).iter().map(|x| x.0.clone()).collect::<Vec<_>>(),
+                    self.m.qtpage + 1,
+                    self.m.qgrid.pages,
+                    self.m.qdrag.as_ref().map(|d| (d.name.clone(), d.to)),
+                    quick_tiles(&self.m).iter().map(|t| t.name).collect::<Vec<_>>()
                 )
             }
             _ => {
@@ -5797,6 +5986,17 @@ impl App {
                         post(h, WM_MOUSEWHEEL, (d as i16 as u16 as usize) << 16, 0);
                         format!("wheel {d}")
                     }
+                    Step::WheelAt(f, d) => match at(&hits, rect, f) {
+                        Some((x, y)) => {
+                            let mut pt = POINT { x, y };
+                            unsafe {
+                                let _ = ClientToScreen(h, &mut pt);
+                            }
+                            post(h, WM_MOUSEWHEEL, (d as i16 as u16 as usize) << 16, lp(pt.x, pt.y));
+                            format!("wheel {d} at {x},{y}")
+                        }
+                        None => "wheel: nothing to point at".into(),
+                    },
                     Step::Press(f) => match at(&hits, rect, f) {
                         Some((x, y)) => {
                             post(h, WM_MOUSEMOVE, 0, lp(x, y));
