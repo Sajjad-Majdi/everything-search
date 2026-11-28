@@ -3869,7 +3869,9 @@ fn draw_tray(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, ancho
         let key = format!("trayicon:{}:{}:{}", ic.owner, ic.uid, ic.rev);
         let k = format!("{}|{key}", isz as u32);
         if !icons.0.contains_key(&k) {
-            let b = icons::hicon_to_image(windows::Win32::UI::WindowsAndMessaging::HICON(ic.icon as *mut _), isz as u32).and_then(|img| cv.make_bitmap(img.w, img.h, &img.px));
+            // a light bar: tray apps still send white icons for Windows' dark taskbar; those turn dark
+            let light = !m.dark();
+            let b = icons::hicon_to_image(windows::Win32::UI::WindowsAndMessaging::HICON(ic.icon as *mut _), isz as u32).map(|img| if light { img.for_light_bar() } else { img }).and_then(|img| cv.make_bitmap(img.w, img.h, &img.px));
             icons.0.insert(k.clone(), b);
         }
         if let Some(Some(b)) = icons.0.get(&k) {

@@ -19,6 +19,40 @@ impl Image {
     pub fn opaque_pixels(&self) -> usize {
         self.px.chunks_exact(4).filter(|p| p[3] > 0).count()
     }
+
+    /// A plain light glyph (white or almost white, no colour): the picture Windows and apps hand out for a dark
+    /// taskbar (packaged apps' unplated logos, tray icons). On a light bar it would be white on white.
+    pub fn is_light_glyph(&self) -> bool {
+        let (mut n, mut light) = (0usize, 0usize);
+        for p in self.px.chunks_exact(4) {
+            if p[3] < 48 {
+                continue;
+            }
+            n += 1;
+            let (b, g, r) = (p[0] as i32, p[1] as i32, p[2] as i32);
+            if r.max(g).max(b) - r.min(g).min(b) < 36 && r.min(g).min(b) > 175 {
+                light += 1;
+            }
+        }
+        n >= 8 && light * 100 >= n * 90
+    }
+
+    /// The same shape in one colour (0xRRGGBB); alpha stays.
+    pub fn tint(&mut self, rgb: u32) {
+        for p in self.px.chunks_exact_mut(4) {
+            p[0] = rgb as u8;
+            p[1] = (rgb >> 8) as u8;
+            p[2] = (rgb >> 16) as u8;
+        }
+    }
+
+    /// For a light bar: a plain light glyph turns dark; anything with colour stays as it is.
+    pub fn for_light_bar(mut self) -> Image {
+        if self.is_light_glyph() {
+            self.tint(0x1F2730);
+        }
+        self
+    }
 }
 
 /// The icon a window shows: WM_GETICON (answered within 100 ms or skipped), then the class icon, then the exe's.
@@ -191,4 +225,33 @@ pub fn save_png(img: &Image, path: &str) -> Res<()> {
         enc.Commit().map_err(|e| e.message())?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod glyph_tests {
+    use super::Image;
+    fn img(px: &[[u8; 4]]) -> Image {
+        let mut v = vec![];
+        for _ in 0..4 {
+            for p in px {
+                v.extend_from_slice(p);
+            }
+        }
+        Image { w: 4, h: px.len() as u32, px: v }
+    }
+    #[test]
+    fn light_glyphs_turn_dark_and_colour_stays() {
+        let white = img(&[[255, 255, 255, 255], [240, 240, 240, 200], [0, 0, 0, 0], [250, 250, 250, 255]]);
+        assert!(white.is_light_glyph());
+        let d = white.for_light_bar();
+        assert_eq!(&d.px[0..4], &[0x30, 0x27, 0x1F, 255]);
+        assert_eq!(d.px[7], 200);
+        // a coloured logo (blue) and a dark glyph stay
+        let blue = img(&[[255, 120, 20, 255], [255, 255, 255, 255], [250, 110, 30, 255]]);
+        assert!(!blue.is_light_glyph());
+        let dark = img(&[[30, 30, 30, 255], [40, 40, 40, 255]]);
+        assert!(!dark.is_light_glyph());
+        // almost nothing drawn: left alone
+        assert!(!img(&[[255, 255, 255, 255]]).is_light_glyph());
+    }
 }

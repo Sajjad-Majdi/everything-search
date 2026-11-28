@@ -420,6 +420,8 @@ fn cmd_icon(a: &Args) {
         fail("--hwnd, --app or --file is needed")
     };
     let Some(img) = img else { fail("no icon") };
+    // --light: as a light bar draws it (a plain white glyph turns dark)
+    let img = if a.flag("--light") { img.for_light_bar() } else { img };
     match icons::save_png(&img, &out) {
         Ok(()) => print(&json!({"out": out, "w": img.w, "h": img.h, "opaque_pixels": img.opaque_pixels()})),
         Err(e) => fail(e),

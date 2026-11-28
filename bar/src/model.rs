@@ -1214,6 +1214,9 @@ impl Model {
             } else {
                 None
             };
+            // a light bar: the white glyphs Windows hands out for a dark taskbar turn dark (Sajjad 2026-11-28:
+            // the ChatGPT icon was white on the light Start page)
+            let img = if !self.dark() && (key.starts_with("app:") || key.starts_with("hwnd:") || key.starts_with("exe:")) { img.map(|i| i.for_light_bar()) } else { img };
             self.icons.insert(k.clone(), img);
         }
         self.icons.get(&k).and_then(|x| x.as_ref())
