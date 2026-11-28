@@ -168,6 +168,11 @@ pub struct Canvas<'a> {
     formats: RefCell<HashMap<FmtKey, IDWriteTextFormat>>,
 }
 
+/// Round dots along a line (the dotted outlines).
+fn dots_style() -> D2D1_STROKE_STYLE_PROPERTIES1 {
+    D2D1_STROKE_STYLE_PROPERTIES1 { startCap: D2D1_CAP_STYLE_ROUND, endCap: D2D1_CAP_STYLE_ROUND, dashCap: D2D1_CAP_STYLE_ROUND, lineJoin: D2D1_LINE_JOIN_ROUND, miterLimit: 10.0, dashStyle: D2D1_DASH_STYLE_DOT, dashOffset: 0.0, transformType: D2D1_STROKE_TRANSFORM_TYPE_NORMAL }
+}
+
 pub fn is_rtl_text(s: &str) -> bool {
     s.chars().find(|c| c.is_alphabetic()).is_some_and(|c| ('\u{0590}'..='\u{08FF}').contains(&c) || ('\u{FB1D}'..='\u{FEFF}').contains(&c))
 }
@@ -239,6 +244,46 @@ impl<'a> Canvas<'a> {
         let r = r.inset(w / 2.0, w / 2.0);
         let rad = (rad - w / 2.0).max(0.0).min(r.h / 2.0).min(r.w / 2.0);
         unsafe { self.dc.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r.d2(), radiusX: rad, radiusY: rad }, self.b(c), w, None) };
+    }
+
+    /// A dotted rounded outline (round dots `w` wide, two widths apart): a place where something is, but hidden.
+    pub fn stroke_round_dots(&self, r: R, rad: f32, c: C, w: f32) {
+        if c.3 <= 0.0 || r.w <= 0.0 || r.h <= 0.0 {
+            return;
+        }
+        let r = r.inset(w / 2.0, w / 2.0);
+        let rad = (rad - w / 2.0).max(0.0).min(r.h / 2.0).min(r.w / 2.0);
+        unsafe {
+            let Ok(st) = self.dev.d2.CreateStrokeStyle(&dots_style(), None) else { return };
+            self.dc.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r.d2(), radiusX: rad, radiusY: rad }, self.b(c), w, &st);
+        }
+    }
+
+    /// An eye `w` wide: open (a filled pupil) or dotted (a hollow pupil, the outline in dots: hidden until
+    /// pointed at).
+    pub fn eye(&self, cx: f32, cy: f32, w: f32, c: C, sw: f32, dotted: bool) {
+        unsafe {
+            let Ok(path) = self.dev.d2.CreatePathGeometry() else { return };
+            let Ok(sink) = path.Open() else { return };
+            let (hw, hh) = (w / 2.0, w * 0.36);
+            sink.BeginFigure(Vector2 { X: cx - hw, Y: cy }, D2D1_FIGURE_BEGIN_HOLLOW);
+            sink.AddQuadraticBezier(&D2D1_QUADRATIC_BEZIER_SEGMENT { point1: Vector2 { X: cx, Y: cy - hh * 2.0 }, point2: Vector2 { X: cx + hw, Y: cy } });
+            sink.AddQuadraticBezier(&D2D1_QUADRATIC_BEZIER_SEGMENT { point1: Vector2 { X: cx, Y: cy + hh * 2.0 }, point2: Vector2 { X: cx - hw, Y: cy } });
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            let _ = sink.Close();
+            if dotted {
+                // round dots a little apart, so the almond still reads as an eye
+                let mut st = dots_style();
+                st.dashStyle = D2D1_DASH_STYLE_CUSTOM;
+                if let Ok(st) = self.dev.d2.CreateStrokeStyle(&st, Some(&[0.0, 2.1])) {
+                    self.dc.DrawGeometry(&path, self.b(c), sw * 1.15, &st);
+                }
+                self.circle(cx, cy, w * 0.15, c, true, 0.0);
+            } else {
+                self.dc.DrawGeometry(&path, self.b(c), sw, None);
+                self.circle(cx, cy, w * 0.17, c, true, 0.0);
+            }
+        }
     }
 
     /// Vertical gradient brush fill of a rounded rect (top colour -> bottom colour, ending at `stop` of the height).

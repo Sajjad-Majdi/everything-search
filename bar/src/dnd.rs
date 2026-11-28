@@ -142,6 +142,17 @@ impl App {
 
     /// Show (or take away) the drop mark. Returns whether the point takes a drop.
     fn dnd_over(&mut self, h: HWND, sx: i32, sy: i32, carried: Option<&str>) -> bool {
+        // a drag at the apps island's handle brings the island out; the drag (or the pointer in it) keeps it out
+        if let Some((bar, ox, oy)) = self.bar_of(h) {
+            let mut p = POINT { x: sx, y: sy };
+            unsafe {
+                let _ = ScreenToClient(h, &mut p);
+            }
+            let s = self.bars[bar].mon.scale();
+            if self.bars[bar].lay.isl(APPS).inset(-4.0 * s, -14.0 * s).has(p.x as f32 + ox, p.y as f32 + oy) {
+                self.reveal(bar, APPS);
+            }
+        }
         let place = self.dnd_place(h, sx, sy, carried);
         let mark = place.as_ref().map(|p| p.2);
         if self.m.dock_drop != mark {
