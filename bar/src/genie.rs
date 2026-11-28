@@ -18,6 +18,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 pub const STRIPS: usize = 140;
 pub const MIN_S: f32 = 0.34;
 pub const OUT_S: f32 = 0.30;
+/// after a restore, how long the last picture covers Windows' own restore
+pub const HOLD_S: f32 = 0.35;
 
 /// One strip on the screen: source rows v0..v1 (0..1 of the window's height) and where they are drawn.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -87,8 +89,9 @@ struct Run {
     out: bool,
     thumbs: Vec<isize>,
     size: (f32, f32),
-    /// frames shown after the end (the restored window appears under the last picture first)
-    tail: u8,
+    /// a restore: when the window was told to come back (its last picture stays on top until Windows' own
+    /// restore has run under it)
+    restored: Option<std::time::Instant>,
 }
 
 enum Cmd {
@@ -263,7 +266,7 @@ impl Worker {
         }
         // DWM's picture may be a little bigger than the placement (the invisible resize borders): keep it centred
         let from = R::new(from.cx() - size.0 / 2.0, from.cy() - size.1 / 2.0, size.0, size.1);
-        self.run = Some(Run { src, from, to: icon, t0: std::time::Instant::now(), dur: if out { OUT_S } else { MIN_S }, out, thumbs, size, tail: 0 });
+        self.run = Some(Run { src, from, to: icon, t0: std::time::Instant::now(), dur: if out { OUT_S } else { MIN_S }, out, thumbs, size, restored: None });
         self.frames = 0;
         self.spent = 0.0;
         self.busy.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -278,8 +281,8 @@ impl Worker {
         let Some(r) = self.run.as_mut() else { return };
         let k = r.t0.elapsed().as_secs_f32() / r.dur;
         if k >= 1.0 {
-            if r.out && r.tail == 0 {
-                // the window comes back right under the last picture, which goes a few frames later; Windows is
+            if r.out && r.restored.is_none() {
+                // the window comes back right under the last picture, which stays until it is fully back; Windows is
                 // told it comes from its own place (no second flight out of the icon)
                 let h = HWND(r.src as *mut _);
                 if let Some(n) = normal_rect(r.src) {
@@ -289,9 +292,11 @@ impl Worker {
                     let _ = ShowWindowAsync(h, SW_RESTORE);
                     SwitchToThisWindow(h, true);
                 }
+                r.restored = Some(std::time::Instant::now());
             }
-            r.tail += 1;
-            if !r.out || r.tail > 3 {
+            // Windows hides the window for a moment and plays its own short restore under the picture (Sajjad
+            // 2026-11-29: the window blinked out and in again after the genie): the picture stays 0.35 s longer
+            if !r.out || r.restored.is_some_and(|t| t.elapsed().as_secs_f32() > HOLD_S) {
                 self.stop();
                 return;
             }
