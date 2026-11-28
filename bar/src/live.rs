@@ -285,20 +285,6 @@ fn start_anim() {
 }
 
 /// A DWM live thumbnail of `src` drawn into `dst` at `r` (window coordinates), keeping its shape.
-/// A window started to minimize (Windows tells every window; only top-level windows on our bar pour).
-unsafe extern "system" fn genie_event(_hk: windows::Win32::UI::Accessibility::HWINEVENTHOOK, _ev: u32, h: HWND, id_obj: i32, id_child: i32, _th: u32, _t: u32) {
-    if h.is_invalid() || id_obj != OBJID_WINDOW.0 || id_child != CHILDID_SELF as i32 {
-        return;
-    }
-    let hw = h.0 as isize;
-    let _ = with_app(|a| a.genie_minimize(hw));
-}
-
-/// A button rectangle Windows was told about ([left, top, right, bottom], screen pixels).
-fn icon_r(r: [i16; 4]) -> R {
-    R::new(r[0] as f32, r[1] as f32, (r[2] - r[0]) as f32, (r[3] - r[1]) as f32)
-}
-
 fn thumbnail(dst: HWND, src: HWND, r: R) -> Option<isize> {
     use windows::Win32::Graphics::Dwm::*;
     unsafe {
@@ -524,10 +510,6 @@ struct App {
     tip_wait: Option<(usize, Hit)>,
     /// the settings sliders moved: repaint everything on the next motion frame
     look_dirty: bool,
-    /// windows pouring into their icon and back out
-    genie: crate::genie::Genie,
-    /// this bar replaces the real taskbar (not a test copy)
-    real: bool,
     /// when time.ir last failed (no new try for 10 minutes)
     cal_fail: Option<std::time::Instant>,
     /// the self-test's own maximized window (test copies on a hidden desktop only)
@@ -2118,34 +2100,9 @@ impl App {
             let pos = d.windows.iter().position(|w| *w == fg).map(|p| if page_was_open { p } else { (p + 1) % d.windows.len() }).unwrap_or(0);
             let h = HWND(d.windows[pos] as *mut _);
             if IsIconic(h).as_bool() {
-                // it pours out of its icon first, and is restored when it is out
-                if let Some(icon) = winlist::min_rect_of(d.windows[pos]).filter(|_| !self.genie.busy()) {
-                    if self.genie.start(d.windows[pos], icon_r(icon), true) {
-                        start_anim();
-                        return;
-                    }
-                }
                 let _ = ShowWindowAsync(h, SW_RESTORE);
             }
             SwitchToThisWindow(h, true);
-        }
-    }
-
-    /// A window began to minimize: it pours into its icon on our bar (when it has one).
-    fn genie_minimize(&mut self, hwnd: isize) {
-        if !self.genie.on {
-            return;
-        }
-        if let Some(icon) = winlist::min_rect_of(hwnd) {
-            let ok = self.genie.start(hwnd, icon_r(icon), false);
-            if ok {
-                start_anim();
-            }
-            // the first few in the log (does DWM give a picture of every kind of app?)
-            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            if N.fetch_add(1, Ordering::SeqCst) < 12 {
-                taskbar::log(&format!("genie minimize {hwnd:#x} into {icon:?}: {}", if ok { "pours" } else { "no picture" }));
-            }
         }
     }
 
@@ -3877,11 +3834,6 @@ impl App {
             14 => {
                 c.magnify = !c.magnify;
                 rebuild = true;
-            }
-            34 => {
-                c.genie = !c.genie;
-                let on = c.genie;
-                self.genie.enable(on);
             }
             7 => {
                 let on = !rtbcore::aiwall::enabled();
@@ -6204,7 +6156,7 @@ pub fn run(target: Option<taskbar::Target>, quit_after: Option<u64>, win_key: bo
         let slot = q_slot.clone();
         std::thread::spawn(move || q_worker(q_rx, slot));
     }
-    let app = App { dev, meas, m, bars: vec![], panel: None, acts: acts.clone(), status_slot: status_slot.clone(), apps_slot: apps_slot.clone(), recent_slot, files_tx, files_slot, ai_slot: Arc::new(Mutex::new(None)), device_lost: false, apps_at: Some(std::time::Instant::now()), setting_due: false, high_surrogate: None, icon_slot: Arc::new(Mutex::new(vec![])), selftest_i: 0, menu_at: R::default(), lang_target: 0, q_tx, q_slot, q_age: 0, closing: None, drag_pin: None, tip_wait: None, look_dirty: false, genie: crate::genie::Genie::new(), real: target.as_ref().is_some_and(|t| t.is_real()), cal_fail: None, test_win: 0, meter: meter::Meter::new(), last_minute: String::new(), no_layout_fix: false, tray_on: target.is_some() };
+    let app = App { dev, meas, m, bars: vec![], panel: None, acts: acts.clone(), status_slot: status_slot.clone(), apps_slot: apps_slot.clone(), recent_slot, files_tx, files_slot, ai_slot: Arc::new(Mutex::new(None)), device_lost: false, apps_at: Some(std::time::Instant::now()), setting_due: false, high_surrogate: None, icon_slot: Arc::new(Mutex::new(vec![])), selftest_i: 0, menu_at: R::default(), lang_target: 0, q_tx, q_slot, q_age: 0, closing: None, drag_pin: None, tip_wait: None, look_dirty: false, cal_fail: None, test_win: 0, meter: meter::Meter::new(), last_minute: String::new(), no_layout_fix: false, tray_on: target.is_some() };
     APP.with(|a| *a.borrow_mut() = Some(app));
     with_app(|a| {
         a.build_bars();
@@ -6280,19 +6232,6 @@ pub fn run(target: Option<taskbar::Target>, quit_after: Option<u64>, win_key: bo
     });
     // windows: event hooks on this thread
     let _ = winlist::start(move |_c| post(WM_WINS));
-    // the genie: a window that starts to minimize pours into its icon (Windows' own animation is off meanwhile,
-    // only on the real bar; a crash before is repaired first)
-    let genie_hook = unsafe {
-        use windows::Win32::UI::Accessibility::SetWinEventHook;
-        SetWinEventHook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZESTART, None, Some(genie_event), 0, 0, WINEVENT_OUTOFCONTEXT)
-    };
-    with_app(|a| {
-        if a.real {
-            crate::genie::repair_after_crash();
-        }
-        let on = a.m.cfg.genie;
-        a.genie.enable(on);
-    });
     // Windows' virtual desktops: told at once when one is added, closed, renamed or switched
     rtbcore::vdesk::watch(move || post(WM_VDESK));
     with_app(|a| {
@@ -6356,11 +6295,7 @@ pub fn run(target: Option<taskbar::Target>, quit_after: Option<u64>, win_key: bo
 
     winlist::stop();
     tray::stop();
-    unsafe {
-        let _ = windows::Win32::UI::Accessibility::UnhookWinEvent(genie_hook);
-    }
     with_app(|a| {
-        a.genie.stop();
         a.close_panel();
         a.destroy_bars();
     });
@@ -6882,7 +6817,6 @@ impl App {
                 }
             }
             Step::MinWin => {
-                let mut genie = String::new();
                 // our own window is not on the bar (our own events are skipped): give it a button for this test
                 let r = self.bars.first().and_then(|b| b.lay.rest_hit(Hit::Start).map(|r| (b.origin, r)));
                 if let (Some(((ox, oy), r)), true) = (r, self.test_win != 0) {
@@ -6890,27 +6824,11 @@ impl App {
                     winlist::set_min_rects(-1, vec![(self.test_win, [x as i16, y as i16, (x + r.w) as i16, (y + r.h) as i16])]);
                     unsafe {
                         let _ = ShowWindow(HWND(self.test_win as *mut _), SW_MINIMIZE);
-                    }
-                    // the genie: into the button (as the minimize event would start it), then back out of it
-                    let icon = R::new(x, y, r.w, r.h);
-                    let into = self.genie.on && self.genie.start(self.test_win, icon, false);
-                    // it runs on its own thread: wait for it to end (at most a second)
-                    let t0 = std::time::Instant::now();
-                    while self.genie.busy() && t0.elapsed().as_secs_f32() < 1.0 {
-                        std::thread::sleep(std::time::Duration::from_millis(10));
-                    }
-                    let frames_in = if self.genie.busy() { "did not end" } else { "ended" };
-                    let per = self.genie.last_ms.lock().map(|g| *g).unwrap_or(0.0);
-                    self.genie.stop();
-                    let out = self.genie.on && self.genie.start(self.test_win, icon, true);
-                    self.genie.stop();
-                    genie = format!("; genie into the button {into} ({frames_in}, {per:.2} ms a frame on its own thread), out {out}");
-                    unsafe {
                         let _ = ShowWindow(HWND(self.test_win as *mut _), SW_RESTORE);
                     }
                     winlist::set_min_rects(-1, vec![]);
                 }
-                format!("test window minimized and back; Windows asked for a button {} time(s), {} for ours, last {}{genie}", winlist::min_rect_asks().0, winlist::min_rect_asks().1, winlist::min_rect_last())
+                format!("test window minimized and back; Windows asked for a button {} time(s), {} for ours, last {}", winlist::min_rect_asks().0, winlist::min_rect_asks().1, winlist::min_rect_last())
             }
             Step::MaxWin(on) => {
                 self.selftest_window(on);
