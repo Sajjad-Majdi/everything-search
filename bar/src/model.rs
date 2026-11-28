@@ -765,6 +765,8 @@ pub struct Model {
     pub qpage: QPage,
     /// when the page last changed (the new page fades in)
     pub qpage_t0: Option<std::time::Instant>,
+    /// the page shown before it: it slides out while the new one slides in
+    pub qpage_prev: QPage,
     pub qdata: QData,
     pub qopen: Option<String>,
     pub qbusy: Option<String>,
@@ -867,6 +869,7 @@ impl Model {
             layouts: vec![],
             qpage: QPage::None,
             qpage_t0: None,
+            qpage_prev: QPage::None,
             qdata: QData::default(),
             qopen: None,
             qbusy: None,

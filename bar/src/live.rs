@@ -695,6 +695,7 @@ impl App {
             // this island only: the window may be wider than it, and every other island has its own window
             cv.clip(pill);
             self.m.page_on = match self.panel.as_ref().filter(|p| p.bar == i).map(|p| p.kind) {
+                Some(PanelKind::Start) if self.m.start_view == StartView::Search => Some(Hit::Search),
                 Some(PanelKind::Start) => Some(Hit::Start),
                 Some(PanelKind::Launcher) => Some(Hit::Search),
                 _ => None,
@@ -1310,6 +1311,22 @@ impl App {
         self.mark_page_buttons();
     }
 
+    /// Search is the Start page's own search (Sajjad 2026-11-28: no second search window): the Search button and
+    /// Win+S open Start in its search view, and close it when that view is already open.
+    fn toggle_search(&mut self, bar: usize) {
+        let here = self.panel.as_ref().is_some_and(|p| p.kind == PanelKind::Start && p.bar == bar);
+        if here && self.m.start_view == StartView::Search {
+            self.close_panel();
+            return;
+        }
+        if !here {
+            self.open_panel(PanelKind::Start, bar);
+        }
+        self.start_view(StartView::Search);
+        self.paint_panel();
+        self.mark_page_buttons();
+    }
+
     /// Start and Search show whether their page is open (the mark fades).
     fn mark_page_buttons(&mut self) {
         for i in 0..self.bars.len() {
@@ -1359,10 +1376,6 @@ impl App {
             let ko = (t0.elapsed().as_secs_f32() / CLOSE_S).min(1.0);
             ease = (1.0 - ko).powi(2);
             glass_op = ease;
-        } else if let (PanelKind::Quick, Some(t0)) = (p.kind, self.m.qpage_t0) {
-            // a Quick Settings page that just changed fades in
-            let kq = (t0.elapsed().as_secs_f32() / 0.14).min(1.0);
-            ease = ease.min(0.3 + 0.7 * (1.0 - (1.0 - kq).powi(3)));
         }
         // the selection plate glides 90 ms to a new item
         self.m.plate = match p.glide {
@@ -1584,6 +1597,8 @@ impl App {
         if self.device_lost {
             self.rebuild_device();
         }
+        // a window of an admin app that hid or closed sends us nothing: look again every second (cheap)
+        winlist::resync();
         if self.kind() == Some(PanelKind::Quick) && matches!(self.m.qpage, QPage::Wifi | QPage::Sound | QPage::A11y) && self.m.qbusy.is_none() {
             self.q_age += 1;
             let every = if self.m.qpage == QPage::Wifi { 8 } else { 3 };
@@ -2148,6 +2163,10 @@ impl App {
         }
         start_anim();
         self.paint_panel();
+        // the open-page mark moves between Start and Search
+        if (v == StartView::Search) != (old == StartView::Search) {
+            self.mark_page_buttons();
+        }
     }
 
     /// Typing goes to a search: the search page, or the Start page's search view.
@@ -2743,7 +2762,13 @@ impl App {
                     self.open_qpage(QPage::Background);
                     return;
                 }
-                m_reset_qpage(&mut self.m);
+                // the page slides out as it was (its data stays until the next page opens)
+                self.m.qpage_prev = self.m.qpage;
+                self.m.qpage = QPage::None;
+                self.m.qopen = None;
+                if matches!(self.m.edit, Some((EditField::WifiPass | EditField::WifiSsid, _))) {
+                    self.m.edit = None;
+                }
                 self.m.qpage_t0 = Some(std::time::Instant::now());
                 start_anim();
             }
@@ -3104,7 +3129,9 @@ impl App {
 
     /// Open a Quick Settings page in the panel's place and read its data.
     fn open_qpage(&mut self, p: QPage) {
+        let from = self.m.qpage;
         m_reset_qpage(&mut self.m);
+        self.m.qpage_prev = from;
         self.m.qpage = p;
         self.m.qpage_t0 = Some(std::time::Instant::now());
         start_anim();
@@ -3336,7 +3363,7 @@ impl App {
         }
         // a page: opening (rise and fade), the Start page's views sliding, the plate gliding, the list scrolling
         let Some(p) = self.panel.as_ref() else { return moving };
-        let opening = p.born.elapsed().as_secs_f32() < 0.2 || (p.kind == PanelKind::Quick && self.m.qpage_t0.is_some_and(|t| t.elapsed().as_secs_f32() < 0.16));
+        let opening = p.born.elapsed().as_secs_f32() < 0.2 || (p.kind == PanelKind::Quick && self.m.qpage_t0.is_some_and(|t| t.elapsed().as_secs_f32() < crate::ui::QPAGE_S + 0.02));
         let gliding = p.glide.is_some();
         let sliding = p.kind == PanelKind::Start && self.m.view_t0.is_some_and(|t| t.elapsed().as_secs_f32() < 0.26);
         let d = self.m.all_target - self.m.all_scroll;
@@ -4176,13 +4203,7 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                         a.open_panel(PanelKind::Start, i);
                     }
                 }
-                Hit::Search => {
-                    if open == Some((PanelKind::Launcher, i)) {
-                        a.close_panel();
-                    } else {
-                        a.open_panel(PanelKind::Launcher, i);
-                    }
-                }
+                Hit::Search => a.toggle_search(i),
                 Hit::Dock(d) => {
                     let page_open = a.panel.as_ref().is_some_and(|p| !matches!(p.kind, PanelKind::Preview(_)));
                     a.close_panel();
@@ -4635,7 +4656,11 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             let bar = a.bars.iter().position(|b| Some(b.mon.handle) == mon).unwrap_or(0);
             if wp.0 == 100 || wp.0 == 101 {
                 // Win+S: our search; Win+A: our Quick Settings (toggles like Windows)
-                let kind = if wp.0 == 100 { PanelKind::Launcher } else { PanelKind::Quick };
+                if wp.0 == 100 {
+                    a.toggle_search(bar);
+                    return;
+                }
+                let kind = PanelKind::Quick;
                 if a.kind() == Some(kind) {
                     a.close_panel();
                 } else {

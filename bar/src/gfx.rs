@@ -200,6 +200,20 @@ impl<'a> Canvas<'a> {
         unsafe { self.dc.SetTransform(&Matrix3x2::translation(dx, dy)) };
     }
 
+    /// Move what follows by (dx, dy) on top of the current offset; give the returned value to `set_transform` after.
+    pub fn push_shift(&self, dx: f32, dy: f32) -> Matrix3x2 {
+        let mut old = Matrix3x2::default();
+        unsafe {
+            self.dc.GetTransform(&mut old);
+            self.dc.SetTransform(&(Matrix3x2::translation(dx, dy) * old));
+        }
+        old
+    }
+
+    pub fn set_transform(&self, m: Matrix3x2) {
+        unsafe { self.dc.SetTransform(&m) };
+    }
+
     pub fn clear(&self, c: C) {
         unsafe { self.dc.Clear(Some(&c.d2())) };
     }
