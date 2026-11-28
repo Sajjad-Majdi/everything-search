@@ -130,6 +130,8 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
             "max" => maxed = n > 0.0,
             "foldk" => foldk = Some(n),
             "magnify" => m.cfg.magnify = n > 0.0,
+            "full" => m.cfg.full = n > 0.0,
+            "appsleft" => m.cfg.apps_left = n > 0.0,
             "langpop" => m.lang_pop = std::time::Instant::now().checked_sub(std::time::Duration::from_millis(600)),
             "net" => m.cfg.meter = n > 0.0,
             "cpu" => m.cfg.meter_cpu = n > 0.0,

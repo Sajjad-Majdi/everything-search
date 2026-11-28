@@ -257,6 +257,8 @@ pub struct BarLayout {
     /// the strip's size: a sliding island's window ends at the screen's left, right and bottom edges (the
     /// next monitor never shows it); (0, 0) = no limit
     pub bounds: (f32, f32),
+    /// one bar across the screen: the islands meet with square ends and no edge lines between them
+    pub flat: bool,
 }
 
 impl BarLayout {
@@ -273,13 +275,13 @@ impl BarLayout {
     /// Every island window: (its rectangle on the screen, its glass plate as drawn (None: a handle draws no
     /// glass), which island it is (None: an activity)).
     fn parts(&self, s: f32) -> Vec<(R, Option<(R, f32)>, Option<usize>)> {
-        let rad = RAD * s;
+        let rad = if self.flat { 0.0 } else { RAD * s };
         let fit = |r: R, rad: f32| (r, rad.min(r.w / 2.0).min(r.h / 2.0));
         let mut v = vec![];
         for (k, r) in [self.ws_isl, self.apps_isl, self.status_isl].into_iter().enumerate() {
             v.push((self.on_screen(r), if self.handle[k] { None } else { Some(fit(r, rad)) }, Some(k)));
         }
-        v.extend(self.acts.iter().map(|r| (self.on_screen(*r), Some(fit(*r, r.h / 2.0)), None)));
+        v.extend(self.acts.iter().map(|r| (self.on_screen(*r), Some((*r, (r.h / 2.0).min(r.w / 2.0))), None)));
         v.retain(|p| p.0.w > 0.0);
         v
     }
@@ -360,7 +362,9 @@ pub fn layout_bar(cv: &Canvas, m: &Model, dock: &[DockItem], w: f32, h: f32, s: 
     let seps = 4.0 * 7.0 * s;
     // whole pixels everywhere on the bar (sharp text and icons)
     let status_full = (pad * 2.0 + tray_w + meter_w + lang_w + cluster_w + clock_w + gear_w + seps).round();
-    let sy = if m.cfg.status_top { EDGE * s } else { y };
+    let full = m.cfg.full;
+    let status_top = m.cfg.status_top && !full;
+    let sy = if status_top { EDGE * s } else { y };
     let open = R::new(w - EDGE * s - status_full, sy, status_full, ih);
     // the status items, with the island out
     let mut x = open.x + pad;
@@ -408,7 +412,7 @@ pub fn layout_bar(cv: &Canvas, m: &Model, dock: &[DockItem], w: f32, h: f32, s: 
     // they are when out (so it never changes while an island slides)
     let acts: Vec<f32> = m.activities.iter().take(3).map(|a| (cv.measure(&activity_label(a), 12.0 * s, 600) + 44.0 * s).min(220.0 * s).round()).collect();
     let acts_w: f32 = acts.iter().map(|pw| pw + 8.0 * s).sum();
-    let right_limit = if m.cfg.status_top { w - EDGE * s } else { open.x - 8.0 * s } - acts_w;
+    let right_limit = if status_top { w - EDGE * s } else { open.x - 8.0 * s } - acts_w;
     let left_limit = if m.cfg.left < 2 { ws_open.r() } else { 0.0 };
 
     // ONE centre island (Sajjad): [Start][Search icon] | pinned apps | open apps, exactly centred;
@@ -420,7 +424,8 @@ pub fn layout_bar(cv: &Canvas, m: &Model, dock: &[DockItem], w: f32, h: f32, s: 
     let mut tile = TILE * s;
     loop {
         let aw = pad * 2.0 + lead * (tile / (TILE * s)) + n * tile + if has_div { 13.0 * s } else { 0.0 };
-        let ax0 = ((w - aw) / 2.0).round();
+        // centred on the screen, or at the left right after the left island (Sajjad 2026-11-29)
+        let ax0 = if m.cfg.apps_left { if left_limit > 0.0 { (left_limit + 8.0 * s).round() } else { (EDGE * s).round() } } else { ((w - aw) / 2.0).round() };
         let fits = ax0 >= left_limit + 8.0 * s && ax0 + aw <= right_limit;
         if fits || tile <= 30.0 * s {
             lay.apps_isl = R::new(ax0, y, aw, ih);
@@ -443,7 +448,9 @@ pub fn layout_bar(cv: &Canvas, m: &Model, dock: &[DockItem], w: f32, h: f32, s: 
             cx += tile;
         }
         let extra: f32 = scales.iter().map(|v| (v - 1.0) * tile).sum();
-        lay.apps_isl = R::new((lay.apps_isl.x - extra / 2.0).round(), y, (lay.apps_isl.w + extra).round(), ih);
+        // centred apps grow both ways; apps at the left grow to the right (never over the left island)
+        let grow_left = if m.cfg.apps_left { 0.0 } else { extra / 2.0 };
+        lay.apps_isl = R::new((lay.apps_isl.x - grow_left).round(), y, (lay.apps_isl.w + extra).round(), ih);
         lay.mag_on = extra > 0.0;
     }
     let ty = y + (ih - tile) / 2.0;
@@ -497,7 +504,7 @@ pub fn layout_bar(cv: &Canvas, m: &Model, dock: &[DockItem], w: f32, h: f32, s: 
     }
     // the status island; away, a new keyboard language shows in a small island for a moment: it grows from
     // the corner, stays, and goes back into the handle (Sajjad 2026-11-28)
-    let handle = if m.cfg.status_top { R::new(w - hw, 0.0, hw, sy + ih) } else { R::new(w - hw, sy, hw, h - sy) };
+    let handle = if status_top { R::new(w - hw, 0.0, hw, sy + ih) } else { R::new(w - hw, sy, hw, h - sy) };
     let pk = lang_pop_k(m);
     lay.status_isl = if lay.handle[STATUS] && pk > 0.0 {
         lay.handle[STATUS] = false;
@@ -526,8 +533,30 @@ pub fn layout_bar(cv: &Canvas, m: &Model, dock: &[DockItem], w: f32, h: f32, s: 
         lay.hits.push((R::new(si.x + 4.0 * s, si.y + 4.0 * s, (si.w - 8.0 * s).max(0.0), si.h - 8.0 * s), Hit::Lang));
     }
 
+    // one bar across the screen (Sajjad 2026-11-29, like Windows): each island out reaches to its neighbour and
+    // to the screen's edges, from its top line down to the bottom; the items stay where they are
+    if full {
+        lay.flat = true;
+        let top = y - EDGE * s;
+        let bh = h - top;
+        let b1 = if lay.ws_isl.w > 0.0 && !lay.handle[LEFT] { ws_open.r() } else { 0.0 };
+        let b2 = open.x;
+        if lay.ws_isl.w > 0.0 && !lay.handle[LEFT] {
+            lay.ws_isl = mv(R::new(0.0, top, b1, bh), LEFT);
+        }
+        if !lay.handle[APPS] {
+            let span = R::new(b1, top, b2 - b1, bh);
+            lay.apps_isl = mv(span, APPS);
+            // the band never grows: the magnifier's icons grow out of it upward
+            lay.apps_rest = lay.apps_isl;
+        }
+        if !lay.handle[STATUS] && !lay.lang_pop {
+            lay.status_isl = mv(R::new(b2, top, w - b2, bh), STATUS);
+        }
+    }
+
     // live activities: pills left of the status island where it is now (bar row)
-    let mut ax = if m.cfg.status_top { w - EDGE * s } else { lay.status_isl.x - 8.0 * s };
+    let mut ax = if status_top { w - EDGE * s } else { lay.status_isl.x - 8.0 * s };
     for (i, pw) in acts.iter().enumerate() {
         let r = R::new(ax - pw, y + 6.0 * s, *pw, ih - 12.0 * s);
         lay.acts.push(r);
@@ -596,6 +625,24 @@ pub fn draw_mag(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
             }
         }
     }
+}
+
+/// An island's glass; in the full bar a flat band: no corners, no shadow, no side edges (the islands meet
+/// there), only the light line along its top.
+#[allow(clippy::too_many_arguments)]
+fn bar_glass(cv: &Canvas, t: &Theme, lay: &BarLayout, r: R, rad: f32, s: f32, backdrop: Option<&ID2D1Image>, blur: bool) {
+    if !lay.flat {
+        glass(cv, t, r, rad, s, backdrop, false, blur);
+        return;
+    }
+    if let Some(img) = backdrop.filter(|_| blur) {
+        cv.clip(r);
+        cv.draw_image(img);
+        cv.unclip();
+    }
+    cv.fill(r, if blur { t.glass } else { t.solid });
+    cv.fill_round_vgrad(r, 0.0, t.sheen, t.sheen.a(0.0), 0.55);
+    cv.fill(R::new(r.x, r.y, r.w, 1.0_f32.max(s.floor())), t.edge_top);
 }
 
 /// Liquid glass: soft shadow, the (blurred) backdrop, a tint, a sheen on the upper half, a light top edge.
@@ -683,7 +730,7 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
     if lay.handle[LEFT] {
         handle_line(cv, t, lay, LEFT, s);
     } else if lay.ws_isl.w > 0.0 {
-        glass(cv, t, lay.ws_isl, rad, s, backdrop, false, blur);
+        bar_glass(cv, t, lay, lay.ws_isl, rad, s, backdrop, blur);
     }
     for (r, h) in &lay.hits {
         match *h {
@@ -729,7 +776,7 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
     // the centre island: Start, the search icon, then the apps (away: its handle at the bottom edge)
     let apps_out = !lay.handle[APPS];
     if apps_out {
-        glass(cv, t, lay.apps_isl, rad, s, backdrop, false, blur);
+        bar_glass(cv, t, lay, lay.apps_isl, rad, s, backdrop, blur);
     } else {
         handle_line(cv, t, lay, APPS, s);
     }
@@ -894,7 +941,7 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
         handle_line(cv, t, lay, STATUS, s);
         return;
     }
-    glass(cv, t, si, rad.min(si.w / 2.0), s, backdrop, false, blur);
+    bar_glass(cv, t, lay, si, rad.min(si.w / 2.0), s, backdrop, blur);
     // the language pop grows out of the handle: what is outside it is not drawn yet
     let status_clip = lay.lang_pop && cv.clip_round(si, rad.min(si.w / 2.0));
     let sep = |x: f32| {

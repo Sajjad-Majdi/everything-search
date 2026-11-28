@@ -3792,6 +3792,10 @@ impl App {
             5 => {
                 if c.status_top != (v == 1) {
                     c.status_top = v == 1;
+                    // a status island at the top is an island: the full bar goes back to islands
+                    if c.status_top {
+                        c.full = false;
+                    }
                     rebuild = true;
                     status_moved = true;
                 }
@@ -3833,6 +3837,19 @@ impl App {
             }
             14 => {
                 c.magnify = !c.magnify;
+                rebuild = true;
+            }
+            35 => {
+                c.full = v == 1;
+                // one bar along the bottom: the status island comes down into it
+                if c.full && c.status_top {
+                    c.status_top = false;
+                    status_moved = true;
+                }
+                rebuild = true;
+            }
+            36 => {
+                c.apps_left = v == 1;
                 rebuild = true;
             }
             7 => {

@@ -54,6 +54,10 @@ pub struct Config {
     pub hide_on_max: bool,
     /// app icons grow under the pointer (like the macOS Dock)
     pub magnify: bool,
+    /// one bar across the whole screen, like Windows' (the islands meet, square ends); else floating islands
+    pub full: bool,
+    /// the apps (with Start and Search) at the left, like Windows' "Left" alignment; else centred
+    pub apps_left: bool,
     /// workspace names, in order
     pub workspaces: Vec<String>,
     /// apps pinned to the Start page (None until first set: then a default set is picked)
@@ -69,7 +73,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { theme: ThemeMode::Auto, accent: None, meter: true, meter_cpu: false, meter_ram: false, meter_gpu: false, launcher_center: true, status_top: false, pins: vec![], pins_set: false, blur: true, transp: 70, strength: 50, left: 0, left_was: 0, autohide: [false; 3], hide_on_max: true, magnify: true, workspaces: vec!["Main".into()], start_pins: None, start_folders: vec![], old_glass: false, quick_order: vec![] }
+        Config { theme: ThemeMode::Auto, accent: None, meter: true, meter_cpu: false, meter_ram: false, meter_gpu: false, launcher_center: true, status_top: false, pins: vec![], pins_set: false, blur: true, transp: 70, strength: 50, left: 0, left_was: 0, autohide: [false; 3], hide_on_max: true, magnify: true, full: false, apps_left: false, workspaces: vec!["Main".into()], start_pins: None, start_folders: vec![], old_glass: false, quick_order: vec![] }
     }
 }
 
@@ -130,6 +134,8 @@ impl Config {
             autohide: [vis("left_vis", false), vis("apps_vis", false), vis("status_vis", v["status_fold"].as_bool().unwrap_or(false))],
             hide_on_max: v["hide_on_max"].as_bool().unwrap_or(d.hide_on_max),
             magnify: v["magnify"].as_bool().unwrap_or(d.magnify),
+            full: v["bar"].as_str() == Some("full"),
+            apps_left: v["apps"].as_str() == Some("left"),
             workspaces: v["workspaces"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_else(|| vec!["Main".into()]),
             start_pins: v["start_pins"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()),
             start_folders: v["start_folders"]
@@ -162,7 +168,7 @@ impl Config {
             "left": (["workspaces", "desktops", "none"][self.left.min(2) as usize]),
             "left_last": (["workspaces", "desktops"][self.left_was.min(1) as usize]),
             "left_vis": vis(self.autohide[LEFT]), "apps_vis": vis(self.autohide[APPS]), "status_vis": vis(self.autohide[STATUS]),
-            "hide_on_max": self.hide_on_max, "magnify": self.magnify,
+            "hide_on_max": self.hide_on_max, "magnify": self.magnify, "bar": if self.full { "full" } else { "islands" }, "apps": if self.apps_left { "left" } else { "centre" },
             "start_pins": self.start_pins,
             "start_folders": self.start_folders.iter().map(|(n, a)| json!({"name": n, "apps": a})).collect::<Vec<_>>(),
         });

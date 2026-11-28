@@ -398,7 +398,9 @@ pub fn draw_start(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, 
         // "Search page: Centre": the middle of the screen (never over the bar)
         (((w - pw) / 2.0).round(), ((m.scr_h - ph) / 2.0).min(above).round().max((8.0 * s).round()))
     } else {
-        ((island.cx() - pw / 2.0).clamp(8.0 * s, w - pw - 8.0 * s).round(), above.round().max((8.0 * s).round()))
+        // apps at the left: the page opens at the left too, over Start (like Windows)
+        let x = if m.cfg.apps_left { island.x } else { island.cx() - pw / 2.0 };
+        (x.clamp(8.0 * s, w - pw - 8.0 * s).round(), above.round().max((8.0 * s).round()))
     };
     let panel = R::new(px, py, pw, ph);
     let mut hits: Vec<(R, Hit)> = vec![];

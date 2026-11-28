@@ -375,7 +375,7 @@ fn stacked(w: f32, s: f32) -> bool {
 }
 
 fn islands_h(w: f32, s: f32) -> f32 {
-    let rows = if stacked(w, s) { 7.0 } else { 3.0 };
+    let rows = if stacked(w, s) { 9.0 } else { 4.0 };
     CARD_HEAD * s + PV_H * s + 8.0 * s + rows * ROW * s + 6.0 * s
 }
 
@@ -385,7 +385,7 @@ fn hover_island(h: Option<Hit>) -> Option<usize> {
         Hit::SetOpt(30, 2) => None,
         Hit::SetOpt(o @ 30..=32, _) => Some((o - 30) as usize),
         Hit::SetOpt(12, _) => Some(LEFT),
-        Hit::SetOpt(14, _) => Some(APPS),
+        Hit::SetOpt(14 | 36, _) => Some(APPS),
         Hit::SetOpt(5, _) => Some(STATUS),
         _ => None,
     }
@@ -412,9 +412,12 @@ fn pic_colours(t: &Theme) -> Pic {
 
 /// A small island on a picture: the left one (spaces as names, desktops as numbers), the apps island (Start and
 /// apps), or the status island (icons and the clock).
-fn mini_island(cv: &Canvas, p: &Pic, r: R, k: usize, left: u8, s: f32) {
-    cv.fill_round(r, r.h / 2.0, p.isl);
-    cv.stroke_round(r, r.h / 2.0, p.rim, 1.0);
+/// `plate`: how much of its own pill shows (0 in the full bar: the band behind it is the plate).
+fn mini_island(cv: &Canvas, p: &Pic, r: R, k: usize, left: u8, plate: f32, s: f32) {
+    if plate > 0.001 {
+        cv.fill_round(r, r.h / 2.0, p.isl.a(p.isl.3 * plate));
+        cv.stroke_round(r, r.h / 2.0, p.rim.a(p.rim.3 * plate), 1.0);
+    }
     let u = r.h / 24.0;
     match k {
         LEFT if left == 1 => {
@@ -480,7 +483,8 @@ fn mini_handle(cv: &Canvas, c: C, isl: R, edge: R, k: usize, s: f32) {
 /// An island on a picture `pic`, out (`out` = 1) or away (0): it slides into its edge and leaves a dotted place
 /// and the handle.
 #[allow(clippy::too_many_arguments)]
-fn island_on(cv: &Canvas, t: &Theme, p: &Pic, pic: R, rad: f32, r: R, k: usize, left: u8, out: f32, s: f32) {
+#[allow(clippy::too_many_arguments)]
+fn island_on(cv: &Canvas, t: &Theme, p: &Pic, pic: R, rad: f32, r: R, k: usize, left: u8, out: f32, plate: f32, s: f32) {
     let away = 1.0 - out;
     if away > 0.001 {
         cv.stroke_round_dots(r, r.h / 2.0, t.text2.a(0.85 * away), 1.6 * s);
@@ -491,7 +495,7 @@ fn island_on(cv: &Canvas, t: &Theme, p: &Pic, pic: R, rad: f32, r: R, k: usize, 
         _ => (away * (pic.r() - r.x + 4.0 * s), 0.0),
     };
     if out > 0.001 && cv.clip_round(pic, rad) {
-        mini_island(cv, p, R::new(r.x + dx, r.y + dy, r.w, r.h), k, left, s);
+        mini_island(cv, p, R::new(r.x + dx, r.y + dy, r.w, r.h), k, left, plate, s);
         cv.pop_layer();
     }
     if away > 0.001 {
@@ -521,14 +525,25 @@ fn islands_picture(cv: &Canvas, t: &Theme, m: &mut Model, pv: R, s: f32, hover: 
         m.fx.peek("pv:lc") as u8
     };
     let lw = m.fx.get("pv:lw", if left == 1 { 64.0 } else { 74.0 }, 0.2) * s;
-    let top = m.fx.get("pv:top", if m.cfg.status_top { 1.0 } else { 0.0 }, 0.26);
+    let top = m.fx.get("pv:top", if m.cfg.status_top && !m.cfg.full { 1.0 } else { 0.0 }, 0.26);
+    // the full bar: one band across the bottom; apps at the left: right after the left island
+    let full = m.fx.get("pv:full", if m.cfg.full { 1.0 } else { 0.0 }, 0.26);
+    let al = m.fx.get("pv:al", if m.cfg.apps_left { 1.0 } else { 0.0 }, 0.26);
     // a narrow page (one column): the islands get narrower with the picture, never on top of each other
     let f = (pv.w / (780.0 * s)).min(1.0);
+    let after_left = if left < 2 { pv.x + e + lw + 6.0 * s } else { pv.x + e };
+    let ax = (pv.cx() - 100.0 * s * f) + (after_left - (pv.cx() - 100.0 * s * f)) * al;
     let rects = [
         R::new(pv.x + e, yb, lw, ih),
-        R::new(pv.cx() - 100.0 * s * f, yb, 200.0 * s * f, ih),
+        R::new(ax, yb, 200.0 * s * f, ih),
         R::new(pv.r() - e - 120.0 * s * f, yb + (pv.y + e - yb) * top, 120.0 * s * f, ih),
     ];
+    if full > 0.001 && cv.clip_round(pv, rad) {
+        let band = R::new(pv.x, yb - 4.0 * s, pv.w, pv.b() - yb + 4.0 * s);
+        cv.fill(band, p.isl.a(p.isl.3 * full));
+        cv.fill(R::new(band.x, band.y, band.w, 1.0), p.rim.a(p.rim.3 * full));
+        cv.pop_layer();
+    }
     let shown = [0, 1, 2].map(|k| m.fx.get(&format!("pv:{k}"), if m.cfg.autohide[k] { 0.0 } else { 1.0 }, 0.26));
     let there = m.fx.get("pv:l", if left < 2 { 1.0 } else { 0.0 }, 0.26);
     let hk = hover_island(hover);
@@ -538,7 +553,7 @@ fn islands_picture(cv: &Canvas, t: &Theme, m: &mut Model, pv: R, s: f32, hover: 
             continue;
         }
         let layer = a < 0.999 && cv.push_opacity(pv, a);
-        island_on(cv, t, &p, pv, rad, rects[k], k, content, shown[k], s);
+        island_on(cv, t, &p, pv, rad, rects[k], k, content, shown[k], 1.0 - full, s);
         let ring = m.fx.get(&format!("pv:ring{k}"), if hk == Some(k) { 1.0 } else { 0.0 }, 0.14);
         if ring > 0.001 {
             let r = rects[k].inset(-3.0 * s, -3.0 * s);
@@ -591,11 +606,13 @@ fn draw_islands(cv: &Canvas, t: &Theme, m: &mut Model, cr: R, s: f32, hover: Opt
         Row::Seg(30, 0xE7C4, "Left island", vec![shown, auto, off], if left >= 2 { 2 } else { vis(LEFT) }),
         Row::Seg(31, 0xE71D, "Apps island", vec![shown, auto], vis(APPS)),
         Row::Seg(32, 0xE823, "Status island", vec![shown, auto], vis(STATUS)),
+        Row::Seg(35, 0xE8A1, "Bar", vec![(0xE8A1, "Islands"), (0xE7FB, "Full width")], m.cfg.full as usize),
     ];
     // the left island off: neither is chosen (a choice turns it on with that)
     let what_rows = [
         Row::Seg(12, 0xE8FD, "Left island shows", vec![(0xE8FD, "Spaces"), (0xE7C4, "Desktops")], if left < 2 { left } else { usize::MAX }),
         Row::Seg(5, 0xE8AB, "Status island at", vec![(0xE74B, "Bottom"), (0xE74A, "Top")], m.cfg.status_top as usize),
+        Row::Seg(36, 0xE71D, "Apps at", vec![(0xE740, "Centre"), (0xE76B, "Left")], m.cfg.apps_left as usize),
         Row::Switch(14, 0xE71E, "Magnify icons", m.cfg.magnify),
     ];
     let y0 = pv.b() + 8.0 * s;
@@ -605,7 +622,7 @@ fn draw_islands(cv: &Canvas, t: &Theme, m: &mut Model, cr: R, s: f32, hover: Opt
         for (i, row) in show_rows.iter().chain(what_rows.iter()).enumerate() {
             draw_row(cv, t, m, row, R::new(inner.x, y0 + i as f32 * rh, inner.w, rh), s, hover, hits, &mut []);
         }
-        max_switch(cv, t, m, inner.r(), y0 + 6.0 * rh + rh / 2.0, s, hover, hits);
+        max_switch(cv, t, m, inner.r(), y0 + 8.0 * rh + rh / 2.0, s, hover, hits);
     } else {
         let gap = 28.0 * s;
         let cw = ((inner.w - gap) / 2.0).floor();
@@ -617,6 +634,6 @@ fn draw_islands(cv: &Canvas, t: &Theme, m: &mut Model, cr: R, s: f32, hover: Opt
         }
         // a soft line between the two halves
         let x = (inner.x + cw + gap / 2.0).round() + 0.5;
-        cv.line(x, y0 + 8.0 * s, x, y0 + 3.0 * rh - 8.0 * s, t.line, 1.0);
+        cv.line(x, y0 + 8.0 * s, x, y0 + 4.0 * rh - 8.0 * s, t.line, 1.0);
     }
 }
