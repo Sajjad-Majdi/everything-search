@@ -1290,6 +1290,21 @@ fn draw_ai(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, ix: f32
     }
 }
 
+/// An on/off switch that moves (Sajjad 2026-11-28: the switches jumped): the knob glides and the track fades between
+/// off and on in 180 ms; under the pointer the knob grows a little. `key` names it for the motion.
+#[allow(clippy::too_many_arguments)]
+pub fn switch_fx(cv: &Canvas, t: &Theme, m: &mut Model, key: &str, r: R, on: bool, hot: bool, s: f32) {
+    let k = m.fx.get(&format!("sw:{key}"), if on { 1.0 } else { 0.0 }, 0.18);
+    let hk = m.fx.get(&format!("swh:{key}"), if hot { 1.0 } else { 0.0 }, 0.12);
+    let rad = r.h / 2.0;
+    cv.fill_round(r, rad, t.track.mix(t.accent, k));
+    if k < 0.999 {
+        cv.stroke_round(r, rad, t.tile_border.a(t.tile_border.3 * (1.0 - k)), 1.0);
+    }
+    let (x0, x1) = (r.x + rad, r.r() - rad);
+    cv.circle(x0 + (x1 - x0) * k, r.cy(), rad - 4.0 * s + 1.0 * s * hk, t.text2.mix(t.on_accent, k), true, 0.0);
+}
+
 pub struct QuickLayout {
     pub panel: R,
     pub hits: Vec<(R, Hit)>,

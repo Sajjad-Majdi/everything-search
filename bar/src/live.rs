@@ -1570,6 +1570,8 @@ impl App {
         if self.device_lost {
             self.rebuild_device();
         }
+        // a window of an admin app that hid or closed sends us nothing: look again every second (cheap)
+        winlist::resync();
         if self.kind() == Some(PanelKind::Quick) && matches!(self.m.qpage, QPage::Wifi | QPage::Sound | QPage::A11y) && self.m.qbusy.is_none() {
             self.q_age += 1;
             let every = if self.m.qpage == QPage::Wifi { 8 } else { 3 };

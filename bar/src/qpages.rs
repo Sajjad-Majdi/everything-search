@@ -80,14 +80,6 @@ fn button(cv: &Canvas, t: &Theme, m: &Model, r: R, label: &str, primary: bool, h
     }
 }
 
-fn switch(cv: &Canvas, t: &Theme, r: R, on: bool, s: f32) {
-    cv.fill_round(r, r.h / 2.0, if on { t.accent } else { t.track });
-    if !on {
-        cv.stroke_round(r, r.h / 2.0, t.tile_border, 1.0);
-    }
-    let k = r.h / 2.0 - 4.0 * s;
-    cv.circle(if on { r.r() - r.h / 2.0 } else { r.x + r.h / 2.0 }, r.cy(), k, if on { t.on_accent } else { t.text2 }, true, 0.0);
-}
 
 #[allow(clippy::too_many_arguments)]
 fn field(cv: &Canvas, t: &Theme, m: &Model, r: R, which: EditField, placeholder: &str, secret: bool, hit: Hit, s: f32) {
@@ -265,7 +257,8 @@ pub fn draw_qpage(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, 
     };
     if let Some(on) = radio {
         let sw = R::new(ix + iw - 44.0 * s, y + 11.0 * s, 44.0 * s, 22.0 * s);
-        switch(cv, t, sw, on, s);
+        let hot = m.hover == Some(Hit::QPageToggle);
+        switch_fx(cv, t, m, "qradio", sw, on, hot, s);
         hits.push((sw.inset(-6.0 * s, -6.0 * s), Hit::QPageToggle));
     }
     y += head;
@@ -312,7 +305,8 @@ pub fn draw_qpage(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, 
                 cv.text(label, R::new(r.x + 46.0 * s, r.y, r.w - 110.0 * s, r.h), 13.5 * s, 500, Align::Left, t.text);
                 let busy = m.qbusy.as_deref() == Some(*key);
                 let sw = R::new(r.r() - 52.0 * s, r.cy() - 11.0 * s, 44.0 * s, 22.0 * s);
-                switch(cv, t, sw, a11y_on(&m.qdata.a11y, key) != busy, s);
+                let (on, hot) = (a11y_on(&m.qdata.a11y, key) != busy, m.hover == Some(Hit::QRow(i)));
+                switch_fx(cv, t, m, &format!("a11y:{key}"), sw, on, hot, s);
                 hits.push((r, Hit::QRow(i)));
                 y += row;
             }

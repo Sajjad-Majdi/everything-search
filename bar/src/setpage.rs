@@ -6,7 +6,7 @@
 use crate::gfx::*;
 use crate::model::*;
 use crate::theme::Theme;
-use crate::ui::{ACCENTS, Hit, glass, g};
+use crate::ui::{ACCENTS, Hit, glass, g, switch_fx};
 
 const ROW: f32 = 52.0;
 const CARD_HEAD: f32 = 42.0;
@@ -110,7 +110,6 @@ pub fn draw_settings(cv: &Canvas, t: &Theme, m: &mut Model, w: f32, h: f32, s: f
     glass(cv, t, panel, 24.0 * s, s, None, true, m.cfg.blur);
     let max_scroll = (ph_full - ph).max(0.0);
     m.set_scroll = m.set_scroll.clamp(0.0, max_scroll);
-    let m = &*m;
     let mut hits: Vec<(R, Hit)> = vec![];
     let mut sliders = vec![R::default(); 2];
     let hov = |hh: Hit| hover == Some(hh);
@@ -129,7 +128,8 @@ pub fn draw_settings(cv: &Canvas, t: &Theme, m: &mut Model, w: f32, h: f32, s: f
         cv.text("Rust Taskbar", R::new(tx, card.y + 13.0 * s, card.w - 200.0 * s, 24.0 * s), 16.0 * s, 600, Align::Left, t.text);
         let sub = if on { "On: replaces the Windows taskbar and starts with Windows" } else { "Off: the Windows taskbar is in use, also after a restart" };
         cv.text(sub, R::new(tx, card.y + 38.0 * s, card.w - 200.0 * s, 20.0 * s), 12.5 * s, 400, Align::Left, t.text2);
-        switch(cv, t, R::new(card.r() - 16.0 * s - 50.0 * s, card.cy() - 13.0 * s, 50.0 * s, 26.0 * s), on, s);
+        let hot = hov(Hit::SetOpt(8, 0));
+        switch_fx(cv, t, m, "set:onoff", R::new(card.r() - 16.0 * s - 50.0 * s, card.cy() - 13.0 * s, 50.0 * s, 26.0 * s), on, hot, s);
         hits.push((card, Hit::SetOpt(8, 0)));
     }
 
@@ -191,11 +191,6 @@ pub fn draw_settings(cv: &Canvas, t: &Theme, m: &mut Model, w: f32, h: f32, s: f
     (panel, hits, sliders)
 }
 
-fn switch(cv: &Canvas, t: &Theme, r: R, on: bool, s: f32) {
-    cv.fill_round(r, r.h / 2.0, if on { t.accent } else { t.track });
-    let kx = if on { r.r() - r.h / 2.0 } else { r.x + r.h / 2.0 };
-    cv.circle(kx, r.cy(), r.h / 2.0 - 4.0 * s, if on { t.on_accent } else { t.text }, true, 0.0);
-}
 
 /// The row's icon chip and label; the label's right end.
 fn label(cv: &Canvas, t: &Theme, rr: R, glyph: u32, text: &str, s: f32) -> f32 {
@@ -208,7 +203,7 @@ fn label(cv: &Canvas, t: &Theme, rr: R, glyph: u32, text: &str, s: f32) -> f32 {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_row(cv: &Canvas, t: &Theme, m: &Model, row: &Row, rr: R, s: f32, hover: Option<Hit>, hits: &mut Vec<(R, Hit)>, sliders: &mut [R]) {
+fn draw_row(cv: &Canvas, t: &Theme, m: &mut Model, row: &Row, rr: R, s: f32, hover: Option<Hit>, hits: &mut Vec<(R, Hit)>, sliders: &mut [R]) {
     let hov = |hh: Hit| hover == Some(hh);
     match row {
         Row::Theme => {
@@ -301,7 +296,7 @@ fn draw_row(cv: &Canvas, t: &Theme, m: &Model, row: &Row, rr: R, s: f32, hover: 
             if hov(hh) {
                 cv.fill_round(rr.inset(-6.0 * s, 3.0 * s), 10.0 * s, t.hover.a(t.hover.3 * 0.6));
             }
-            switch(cv, t, R::new(rr.r() - 48.0 * s, rr.cy() - 12.0 * s, 48.0 * s, 24.0 * s), *on, s);
+            switch_fx(cv, t, m, &format!("set:{opt}"), R::new(rr.r() - 48.0 * s, rr.cy() - 12.0 * s, 48.0 * s, 24.0 * s), *on, hov(hh), s);
             hits.push((rr, hh));
         }
         Row::Field(k, glyph, text) => {

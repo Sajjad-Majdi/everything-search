@@ -466,6 +466,24 @@ pub fn stop() {
     }
 }
 
+/// Check every known window again and add open ones that were missed. Windows does not deliver the WinEvents of
+/// an app running as administrator (Windscribe, Magnifier) to a normal process, so such a window that hid or closed
+/// stayed as a ghost button: a click opened nothing and End task had nothing to close (Sajjad 2026-11-28).
+/// Call it on the tracking thread, every second or two.
+pub fn resync() {
+    let known: Vec<isize> = TRACKER.with(|t| t.borrow().as_ref().map(|t| t.wins.keys().copied().collect()).unwrap_or_default());
+    for k in known {
+        recheck(HWND(k as *mut _));
+    }
+    let mut now = snapshot();
+    now.reverse();
+    for w in now {
+        if TRACKER.with(|t| t.borrow().as_ref().is_some_and(|t| !t.wins.contains_key(&w.hwnd))) {
+            recheck(HWND(w.hwnd as *mut _));
+        }
+    }
+}
+
 /// The tracked windows, in opening order.
 pub fn windows() -> Vec<WinInfo> {
     let mut v: Vec<WinInfo> = TRACKER.with(|t| t.borrow().as_ref().map(|t| t.wins.values().cloned().collect()).unwrap_or_default());
