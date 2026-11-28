@@ -1345,10 +1345,6 @@ impl App {
             let ko = (t0.elapsed().as_secs_f32() / CLOSE_S).min(1.0);
             ease = (1.0 - ko).powi(2);
             glass_op = ease;
-        } else if let (PanelKind::Quick, Some(t0)) = (p.kind, self.m.qpage_t0) {
-            // a Quick Settings page that just changed fades in
-            let kq = (t0.elapsed().as_secs_f32() / 0.14).min(1.0);
-            ease = ease.min(0.3 + 0.7 * (1.0 - (1.0 - kq).powi(3)));
         }
         // the selection plate glides 90 ms to a new item
         self.m.plate = match p.glide {
@@ -2646,7 +2642,13 @@ impl App {
                 });
             }
             Hit::QBack => {
-                m_reset_qpage(&mut self.m);
+                // the page slides out as it was (its data stays until the next page opens)
+                self.m.qpage_prev = self.m.qpage;
+                self.m.qpage = QPage::None;
+                self.m.qopen = None;
+                if matches!(self.m.edit, Some((EditField::WifiPass | EditField::WifiSsid, _))) {
+                    self.m.edit = None;
+                }
                 self.m.qpage_t0 = Some(std::time::Instant::now());
                 start_anim();
             }
@@ -3013,7 +3015,9 @@ impl App {
 
     /// Open a Quick Settings page in the panel's place and read its data.
     fn open_qpage(&mut self, p: QPage) {
+        let from = self.m.qpage;
         m_reset_qpage(&mut self.m);
+        self.m.qpage_prev = from;
         self.m.qpage = p;
         self.m.qpage_t0 = Some(std::time::Instant::now());
         start_anim();
@@ -3245,7 +3249,7 @@ impl App {
         }
         // a page: opening (rise and fade), the Start page's views sliding, the plate gliding, the list scrolling
         let Some(p) = self.panel.as_ref() else { return moving };
-        let opening = p.born.elapsed().as_secs_f32() < 0.2 || (p.kind == PanelKind::Quick && self.m.qpage_t0.is_some_and(|t| t.elapsed().as_secs_f32() < 0.16));
+        let opening = p.born.elapsed().as_secs_f32() < 0.2 || (p.kind == PanelKind::Quick && self.m.qpage_t0.is_some_and(|t| t.elapsed().as_secs_f32() < crate::ui::QPAGE_S + 0.02));
         let gliding = p.glide.is_some();
         let sliding = p.kind == PanelKind::Start && self.m.view_t0.is_some_and(|t| t.elapsed().as_secs_f32() < 0.26);
         let d = self.m.all_target - self.m.all_scroll;

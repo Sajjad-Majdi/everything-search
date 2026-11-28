@@ -5,7 +5,6 @@ use crate::gfx::*;
 use crate::model::*;
 use crate::theme::Theme;
 use crate::ui::*;
-use windows::Win32::Graphics::Direct2D::ID2D1Image;
 
 pub const PAGE_W: f32 = 372.0;
 const ROW: f32 = 52.0;
@@ -221,22 +220,16 @@ fn wifi_open_h(m: &Model, n: &rtbcore::wlan::Network, s: f32) -> f32 {
 }
 
 /// The page in the quick panel's place. `anchor` = the status island (the panel rises from it).
-pub fn draw_qpage(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, anchor: R, s: f32, backdrop: Option<&ID2D1Image>) -> QuickLayout {
-    let pw = PAGE_W * s;
+/// A page in the quick panel's place and size (`panel`: the main page's rectangle; a longer page scrolls inside).
+pub fn draw_qpage(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, panel: R, s: f32) -> QuickLayout {
+    let (pw, ph, px, py) = (panel.w, panel.h, panel.x, panel.y);
     let pad = 14.0 * s;
     let head = 50.0 * s;
     let foot = 46.0 * s;
-    // a long page scrolls inside: the panel never leaves the screen
     let full = body_h(cv, m, s);
     let chrome = pad + head + 8.0 * s + foot;
-    let room = if anchor.y < 200.0 { if m.scr_h > 0.0 { m.scr_h - anchor.b() - 18.0 * s } else { 900.0 * s } } else { anchor.y - 18.0 * s };
-    let body_vis = full.min((room - chrome).max(140.0 * s));
+    let body_vis = (ph - chrome).max(40.0 * s);
     m.qscroll = m.qscroll.clamp(0.0, (full - body_vis).max(0.0));
-    let ph = (chrome + body_vis).round();
-    let px = anchor.r() - pw;
-    let py = if anchor.y < 200.0 { anchor.b() + 10.0 * s } else { anchor.y - 10.0 * s - ph };
-    let panel = R::new(px, py, pw, ph);
-    glass(cv, t, panel, 20.0 * s, s, backdrop, true, m.cfg.blur);
     let mut hits = vec![];
     let mut sliders = vec![];
     let ix = px + pad;

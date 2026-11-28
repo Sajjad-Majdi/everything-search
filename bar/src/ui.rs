@@ -1311,9 +1311,81 @@ pub struct QuickLayout {
     pub sliders: Vec<R>,
 }
 
+/// How long a Quick Settings page takes to slide in.
+pub const QPAGE_S: f32 = 0.26;
+
+/// How deep a page sits: a deeper one comes in from the right, going back comes in from the left.
+fn page_depth(p: QPage) -> u8 {
+    match p {
+        QPage::None => 0,
+        _ => 1,
+    }
+}
+
+/// Where the quick panel sits and its size: the main page's. Its pages open in the same place at the same size.
+pub fn quick_rect(m: &Model, anchor: R, s: f32) -> R {
+    let pw = 372.0 * s;
+    let pad = 14.0 * s;
+    let rows = quick_tiles(m).len().div_ceil(3);
+    let tile_h = 70.0 * s;
+    let has_media = m.status.media.as_ref().is_some_and(|t| !t.title.is_empty());
+    let sliders = if m.status.brightness.is_some() { 2 } else { 1 };
+    let top_h = if m.status.battery.present { 34.0 * s } else { 0.0 };
+    let ph = pad + top_h + rows as f32 * (tile_h + 8.0 * s) + 6.0 * s + sliders as f32 * 40.0 * s + BG_ROW * s + if has_media { 82.0 * s } else { 0.0 } + pad;
+    let px = anchor.r() - pw;
+    let py = if anchor.y < 200.0 { anchor.b() + 10.0 * s } else { anchor.y - 10.0 * s - ph };
+    R::new(px, py, pw, ph)
+}
+
+/// The quick panel: the main page or one of its pages, always at the main page's size and place. A page slides in
+/// from the side while the one it replaces slides out and fades (Sajjad 2026-11-28: the panel jumped to another
+/// size and flashed).
 pub fn draw_quick(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, anchor: R, s: f32, backdrop: Option<&ID2D1Image>) -> QuickLayout {
+    let panel = quick_rect(m, anchor, s);
+    glass(cv, t, panel, 20.0 * s, s, backdrop, true, m.cfg.blur);
+    let k = m.qpage_t0.map(|t0| (t0.elapsed().as_secs_f32() / QPAGE_S).min(1.0)).unwrap_or(1.0);
+    let e = 1.0 - (1.0 - k).powi(3);
+    let (cur, prev) = (m.qpage, m.qpage_prev);
+    let dir = if page_depth(cur) >= page_depth(prev) { 1.0 } else { -1.0 };
+    let slide = (panel.w * 0.3).round();
+    let clipped = cv.clip_round(panel, 20.0 * s);
+    if e < 1.0 && prev != cur {
+        m.qpage = prev;
+        let old = cv.push_shift((-dir * slide * e).round(), 0.0);
+        let layer = cv.push_opacity(panel, 1.0 - e);
+        let _ = quick_page(cv, t, m, icons, panel, s);
+        if layer {
+            cv.pop_layer();
+        }
+        cv.set_transform(old);
+        m.qpage = cur;
+    }
+    let moving = e < 1.0 && prev != cur;
+    let dx = if moving { (dir * slide * (1.0 - e)).round() } else { 0.0 };
+    let old = cv.push_shift(dx, 0.0);
+    let layer = moving && cv.push_opacity(panel, e);
+    let mut out = quick_page(cv, t, m, icons, panel, s);
+    if layer {
+        cv.pop_layer();
+    }
+    cv.set_transform(old);
+    if clipped {
+        cv.pop_layer();
+    }
+    for h in out.hits.iter_mut() {
+        h.0.x += dx;
+    }
+    for r in out.sliders.iter_mut() {
+        r.x += dx;
+    }
+    out.panel = panel;
+    out
+}
+
+/// One page of the quick panel drawn inside `panel` (no glass: the panel has it).
+fn quick_page(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, panel: R, s: f32) -> QuickLayout {
     if m.qpage != QPage::None {
-        return crate::qpages::draw_qpage(cv, t, m, icons, anchor, s, backdrop);
+        return crate::qpages::draw_qpage(cv, t, m, icons, panel, s);
     }
     let pw = 372.0 * s;
     let pad = 14.0 * s;
@@ -1325,10 +1397,8 @@ pub fn draw_quick(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, 
     // the top line holds only the battery (settings moved to the tray popup, power left: Sajjad 2026-11-28)
     let top_h = if m.status.battery.present { 34.0 * s } else { 0.0 };
     let ph = pad + top_h + rows as f32 * (tile_h + 8.0 * s) + 6.0 * s + sliders as f32 * 40.0 * s + BG_ROW * s + if has_media { 82.0 * s } else { 0.0 } + pad;
-    let px = anchor.r() - pw;
-    let py = if anchor.y < 200.0 { anchor.b() + 10.0 * s } else { anchor.y - 10.0 * s - ph };
-    let panel = R::new(px, py, pw, ph);
-    glass(cv, t, panel, 20.0 * s, s, backdrop, true, m.cfg.blur);
+    let _ = (ph, pw);
+    let (px, py) = (panel.x, panel.y);
     let mut hits = vec![];
     let ix = px + pad;
     let iw = pw - 2.0 * pad;
