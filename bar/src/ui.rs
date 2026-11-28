@@ -7,6 +7,8 @@ use std::collections::HashMap;
 use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap, ID2D1Image};
 
 pub const ISL_H: f32 = 54.0;
+/// the full-width bar's height (Windows' own is 48; Sajjad 2026-11-29: 70 was much too tall)
+pub const FULL_H: f32 = 48.0;
 pub const EDGE: f32 = 8.0;
 pub const RAD: f32 = 18.0;
 pub const TILE: f32 = 44.0;
@@ -344,8 +346,10 @@ fn clock_lines(m: &Model) -> (String, String) {
 
 pub fn layout_bar(cv: &Canvas, m: &Model, dock: &[DockItem], w: f32, h: f32, s: f32, mo: &Motion) -> BarLayout {
     let mut lay = BarLayout { bounds: (w, h), ..Default::default() };
-    let ih = ISL_H * s;
-    let y = h - EDGE * s - ih;
+    // the full bar: Windows' height, flush with the bottom edge; islands float EDGE above it
+    let full = m.cfg.full;
+    let ih = if full { FULL_H * s } else { ISL_H * s };
+    let y = if full { h - ih } else { h - EDGE * s - ih };
     let pad = 5.0 * s;
     let hw = (HANDLE_W * s).round();
     let fold = mo.fold.map(|k| k.clamp(0.0, 1.0));
@@ -362,7 +366,6 @@ pub fn layout_bar(cv: &Canvas, m: &Model, dock: &[DockItem], w: f32, h: f32, s: 
     let seps = 4.0 * 7.0 * s;
     // whole pixels everywhere on the bar (sharp text and icons)
     let status_full = (pad * 2.0 + tray_w + meter_w + lang_w + cluster_w + clock_w + gear_w + seps).round();
-    let full = m.cfg.full;
     let status_top = m.cfg.status_top && !full;
     let sy = if status_top { EDGE * s } else { y };
     let open = R::new(w - EDGE * s - status_full, sy, status_full, ih);
@@ -421,7 +424,8 @@ pub fn layout_bar(cv: &Canvas, m: &Model, dock: &[DockItem], w: f32, h: f32, s: 
     let pinned = dock.iter().filter(|d| d.pinned).count();
     let has_div = pinned > 0 && pinned < dock.len();
     let lead = 2.0 * TILE * s + if dock.is_empty() { 0.0 } else { 13.0 * s };
-    let mut tile = TILE * s;
+    // full bar: 40 px buttons in its 48 px, like Windows
+    let mut tile = if full { (ih - 8.0 * s).min(TILE * s) } else { TILE * s };
     loop {
         let aw = pad * 2.0 + lead * (tile / (TILE * s)) + n * tile + if has_div { 13.0 * s } else { 0.0 };
         // centred on the screen, or at the left right after the left island (Sajjad 2026-11-29)
@@ -537,7 +541,7 @@ pub fn layout_bar(cv: &Canvas, m: &Model, dock: &[DockItem], w: f32, h: f32, s: 
     // to the screen's edges, from its top line down to the bottom; the items stay where they are
     if full {
         lay.flat = true;
-        let top = y - EDGE * s;
+        let top = y;
         let bh = h - top;
         let b1 = if lay.ws_isl.w > 0.0 && !lay.handle[LEFT] { ws_open.r() } else { 0.0 };
         let b2 = open.x;
