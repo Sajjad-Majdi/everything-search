@@ -309,6 +309,24 @@ impl Config {
         pins.insert(i, id.to_string());
     }
 
+    /// A carried pin or app let go between two tiles of the pinned grid: it takes that place, and comes out of its
+    /// folder when it was in one (a folder left empty goes away).
+    pub fn place_start(&mut self, id: &str, before: Option<&str>, after: Option<&str>) {
+        move_between(self.pins_mut(), id, before, after);
+        if !id.starts_with(FOLDER) {
+            self.take_out(id);
+        }
+    }
+
+    /// An app let go between two apps of its own folder.
+    pub fn place_in_folder(&mut self, id: &str, name: &str, before: Option<&str>, after: Option<&str>) {
+        if let Some(f) = self.start_folders.iter_mut().find(|f| f.0 == name) {
+            if f.1.iter().any(|x| x == id) {
+                move_between(&mut f.1, id, before, after);
+            }
+        }
+    }
+
     /// The folder goes; its apps take its place in the pinned list.
     pub fn ungroup(&mut self, name: &str) {
         let apps = self.folder_apps(name);
@@ -749,14 +767,138 @@ impl Fx {
     }
 }
 
+/// A grid of Start tiles as it is drawn (page coordinates): its corner, the cell size, how many tiles it shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SGrid {
+    pub x: f32,
+    pub y: f32,
+    pub cw: f32,
+    pub ch: f32,
+    pub n: usize,
+    pub cols: usize,
+}
+
+/// Where a carried Start tile goes when it is let go now.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum DropAt {
+    /// nowhere: it goes back
+    #[default]
+    None,
+    /// between two tiles: its place in the list as shown (0..=n, the carried tile still counted in its own place).
+    /// `tail`: the pointer is at the end of a row, so the mark sits after tile `at - 1`, not before tile `at`
+    Gap { at: usize, tail: bool },
+    /// on the middle of tile k: the two make a folder (or it joins the folder)
+    Onto(usize),
+}
+
+impl SGrid {
+    pub fn rows(&self) -> usize {
+        self.n.div_ceil(self.cols.max(1)).max(1)
+    }
+
+    pub fn cell(&self, i: usize) -> crate::gfx::R {
+        let c = self.cols.max(1);
+        crate::gfx::R::new(self.x + (i % c) as f32 * self.cw, self.y + (i / c) as f32 * self.ch, self.cw, self.ch)
+    }
+
+    /// The rows that hold tiles.
+    pub fn bounds(&self) -> crate::gfx::R {
+        crate::gfx::R::new(self.x, self.y, self.cols as f32 * self.cw, self.rows() as f32 * self.ch)
+    }
+
+    /// Where a tile carried to (px, py) would go. The places are fixed (no tile moves away while one is carried):
+    /// the middle half of a tile makes a folder (`merge`), its left and right quarters and the room around the grid
+    /// mean "between these two". `hole`: the carried tile's own place. `prev`: the answer before (a pointer that
+    /// wobbles on a border does not flip it).
+    pub fn drop_at(&self, px: f32, py: f32, hole: Option<usize>, merge: bool, prev: DropAt) -> DropAt {
+        if self.n == 0 || self.cols == 0 || self.cw <= 0.0 || self.ch <= 0.0 {
+            return DropAt::None;
+        }
+        let b = self.bounds();
+        let (mx, my) = (self.cw * 0.3, self.ch * 0.25);
+        if px < b.x - mx || px > b.r() + mx || py < b.y - my || py > b.b() + my {
+            return DropAt::None;
+        }
+        let row = (((py - self.y) / self.ch).floor().max(0.0) as usize).min(self.rows() - 1);
+        let u = ((px - self.x) / self.cw).clamp(0.0, self.cols as f32 - 0.001);
+        let col = u.floor() as usize;
+        let f = u - col as f32;
+        let k = row * self.cols + col;
+        if k >= self.n {
+            // the empty room after the last tile
+            return DropAt::Gap { at: self.n, tail: true };
+        }
+        if hole == Some(k) {
+            return DropAt::Gap { at: k, tail: false };
+        }
+        // a folder forms only on the tile itself, not in the room around the grid
+        if merge && b.has(px, py) {
+            let edge = if prev == DropAt::Onto(k) { 0.15 } else { 0.25 };
+            if f >= edge && f <= 1.0 - edge {
+                return DropAt::Onto(k);
+            }
+        }
+        let before = match prev {
+            DropAt::Gap { at, .. } if at == k => f < 0.58,
+            DropAt::Gap { at, .. } if at == k + 1 => f < 0.42,
+            _ => f < 0.5,
+        };
+        if before { DropAt::Gap { at: k, tail: false } } else { DropAt::Gap { at: k + 1, tail: true } }
+    }
+
+    /// A place next to the carried tile's own: dropped there, nothing changes.
+    pub fn stays(at: usize, hole: Option<usize>) -> bool {
+        hole.is_some_and(|h| at == h || at == h + 1)
+    }
+
+    /// The row (counted from 0) a place's mark is drawn in.
+    fn mark_row(&self, at: usize, tail: bool) -> usize {
+        let c = self.cols.max(1);
+        if at > 0 && at % c == 0 && (tail || at >= self.n) { at / c - 1 } else { at / c }
+    }
+
+    /// Where the mark of a place is drawn: the x of the line and the top of its row.
+    pub fn mark(&self, at: usize, tail: bool) -> (f32, f32) {
+        let c = self.cols.max(1);
+        let row = self.mark_row(at, tail);
+        (self.x + (at - row * c) as f32 * self.cw, self.y + row as f32 * self.ch)
+    }
+
+    /// How far tile i moves aside for the mark of `gap` (-1 .. 1 of the full step; the two next to it move most).
+    pub fn part(&self, i: usize, gap: Option<(usize, bool)>) -> f32 {
+        let Some((at, tail)) = gap else { return 0.0 };
+        if i / self.cols.max(1) != self.mark_row(at, tail) {
+            return 0.0;
+        }
+        let (d, sign) = if i < at { (at - 1 - i, -1.0) } else { (i - at, 1.0) };
+        sign * [1.0, 0.5, 0.2].get(d).copied().unwrap_or(0.0)
+    }
+}
+
+/// Put `id` between two neighbours of a list: before `before`, else right after `after`, else at the end. Next to
+/// itself it stays where it is.
+pub fn move_between(list: &mut Vec<String>, id: &str, before: Option<&str>, after: Option<&str>) {
+    if before == Some(id) || after == Some(id) {
+        return;
+    }
+    list.retain(|x| x != id);
+    let i = before
+        .and_then(|b| list.iter().position(|x| x == b))
+        .or_else(|| after.and_then(|a| list.iter().position(|x| x == a)).map(|i| i + 1))
+        .unwrap_or(list.len());
+    list.insert(i, id.to_string());
+}
+
 /// A Start page tile carried by the pointer (page coordinates).
 #[derive(Clone, Debug)]
 pub struct SDrag {
     /// the pin ("folder:<name>" for a folder) or, inside a folder, the app
     pub id: String,
     pub name: String,
-    /// the open folder it comes from
+    /// the open folder it is carried in (None on the main grid)
     pub folder: Option<String>,
+    /// the folder it was carried out of: it stays in it until it is let go
+    pub from: Option<String>,
     pub x0: f32,
     pub y0: f32,
     pub x: f32,
@@ -765,19 +907,28 @@ pub struct SDrag {
     pub grab: (f32, f32),
     pub size: (f32, f32),
     pub moved: bool,
-    /// the tile it rests on: its id, since when, over its middle (a folder forms) or its edge (a new place)
-    pub over: Option<(String, std::time::Instant, bool)>,
-    /// out of the open folder: it leaves the folder when dropped
-    pub out: bool,
+    /// where it goes when let go now, and since when
+    pub at: DropAt,
+    pub since: std::time::Instant,
+    /// outside the open folder's box since then: after a moment it comes out and the main grid shows
+    pub out: Option<std::time::Instant>,
     /// over the bar: the pinned place it takes there
     pub bar_at: Option<usize>,
 }
 
 impl SDrag {
-    /// Over another tile's icon for a moment (0.15 s): dropped there, the two make a folder.
-    pub fn merge_on(&self) -> Option<&str> {
-        match &self.over {
-            Some((id, t, true)) if t.elapsed().as_secs_f32() >= 0.15 && self.folder.is_none() && !self.id.starts_with(FOLDER) => Some(id.as_str()),
+    /// Resting on another tile's middle for a moment (0.15 s): the ring shows that the two make a folder.
+    pub fn merge_on(&self) -> Option<usize> {
+        match self.at {
+            DropAt::Onto(k) if self.since.elapsed().as_secs_f32() >= 0.15 => Some(k),
+            _ => None,
+        }
+    }
+
+    /// The place between two tiles it would take (None next to its own place `hole`: nothing would change).
+    pub fn gap(&self, hole: Option<usize>) -> Option<(usize, bool)> {
+        match self.at {
+            DropAt::Gap { at, tail } if !SGrid::stays(at, hole) => Some((at, tail)),
             _ => None,
         }
     }
@@ -797,6 +948,11 @@ pub struct Model {
     pub qdrag: Option<QDrag>,
     pub qland: Option<(String, std::time::Instant)>,
     pub qwheel: (f32, Option<std::time::Instant>, Option<std::time::Instant>),
+    /// when the last one was let go, and which (its marks fade out, its lifted plate too)
+    pub sdrag_end: Option<(std::time::Instant, String)>,
+    /// the tile grids as last drawn: the pinned apps, the open folder
+    pub sgrid: Option<SGrid>,
+    pub fgrid: Option<SGrid>,
     /// a pinned app carried along the bar: its id, the pointer's x (bar coordinates), above the bar (unpins)
     pub ddrag: Option<(String, f32, bool)>,
     /// where a Start page app would land on the bar (x of the mark)
@@ -972,6 +1128,9 @@ impl Model {
             qdrag: None,
             qland: None,
             qwheel: (0.0, None, None),
+            sdrag_end: None,
+            sgrid: None,
+            fgrid: None,
             ddrag: None,
             dock_drop: None,
             ctx_t0: None,
@@ -1221,6 +1380,105 @@ mod tests {
         assert_eq!(g.slot_at(15.0, 25.0, 0), 0);
         assert_eq!(g.slot_at(300.0, 140.0, 0), 5);
         assert_eq!(g.slot_at(300.0, 400.0, 1), 8);
+    }
+    #[test]
+    fn drop_places() {
+        let g = SGrid { x: 0.0, y: 0.0, cw: 100.0, ch: 90.0, n: 8, cols: 6 };
+        let at = |x: f32, y: f32, merge: bool| g.drop_at(x, y, None, merge, DropAt::None);
+        // a tile's quarters mean "between", its middle half "a folder"
+        assert_eq!(at(10.0, 45.0, true), DropAt::Gap { at: 0, tail: false });
+        assert_eq!(at(50.0, 45.0, true), DropAt::Onto(0));
+        assert_eq!(at(90.0, 45.0, true), DropAt::Gap { at: 1, tail: true });
+        assert_eq!(at(110.0, 45.0, true), DropAt::Gap { at: 1, tail: false });
+        assert_eq!(at(274.0, 5.0, true), DropAt::Onto(2));
+        // nothing to merge with (a carried folder, inside a folder): the tile's halves
+        assert_eq!(at(40.0, 45.0, false), DropAt::Gap { at: 0, tail: false });
+        assert_eq!(at(60.0, 45.0, false), DropAt::Gap { at: 1, tail: true });
+        // the end of a row and the start of the next one are the same place, marked where the pointer is
+        assert_eq!(at(590.0, 45.0, true), DropAt::Gap { at: 6, tail: true });
+        assert_eq!(at(10.0, 135.0, true), DropAt::Gap { at: 6, tail: false });
+        assert_eq!(g.mark(6, true), (600.0, 0.0));
+        assert_eq!(g.mark(6, false), (0.0, 90.0));
+        assert_eq!(g.mark(3, false), g.mark(3, true));
+        // the empty room after the last tile: the end
+        assert_eq!(at(250.0, 135.0, true), DropAt::Gap { at: 8, tail: true });
+        assert_eq!(at(590.0, 170.0, true), DropAt::Gap { at: 8, tail: true });
+        assert_eq!(g.mark(8, true), (200.0, 90.0));
+        // a little room around the grid still counts, far away does not
+        assert_eq!(at(-20.0, 45.0, true), DropAt::Gap { at: 0, tail: false });
+        assert_eq!(at(620.0, 45.0, true), DropAt::Gap { at: 6, tail: true });
+        assert_eq!(at(350.0, -15.0, true), DropAt::Gap { at: 4, tail: true });
+        assert_eq!(at(340.0, 195.0, true), DropAt::Gap { at: 8, tail: true });
+        assert_eq!(at(-40.0, 45.0, true), DropAt::None);
+        assert_eq!(at(300.0, 260.0, true), DropAt::None);
+        assert_eq!(at(300.0, -30.0, true), DropAt::None);
+        // a pointer that wobbles on a border keeps its answer
+        assert_eq!(g.drop_at(20.0, 45.0, None, true, DropAt::Onto(0)), DropAt::Onto(0));
+        assert_eq!(g.drop_at(12.0, 45.0, None, true, DropAt::Onto(0)), DropAt::Gap { at: 0, tail: false });
+        assert_eq!(g.drop_at(55.0, 45.0, None, false, DropAt::Gap { at: 0, tail: false }), DropAt::Gap { at: 0, tail: false });
+        assert_eq!(g.drop_at(45.0, 45.0, None, false, DropAt::Gap { at: 1, tail: true }), DropAt::Gap { at: 1, tail: true });
+        // its own place, and the two places next to it: nothing changes
+        assert_eq!(g.drop_at(350.0, 45.0, Some(3), true, DropAt::None), DropAt::Gap { at: 3, tail: false });
+        assert!(SGrid::stays(3, Some(3)) && SGrid::stays(4, Some(3)) && !SGrid::stays(5, Some(3)) && !SGrid::stays(2, Some(3)));
+        assert!(!SGrid::stays(0, None));
+        // a full last row: the end is marked after the last tile
+        let full = SGrid { n: 12, ..g };
+        assert_eq!(full.drop_at(590.0, 135.0, None, true, DropAt::None), DropAt::Gap { at: 12, tail: true });
+        assert_eq!(full.mark(12, true), (600.0, 90.0));
+        assert_eq!(SGrid::default().drop_at(0.0, 0.0, None, true, DropAt::None), DropAt::None);
+    }
+    #[test]
+    fn tiles_part_for_the_mark() {
+        let g = SGrid { x: 0.0, y: 0.0, cw: 100.0, ch: 90.0, n: 12, cols: 6 };
+        let gap = Some((3, false));
+        assert_eq!((g.part(2, gap), g.part(3, gap)), (-1.0, 1.0));
+        assert_eq!((g.part(1, gap), g.part(4, gap)), (-0.5, 0.5));
+        assert_eq!((g.part(6, gap), g.part(9, gap)), (0.0, 0.0));
+        // a row's end: only that row parts; the next row's start: only that one
+        assert_eq!((g.part(5, Some((6, true))), g.part(6, Some((6, true)))), (-1.0, 0.0));
+        assert_eq!((g.part(5, Some((6, false))), g.part(6, Some((6, false)))), (0.0, 1.0));
+        assert_eq!(g.part(11, Some((12, true))), -1.0);
+        assert_eq!(g.part(2, None), 0.0);
+    }
+    #[test]
+    fn dropped_between_two() {
+        let v = |c: &Config| c.start_pins.clone().unwrap();
+        let mut c = Config { start_pins: Some(vec!["a".into(), "b".into(), "c".into(), "d".into()]), ..Default::default() };
+        // forward and back: it lands between the two tiles the mark was between
+        c.place_start("a", Some("d"), Some("c"));
+        assert_eq!(v(&c), ["b", "c", "a", "d"]);
+        c.place_start("d", Some("b"), None);
+        assert_eq!(v(&c), ["d", "b", "c", "a"]);
+        c.place_start("d", None, Some("a"));
+        assert_eq!(v(&c), ["b", "c", "a", "d"]);
+        // next to itself: nothing changes
+        c.place_start("c", Some("c"), Some("b"));
+        c.place_start("c", Some("a"), Some("c"));
+        assert_eq!(v(&c), ["b", "c", "a", "d"]);
+        // out of a folder to a place in the grid; the folder keeps the rest
+        let f = c.new_folder("b");
+        c.add_to_folder("c", &f);
+        assert_eq!(v(&c), ["folder:Folder", "a", "d"]);
+        c.place_start("c", Some("d"), Some("a"));
+        assert_eq!(v(&c), ["folder:Folder", "a", "c", "d"]);
+        assert_eq!(c.folder_apps(&f), ["b"]);
+        // the last app comes out: the folder goes, even when the app lands right next to it
+        c.place_start("b", Some("folder:Folder"), None);
+        assert_eq!(v(&c), ["b", "a", "c", "d"]);
+        assert!(c.start_folders.is_empty());
+        // a folder moves as one tile and keeps its apps
+        let f = c.new_folder("a");
+        c.add_to_folder("b", &f);
+        c.place_start("folder:Folder", None, Some("d"));
+        assert_eq!(v(&c), ["c", "d", "folder:Folder"]);
+        assert_eq!(c.folder_apps(&f), ["a", "b"]);
+        // a new order inside the folder
+        c.place_in_folder("a", &f, None, Some("b"));
+        assert_eq!(c.folder_apps(&f), ["b", "a"]);
+        c.place_in_folder("a", &f, Some("b"), None);
+        assert_eq!(c.folder_apps(&f), ["a", "b"]);
+        c.place_in_folder("zz", &f, Some("a"), None);
+        assert_eq!(c.folder_apps(&f), ["a", "b"]);
     }
     #[test]
     fn config_round_trip() {

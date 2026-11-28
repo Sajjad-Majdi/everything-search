@@ -191,7 +191,10 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
             "launcher" | "search" => {
                 let _ = draw_launcher(&cv, &t, &mut m, &mut icons, w as f32, h as f32, s, lay.apps_isl.y, Some(&blurred));
             }
-            "start" | "start-all" | "start-letters" | "start-power" | "start-menu" | "start-search" | "start-folder" | "start-folders" => {
+            "start" | "start-all" | "start-letters" | "start-power" | "start-menu" | "start-search" | "start-folder" | "start-folders" | "start-drag-gap" | "start-drag-row" | "start-drag-merge" | "start-drag-folder" | "start-drag-out" => {
+                // a carried tile (pictures of the drop marks): gap/row = between two tiles, merge = on a tile,
+                // folder = a new place inside the open folder, out = carried out of the folder to the main grid
+                let drag = o.panel.strip_prefix("start-drag-");
                 if o.panel == "start-all" || o.panel == "start-letters" {
                     m.start_view = StartView::AllApps;
                     m.letters = o.panel == "start-letters";
@@ -199,7 +202,7 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
                 if o.panel == "start-search" {
                     m.start_view = StartView::Search;
                 }
-                if o.panel == "start-folder" || o.panel == "start-folders" {
+                if o.panel == "start-folder" || o.panel == "start-folders" || matches!(drag, Some("folder" | "out")) {
                     // in memory only: a folder made of pins 2..4 (bar.json is not written by shots)
                     let ids: Vec<String> = m.cfg.start_pins.clone().unwrap_or_default().into_iter().skip(1).take(3).collect();
                     if let Some(first) = ids.first() {
@@ -209,7 +212,7 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
                         }
                         let _ = m.cfg.rename_folder(&name, "Dev tools");
                     }
-                    if o.panel == "start-folder" {
+                    if o.panel == "start-folder" || drag == Some("folder") {
                         m.start_view = StartView::Folder(1);
                     }
                 }
@@ -225,7 +228,32 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
                     let id = crate::pages::start_pins(&m).get(1).map(|x| x.0.clone()).unwrap_or_default();
                     m.ctx = Some(Ctx { rows: vec![("Open".into(), g::OPEN_EXT, CtxAct::Launch(id.clone())), ("Run as administrator".into(), g::ADMIN, CtxAct::RunAdmin(id.clone())), ("Open file location".into(), g::FOLDER, CtxAct::Locate(id.clone())), (String::new(), 0, CtxAct::Separator), ("Unpin from Start".into(), g::UNPIN, CtxAct::UnpinStart(id.clone())), ("Move to front".into(), 0xE74A, CtxAct::MoveFirst(id.clone())), ("Unpin from the bar".into(), g::UNPIN, CtxAct::UnpinBar(id))], anchor: R::new(r.x + 40.0 * s, r.y + 50.0 * s, 0.0, 0.0), armed: None });
                 }
-                if m.ctx.is_some() {
+                if let Some(kind) = drag {
+                    let pins = crate::pages::start_pins(&m);
+                    let apps = m.cfg.folder_apps("Dev tools");
+                    let app = |id: &str| (id.to_string(), m.apps.iter().find(|a| a.id == id).map(|a| a.name.clone()).unwrap_or_default());
+                    let pin = |i: usize| pins.get(i).cloned().unwrap_or_default();
+                    // what is carried, the folder it is in / came out of, the tile the pointer is on and where on it
+                    let (it, folder, from, on, fx) = match kind {
+                        "folder" => (app(apps.first().map(String::as_str).unwrap_or("")), Some("Dev tools".to_string()), None, anchor(Hit::FolderApp(2)), 0.9),
+                        "out" => (app(apps.first().map(String::as_str).unwrap_or("")), None, Some("Dev tools".to_string()), anchor(Hit::StartApp(3)), 0.08),
+                        "merge" => (pin(0), None, None, anchor(Hit::StartApp(4)), 0.5),
+                        "row" => (pin(0), None, None, anchor(Hit::StartApp(6)), 0.08),
+                        _ => (pin(0), None, None, anchor(Hit::StartApp(3)), 0.92),
+                    };
+                    let (x, y) = (on.x + on.w * fx, on.y + on.h * 0.55);
+                    let (grid, hole) = match &folder {
+                        Some(_) => (m.fgrid, apps.iter().position(|a| *a == it.0)),
+                        None => (m.sgrid, pins.iter().position(|p| p.0 == it.0)),
+                    };
+                    let at = grid.map(|g| g.drop_at(x, y, hole, folder.is_none(), DropAt::None)).unwrap_or_default();
+                    let now = std::time::Instant::now();
+                    let since = now.checked_sub(std::time::Duration::from_secs(1)).unwrap_or(now);
+                    m.sdrag = Some(SDrag { id: it.0, name: it.1, folder, from, x0: x, y0: y, x, y, grab: (on.w * 0.5, on.h * 0.45), size: (on.w, on.h), moved: true, at, since, out: None, bar_at: None });
+                    // every mark at its full size (the first draw fixed the resting values)
+                    m.fx = Fx::default();
+                }
+                if m.ctx.is_some() || m.sdrag.is_some() {
                     cv.bitmap(&back_bmp, R::new(0.0, 0.0, w as f32, h as f32), 1.0);
                     draw_bar(&cv, &t, &mut m, &mut icons, &dock, &lay, s, Some(&blurred), Some(Hit::Start));
                     let _ = draw_start(&cv, &t, &mut m, &mut icons, w as f32, s, lay.apps_isl, Some(&blurred));

@@ -23,6 +23,8 @@ pub const START_W: f32 = 616.0;
 pub const COLS: usize = 6;
 const CELL_H: f32 = 90.0;
 const REC_H: f32 = 50.0;
+/// how far the two tiles next to a drop mark move aside
+const PART: f32 = 14.0;
 pub const ROW_H: f32 = 40.0;
 pub const LET_H: f32 = 34.0;
 /// pinned rows shown (more pins scroll into a third row)
@@ -467,6 +469,10 @@ pub fn draw_start(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, 
         icon_button(cv, t, m, r, *gl, Hit::Foot(i), t.text, s);
         hits.push((r, Hit::Foot(i)));
     }
+    // a carried tile floats over the whole page (the views slide under it)
+    if let Some(d) = m.sdrag.clone().filter(|d| d.moved) {
+        carried_tile(cv, t, m, icons, &d, s);
+    }
     // 4. an in-page menu on top of everything: its rows are hit first
     let (_, ch) = draw_ctx(cv, t, m, panel, s);
     if !ch.is_empty() {
@@ -816,15 +822,35 @@ fn draw_folder(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, pin
     let ch = (CELL_H * s).round();
     // as many rows as the middle part holds (three at 100%)
     let rows_fit = ((content_h(m, s) - 40.0 * s) / ch).floor().max(1.0) as usize;
-    let carried = m.sdrag.clone().filter(|d| d.moved && d.folder.is_some());
+    let grid = SGrid { x: gx, y: gy, cw: cell_w, ch, n: apps.len().min(rows_fit * COLS), cols: COLS };
+    m.fgrid = Some(grid);
+    // one of its apps is carried: inside it (a new place here), or already out of it (it stays hidden meanwhile)
+    let drag = m.sdrag.clone().filter(|d| d.moved);
+    let carried = drag.clone().filter(|d| d.folder.as_deref() == Some(fname.as_str()));
+    let away = drag.filter(|d| d.folder.as_deref() == Some(fname.as_str()) || d.from.as_deref() == Some(fname.as_str())).map(|d| d.id);
+    let hole = carried.as_ref().and_then(|d| apps.iter().position(|a| *a == d.id));
+    let gap = carried.as_ref().and_then(|d| d.gap(hole));
+    let stay = carried.as_ref().is_some_and(|d| matches!(d.at, DropAt::Gap { at, .. } if SGrid::stays(at, hole)));
+    // the folder's box shows while an app is carried in it: outside the box the app comes out (the box dims)
+    let leaving = carried.as_ref().is_some_and(|d| d.out.is_some());
+    let bk = m.fx.get("fa:box", if carried.is_none() { 0.0 } else if leaving { 0.4 } else { 1.0 }, 0.16);
+    if bk > 0.001 {
+        let b = grid.bounds().inset(-6.0 * s, -4.0 * s).snap();
+        cv.fill_round(b, 16.0 * s, t.tile.a(t.tile.3 * 0.5 * bk));
+        cv.stroke_round(b, 16.0 * s, t.tile_border.a(t.tile_border.3 * bk), 1.0);
+    }
+    drop_marks(cv, t, m, &grid, "fa", hole, gap, stay, s);
     for (i, aid) in apps.iter().enumerate().take(rows_fit * COLS) {
         let Some(a) = m.apps.iter().find(|a| &a.id == aid).cloned() else { continue };
         let r0 = R::new(gx + (i % COLS) as f32 * cell_w, gy + (i / COLS) as f32 * ch, cell_w, ch).inset(2.0 * s, 1.0 * s).snap();
         hits.push((r0, Hit::FolderApp(i)));
-        let r = R::new((gx + m.fx.get(&format!("fa:{aid}:x"), r0.x - gx, 0.18)).round(), (gy + m.fx.get(&format!("fa:{aid}:y"), r0.y - gy, 0.18)).round(), r0.w, r0.h);
-        if carried.as_ref().is_some_and(|d| &d.id == aid) {
+        // the tiles next to the drop mark move aside a little
+        let part = m.fx.get(&format!("fa:{aid}:n"), grid.part(i, gap) * PART * s, 0.16);
+        let r = R::new((gx + m.fx.get(&format!("fa:{aid}:x"), r0.x - gx, 0.18) + part).round(), (gy + m.fx.get(&format!("fa:{aid}:y"), r0.y - gy, 0.18)).round(), r0.w, r0.h);
+        if away.as_ref() == Some(aid) {
             continue;
         }
+        landing_plate(cv, t, m, aid, r, s);
         let sel = m.sel == i && carried.is_none();
         plate(cv, t, m, r, Hit::FolderApp(i), sel, 12.0 * s);
         if sel {
@@ -836,35 +862,96 @@ fn draw_folder(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, pin
         icon_or_letter(cv, t, m, icons, &format!("app:{}", a.id), &a.name, ir, s);
         cv.text_wrap(&a.name, R::new(r.x + 3.0 * s, r.y + 52.0 * s, r.w - 6.0 * s, 32.0 * s), 12.0 * s, 400, t.text, 2);
     }
-    if let Some(d) = &carried {
-        carried_tile(cv, t, m, icons, d, s);
-    }
     (hits, sel_rect)
 }
 
-/// The tile under the pointer while it is carried: lifted (a shadow, a little bigger); out of its folder it fades.
+/// The marks of a carried tile on a grid: a soft plate at its own place (it goes back there; an accent rim when it
+/// would stay) and a line between the two tiles it would land between. Each grows in and fades out.
+#[allow(clippy::too_many_arguments)]
+fn drop_marks(cv: &Canvas, t: &Theme, m: &mut Model, g: &SGrid, pre: &str, hole: Option<usize>, gap: Option<(usize, bool)>, stay: bool, s: f32) {
+    // only while a tile is carried, and a moment after it is let go (the marks fade out)
+    if !(m.sdrag.as_ref().is_some_and(|d| d.moved) || m.sdrag_end.as_ref().is_some_and(|e| e.0.elapsed().as_secs_f32() < 0.3)) {
+        return;
+    }
+    let on = m.fx.get(&format!("{pre}:hs"), if stay { 1.0 } else { 0.0 }, 0.16);
+    for i in 0..g.n {
+        let k = m.fx.get(&format!("{pre}:h{i}"), if hole == Some(i) { 1.0 } else { 0.0 }, 0.16);
+        if k > 0.001 {
+            let r = g.cell(i).inset(8.0 * s, 6.0 * s).snap();
+            cv.fill_round(r, 12.0 * s, t.tile.a(t.tile.3 * 0.6 * k));
+            cv.stroke_round(r, 12.0 * s, t.tile_border.mix(t.accent, on).a((t.tile_border.3 + (0.8 - t.tile_border.3) * on) * k), 1.0 + 0.5 * s * on);
+        }
+    }
+    let w = (3.0 * s).round().max(2.0);
+    for at in 0..=g.n {
+        for tail in [false, true] {
+            // a row's end and the next row's start are one place with two marks; elsewhere one
+            let pos = g.mark(at, tail);
+            if tail && pos == g.mark(at, false) {
+                continue;
+            }
+            let lit = gap.is_some_and(|(a, tl)| a == at && g.mark(a, tl) == pos);
+            let k = m.fx.get(&format!("{pre}:g{at}{}", if tail { "t" } else { "" }), if lit { 1.0 } else { 0.0 }, 0.16);
+            if k > 0.001 {
+                let h = 60.0 * s * (0.3 + 0.7 * k);
+                let r = R::new((pos.0 - w / 2.0).round(), pos.1 + g.ch / 2.0 - h / 2.0, w, h);
+                cv.fill_round(r.inset(-3.0 * s, -3.0 * s), w / 2.0 + 3.0 * s, t.accent.a(0.2 * k));
+                cv.fill_round(r, w / 2.0, t.accent.a(k));
+            }
+        }
+    }
+}
+
+/// A tile that was just let go: its lifted plate fades while the tile glides from the pointer to its place.
+fn landing_plate(cv: &Canvas, t: &Theme, m: &Model, id: &str, r: R, s: f32) {
+    let Some((t0, _)) = m.sdrag_end.as_ref().filter(|e| e.1 == id) else { return };
+    let k = 1.0 - (t0.elapsed().as_secs_f32() / 0.18).min(1.0);
+    if k > 0.001 {
+        let rr = r.inset(-3.0 * s * k, -3.0 * s * k);
+        cv.shadow(rr, 14.0 * s, 6.0 * s * k, 16.0 * s, 0.28 * k);
+        cv.fill_round(rr, 14.0 * s, t.solid.mix(t.accent, 0.22).a(0.96 * k));
+        cv.stroke_round(rr, 14.0 * s, t.tile_border.a(t.tile_border.3 * k), 1.0);
+    }
+}
+
+/// The tile under the pointer while it is carried: lifted (a shadow, a little bigger). While a drop mark shows, it
+/// turns to glass (the plate thins out, the name goes), so the line between two tiles, or the tile it would make a
+/// folder with, is seen under it; on that tile it also shrinks a little. Over the bar it fades.
 fn carried_tile(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, d: &SDrag, s: f32) {
-    let r = R::new(d.x - d.grab.0, d.y - d.grab.1, d.size.0, d.size.1).inset(-3.0 * s, -3.0 * s);
-    let a = if d.out || d.bar_at.is_some() { 0.6 } else { 1.0 };
-    cv.shadow(r, 14.0 * s, 6.0 * s, 16.0 * s, 0.28 * a);
-    cv.fill_round(r, 14.0 * s, t.tile.mix(t.accent_soft, 0.35).a(0.96 * a));
-    cv.stroke_round(r, 14.0 * s, t.tile_border, 1.0);
+    let hole = match &d.folder {
+        Some(f) => m.cfg.folder_apps(f).iter().position(|a| *a == d.id),
+        None => start_pins(m).iter().position(|p| p.0 == d.id),
+    };
+    let mk = m.fx.get("sd:m", if d.merge_on().is_some() { 1.0 } else { 0.0 }, 0.16);
+    let gk = m.fx.get("sd:g", if d.gap(hole).is_some() { 1.0 } else { 0.0 }, 0.16);
+    let see = mk.max(gk);
+    let grow = (7.0 * mk - 3.0) * s;
+    let r = R::new(d.x - d.grab.0, d.y - d.grab.1, d.size.0, d.size.1).inset(grow, grow);
+    let a = if d.bar_at.is_some() { 0.6 } else { 1.0 };
+    let pa = a * (1.0 - 0.78 * see);
+    cv.shadow(r, 14.0 * s, 6.0 * s, 16.0 * s, 0.28 * pa);
+    cv.fill_round(r, 14.0 * s, t.solid.mix(t.accent, 0.22).a(0.96 * pa));
+    cv.stroke_round(r, 14.0 * s, t.tile_border.a(t.tile_border.3 * (1.0 + see)), 1.0);
     let isz = (34.0 * s).round();
     if let Some(fname) = d.id.strip_prefix(FOLDER) {
         let fr = R::new((r.cx() - 23.0 * s).round(), r.y + (7.0 * s).round(), (46.0 * s).round(), (46.0 * s).round());
         folder_icon(cv, t, m, icons, fname, fr, s);
     } else {
-        let ir = R::new((r.cx() - isz / 2.0).round(), r.y + (15.0 * s).round(), isz, isz);
+        let ir = R::new((r.cx() - isz / 2.0).round(), r.y + ((15.0 - 4.0 * mk) * s).round(), isz, isz);
         icon_or_letter(cv, t, m, icons, &format!("app:{}", d.id), &d.name, ir, s);
     }
-    cv.text_wrap(&d.name, R::new(r.x + 3.0 * s, r.y + 55.0 * s, r.w - 6.0 * s, 32.0 * s), 12.0 * s, 500, t.text.a(a), 2);
+    let ta = a * (1.0 - see);
+    if ta > 0.01 {
+        cv.text_wrap(&d.name, R::new(r.x + 3.0 * s, r.y + (55.0 - 9.0 * mk) * s, r.w - 6.0 * s, 32.0 * s), 12.0 * s, 500, t.text.a(ta), 2);
+    }
 }
 
 /// A folder tile: a rounded box with up to four of its apps' icons.
 fn folder_icon(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, name: &str, r: R, s: f32) {
     cv.fill_round(r, 9.0 * s, t.tile);
     cv.stroke_round(r, 9.0 * s, t.tile_border, 1.0);
-    let apps = m.cfg.folder_apps(name);
+    let out = m.sdrag.as_ref().filter(|d| d.moved && d.from.as_deref() == Some(name)).map(|d| d.id.clone());
+    let apps: Vec<String> = m.cfg.folder_apps(name).into_iter().filter(|a| out.as_ref() != Some(a)).collect();
     let isz = ((r.w - 10.0 * s) / 2.0).floor();
     for (k, id) in apps.iter().take(4).enumerate() {
         let x = r.x + 4.0 * s + (k % 2) as f32 * (isz + 2.0 * s);
@@ -894,19 +981,28 @@ fn draw_home(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, ix: f
     if pins.is_empty() {
         cv.text("No pinned apps", R::new(ix + 4.0 * s, gy, iw, ch), 13.0 * s, 400, Align::Left, t.text3);
     }
+    let grid = SGrid { x: gx, y: gy, cw: cell_w, ch, n: np, cols: COLS };
+    m.sgrid = Some(grid);
+    // a carried tile (its own place stays empty; an app carried out of a folder has none here)
     let carried = m.sdrag.clone().filter(|d| d.moved && d.folder.is_none());
-    let merge_on = carried.as_ref().and_then(|d| d.merge_on().map(String::from));
+    let hole = carried.as_ref().and_then(|d| pins.iter().position(|p| p.0 == d.id));
+    let merge_on = carried.as_ref().and_then(|d| d.merge_on());
+    let gap = carried.as_ref().and_then(|d| d.gap(hole));
+    let stay = carried.as_ref().is_some_and(|d| matches!(d.at, DropAt::Gap { at, .. } if SGrid::stays(at, hole)));
+    drop_marks(cv, t, m, &grid, "sp", hole, gap, stay, s);
     for (i, (id, name)) in pins.iter().enumerate() {
         let r0 = R::new(gx + (i % COLS) as f32 * cell_w, gy + (i / COLS) as f32 * ch, cell_w, ch).inset(2.0 * s, 1.0 * s).snap();
         hits.push((r0, Hit::StartApp(i)));
-        // a tile slides to its new place (a drag reorders the pins)
+        // a tile slides to its new place (a drop reorders the pins); the tiles next to the drop mark move aside
         // (eased relative to the grid: a view sliding sideways moves the grid at once)
-        let r = R::new((gx + m.fx.get(&format!("sp:{id}:x"), r0.x - gx, 0.18)).round(), (gy + m.fx.get(&format!("sp:{id}:y"), r0.y - gy, 0.18)).round(), r0.w, r0.h);
-        if carried.as_ref().is_some_and(|d| &d.id == id) {
+        let part = m.fx.get(&format!("sp:{id}:n"), grid.part(i, gap) * PART * s, 0.16);
+        let r = R::new((gx + m.fx.get(&format!("sp:{id}:x"), r0.x - gx, 0.18) + part).round(), (gy + m.fx.get(&format!("sp:{id}:y"), r0.y - gy, 0.18)).round(), r0.w, r0.h);
+        if hole == Some(i) {
             continue;
         }
+        landing_plate(cv, t, m, id, r, s);
         // the tile the carried app rests on: a ring grows (dropped now, the two make a folder)
-        let mk = m.fx.get(&format!("sp:{id}:m"), if merge_on.as_deref() == Some(id.as_str()) { 1.0 } else { 0.0 }, 0.16);
+        let mk = m.fx.get(&format!("sp:{id}:m"), if merge_on == Some(i) { 1.0 } else { 0.0 }, 0.16);
         if mk > 0.001 {
             let rr = r.inset(-3.0 * s * mk, -3.0 * s * mk);
             cv.fill_round(rr, 14.0 * s, t.accent.a(0.18 * mk));
@@ -928,9 +1024,6 @@ fn draw_home(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, ix: f
         }
         // long names wrap to a second line instead of being cut short
         cv.text_wrap(name, R::new(r.x + 3.0 * s, r.y + 52.0 * s, r.w - 6.0 * s, 32.0 * s), 12.0 * s, 400, t.text, 2);
-    }
-    if let Some(d) = &carried {
-        carried_tile(cv, t, m, icons, d, s);
     }
     // recent files
     let ry0 = gy + pin_rows(np) as f32 * ch + (14.0 * s).round();

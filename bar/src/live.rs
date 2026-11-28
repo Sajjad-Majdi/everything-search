@@ -3431,7 +3431,8 @@ impl App {
             || self.m.ctx_t0.is_some_and(|t| t.elapsed().as_secs_f32() < 0.17)
             || self.m.ctx_out.as_ref().is_some_and(|(_, t)| t.elapsed().as_secs_f32() < 0.13);
         if self.m.sdrag.as_ref().is_some_and(|d| d.moved) {
-            // a carried tile: resting on another one forms a folder or takes its place, with no pointer move
+            // a carried tile: resting on another one arms the folder ring, and resting outside its open folder
+            // takes it out, with no pointer move
             self.sdrag_tick();
             moving = true;
         }
@@ -3452,10 +3453,11 @@ impl App {
         moving
     }
 
-    /// No carried Start tile and no mark on the bar (a page that closes mid-drag keeps the order so far).
+    /// No carried Start tile and no mark on the bar (a page that closes mid-drag changes nothing: a tile takes its
+    /// new place only when it is let go).
     fn drop_drag_state(&mut self) {
-        if self.m.sdrag.take().is_some_and(|d| d.moved) {
-            self.m.cfg.save();
+        if let Some(d) = self.m.sdrag.take().filter(|d| d.moved) {
+            self.end_carry(&d);
         }
         if let Some(d) = self.m.qdrag.take().filter(|d| d.moved) {
             self.qdrag_commit(&d);
@@ -3580,18 +3582,45 @@ impl App {
             }
             _ => return,
         };
-        self.m.sdrag = Some(SDrag { id, name, folder, x0: x, y0: y, x, y, grab: (x - r.x, y - r.y), size: (r.w, r.h), moved: false, over: None, out: false, bar_at: None });
+        self.m.sdrag = Some(SDrag { id, name, folder, from: None, x0: x, y0: y, x, y, grab: (x - r.x, y - r.y), size: (r.w, r.h), moved: false, at: DropAt::None, since: std::time::Instant::now(), out: None, bar_at: None });
     }
 
-    /// Where the carried Start tile is now: over the bar (pin there), out of its folder, resting on a tile's middle
-    /// (a folder forms on drop) or edge (it takes that place after a moment).
+    /// The carried tile is let go (or the drag is dropped): it glides from the pointer to its place while its lifted
+    /// plate and the marks fade.
+    fn end_carry(&mut self, d: &SDrag) {
+        let (grid, pre) = if d.folder.is_some() { (self.m.fgrid, "fa") } else { (self.m.sgrid, "sp") };
+        if let Some(g) = grid {
+            self.m.fx.snap(&format!("{pre}:{}:x", d.id), d.x - d.grab.0 - g.x);
+            self.m.fx.snap(&format!("{pre}:{}:y", d.id), d.y - d.grab.1 - g.y);
+        }
+        self.m.sdrag_end = Some((std::time::Instant::now(), d.id.clone()));
+        self.m.fx.keep(0.3);
+        start_anim();
+    }
+
+    /// Esc, or the capture taken away, while a Start tile is carried: nothing changes, the tile goes back.
+    fn cancel_carry(&mut self) -> bool {
+        let Some(d) = self.m.sdrag.take() else { return false };
+        if !d.moved {
+            return false;
+        }
+        self.end_carry(&d);
+        if self.m.dock_drop.take().is_some() {
+            self.paint_all();
+        }
+        self.paint_panel();
+        true
+    }
+
+    /// Where the carried Start tile is now: over the bar (pin there), outside its open folder's box (after a moment
+    /// it comes out and the main grid shows under it), on a tile's middle (the two make a folder when it is let go)
+    /// or between two tiles (it lands there). No tile takes a new place before the drop, so nothing moves away from
+    /// the pointer.
     fn sdrag_tick(&mut self) {
         let Some(mut d) = self.m.sdrag.clone() else { return };
         let Some(p) = self.panel.as_ref() else { return };
         let bar = p.bar;
-        let page_hits = p.hits.clone();
         let page_origin = p.origin;
-        let page_rect = p.rect;
         let Some(b) = self.bars.get(bar) else { return };
         let s = b.mon.scale();
         let (isl, origin, lay_hits, dock) = (b.lay.apps_isl, b.origin, b.lay.hits.clone(), b.dock.clone());
@@ -3619,68 +3648,57 @@ impl App {
             self.m.dock_drop = bar_mark;
             self.paint_bar(bar);
         }
-        // 2. the tile under the pointer
-        let tiles: Vec<(R, usize)> = page_hits.iter().filter_map(|(r, h)| match (h, &d.folder) {
-            (Hit::StartApp(k), None) => Some((*r, *k)),
-            (Hit::FolderApp(k), Some(_)) => Some((*r, *k)),
-            _ => None,
-        }).collect();
-        let ids: Vec<String> = match &d.folder {
-            None => start_pins(&self.m).into_iter().map(|p| p.0).collect(),
-            Some(f) => self.m.cfg.folder_apps(f),
-        };
-        if let Some(_f) = &d.folder {
-            // out of the folder's grid (with some room): dropped there, it leaves the folder
-            let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
-            for (r, _) in &tiles {
-                x0 = x0.min(r.x);
-                y0 = y0.min(r.y);
-                x1 = x1.max(r.r());
-                y1 = y1.max(r.b());
+        let now = std::time::Instant::now();
+        // 2. an app carried in its open folder: outside the folder's box (some room around it) for a moment, it
+        // comes out; the main grid slides in and the drag goes on there
+        if let (Some(f), Some(g)) = (d.folder.clone(), self.m.fgrid) {
+            let inside = g.bounds().inset(-10.0 * s, -0.2 * g.ch).has(d.x, d.y);
+            d.out = if inside { None } else { d.out.or(Some(now)) };
+            if d.out.is_some_and(|t| t.elapsed().as_secs_f32() >= 0.18) {
+                d.from = Some(f);
+                d.folder = None;
+                d.out = None;
+                d.at = DropAt::None;
+                d.since = now;
+                self.m.sdrag = Some(d);
+                self.start_view(StartView::Home);
+                return;
             }
-            // up over the folder's name and Back, or off the page: out (empty places in the grid stay in)
-            let page = page_rect.inset(16.0 * s, 16.0 * s);
-            d.out = !tiles.is_empty() && (d.y < y0 - 6.0 * s || !page.has(d.x, d.y));
-            let _ = (x0, x1, y1);
         }
-        let under = tiles.iter().find(|(r, _)| r.has(d.x, d.y)).and_then(|(r, k)| ids.get(*k).map(|id| (*r, id.clone())));
-        match under {
-            Some((r, id)) if id != d.id && !on_bar => {
-                // the icon's area (most of the tile) means "make a folder"; once armed it stays armed until the pointer
-                // leaves the tile, so the target never slides away under a pointer that wobbles to its edge
-                let armed = d.over.as_ref().is_some_and(|(o, _, mid)| *o == id && *mid);
-                let middle = armed || r.inset(r.w * 0.18, r.h * 0.12).has(d.x, d.y);
-                if !d.over.as_ref().is_some_and(|(o, _, mid)| *o == id && *mid == middle) {
-                    d.over = Some((id.clone(), std::time::Instant::now(), middle));
+        // 3. where it would go: a place between two tiles, or onto a tile (the grids as they were last drawn; while
+        // a view slides there is no place yet)
+        let sliding = self.m.view_t0.is_some_and(|t| t.elapsed().as_secs_f32() < 0.24);
+        let at = if on_bar || sliding || d.out.is_some() {
+            DropAt::None
+        } else {
+            match (&d.folder, self.m.start_view) {
+                (None, StartView::Home) => {
+                    let hole = start_pins(&self.m).iter().position(|p| p.0 == d.id);
+                    // a folder never goes into another folder
+                    let merge = !d.id.starts_with(FOLDER);
+                    self.m.sgrid.map(|g| g.drop_at(d.x, d.y, hole, merge, d.at)).unwrap_or_default()
                 }
-                // a folder never goes into another folder, and inside a folder there is no folder to form
-                let can_merge = d.folder.is_none() && !d.id.starts_with(FOLDER);
-                let rested = d.over.as_ref().map(|(_, t, _)| t.elapsed().as_secs_f32()).unwrap_or(0.0);
-                if (!middle || !can_merge) && rested >= 0.3 {
-                    // take its place
-                    let list: &mut Vec<String> = match &d.folder {
-                        None => self.m.cfg.start_pins.get_or_insert_with(Vec::new),
-                        Some(f) => match self.m.cfg.start_folders.iter_mut().find(|x| &x.0 == f) {
-                            Some(x) => &mut x.1,
-                            None => return,
-                        },
-                    };
-                    if let (Some(from), Some(to)) = (list.iter().position(|x| *x == d.id), list.iter().position(|x| *x == id)) {
-                        let v = list.remove(from);
-                        list.insert(to, v);
-                    }
-                    d.over = None;
+                (Some(f), StartView::Folder(_)) => {
+                    let hole = self.m.cfg.folder_apps(f).iter().position(|a| *a == d.id);
+                    self.m.fgrid.map(|g| g.drop_at(d.x, d.y, hole, false, d.at)).unwrap_or_default()
                 }
+                _ => DropAt::None,
             }
-            _ => d.over = None,
+        };
+        if at != d.at {
+            d.at = at;
+            d.since = now;
         }
         self.m.sdrag = Some(d);
     }
 
-    /// A carried Start tile let go: pinned to the bar, a folder made (or joined), out of its folder, or just its new
-    /// place (already taken while carried).
+    /// A carried Start tile let go: pinned to the bar, a folder made (or joined), its place between two tiles (out of
+    /// its folder when it was carried out of one), or a new place inside its folder. Beside every mark nothing
+    /// changes, but an app already carried out of its folder stays out (right after the folder).
     fn drop_carried(&mut self, d: SDrag) {
         let bar = self.panel.as_ref().map(|p| p.bar).unwrap_or(0);
+        self.end_carry(&d);
+        let mut home = false;
         if let Some(at) = d.bar_at {
             // the pinned app at that place on the bar: the new one goes before it
             let before = self.bars.get(bar).and_then(|b| b.dock.iter().filter(|x| x.pinned && x.app_id.as_deref() != Some(d.id.as_str())).nth(at)).and_then(|x| x.app_id.clone());
@@ -3691,24 +3709,52 @@ impl App {
                 None => pins.push(d.id.clone()),
             }
             self.m.cfg.pins_set = true;
-        } else if let Some(target) = d.merge_on().map(String::from) {
-            match target.strip_prefix(FOLDER) {
-                Some(name) => self.m.cfg.add_to_folder(&d.id, name),
-                None => {
-                    let name = self.m.cfg.new_folder(&target);
-                    self.m.cfg.add_to_folder(&d.id, &name);
+        } else {
+            // the two tiles of a place between: the one after it and the one before it, as shown
+            let around = |ids: &[String], at: usize| (ids.get(at).cloned(), at.checked_sub(1).and_then(|i| ids.get(i)).cloned());
+            match (d.at, &d.folder) {
+                (DropAt::Onto(k), None) => {
+                    let target = start_pins(&self.m).get(k).map(|p| p.0.clone()).unwrap_or_default();
+                    match target.strip_prefix(FOLDER) {
+                        // back on the folder it was carried out of: it stays in it
+                        Some(name) if d.from.as_deref() == Some(name) => {}
+                        Some(name) => self.m.cfg.add_to_folder(&d.id, name),
+                        None if !target.is_empty() && target != d.id => {
+                            let name = self.m.cfg.new_folder(&target);
+                            self.m.cfg.add_to_folder(&d.id, &name);
+                        }
+                        None => {}
+                    }
                 }
-            }
-        } else if let (true, Some(f)) = (d.out, &d.folder) {
-            self.m.cfg.remove_from_folder(&d.id, f);
-            // the folder may be gone (it held only this app): back home
-            if !self.m.cfg.start_folders.iter().any(|x| &x.0 == f) {
-                self.m.start_view = StartView::Home;
-                self.m.view_t0 = Some(std::time::Instant::now());
+                (DropAt::Gap { at, .. }, None) => {
+                    let ids: Vec<String> = start_pins(&self.m).into_iter().map(|p| p.0).collect();
+                    let (before, after) = around(&ids, at);
+                    self.m.cfg.place_start(&d.id, before.as_deref(), after.as_deref());
+                }
+                (DropAt::Gap { at, .. }, Some(f)) => {
+                    let (before, after) = around(&self.m.cfg.folder_apps(f), at);
+                    self.m.cfg.place_in_folder(&d.id, f, before.as_deref(), after.as_deref());
+                }
+                (DropAt::None, None) => {
+                    if let Some(f) = &d.from {
+                        self.m.cfg.remove_from_folder(&d.id, f);
+                    }
+                }
+                // let go outside the folder's box before the main grid came: out, and the main grid shows where
+                (DropAt::None, Some(f)) if d.out.is_some() => {
+                    self.m.cfg.remove_from_folder(&d.id, f);
+                    home = true;
+                }
+                _ => {}
             }
         }
         self.m.cfg.save();
         self.m.dock_drop = None;
+        // the open folder is gone (its last app came out), or an app left it: back home
+        let gone = matches!(self.m.start_view, StartView::Folder(i) if !start_pins(&self.m).get(i).is_some_and(|p| p.0.starts_with(FOLDER)));
+        if (home || gone) && matches!(self.m.start_view, StartView::Folder(_)) {
+            self.start_view(StartView::Home);
+        }
         start_anim();
         self.paint_all();
         self.paint_panel();
@@ -5046,13 +5092,9 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             if let Some(d) = a.m.qdrag.take().filter(|d| d.moved) {
                 a.drop_qdrag(d);
             }
-            // a carried tile whose capture was taken away: the order so far is kept, nothing else happens
-            if a.m.sdrag.take().is_some_and(|d| d.moved) {
-                a.m.cfg.save();
-                if a.m.dock_drop.take().is_some() {
-                    a.paint_all();
-                }
-                a.paint_panel();
+            // a carried tile whose capture was taken away: nothing changes, it goes back
+            if !a.cancel_carry() {
+                a.m.sdrag = None;
             }
         })
         .is_some(),
@@ -5288,6 +5330,14 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                 _ => None,
             };
             a.m.caret = true;
+            // Esc while a Start tile is carried: the drag is dropped, the page stays
+            if k == VK_ESCAPE && a.m.sdrag.as_ref().is_some_and(|d| d.moved) {
+                a.cancel_carry();
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+                return;
+            }
             // a page's text box: Enter keeps it (the AI prompt makes the picture), Esc drops it, the rest edits
             if let Some(which) = a.m.edit.as_ref().map(|e| e.0) {
                 match k {
@@ -5695,6 +5745,25 @@ enum Step {
     Press(fn(&Hit) -> bool),
     DragTo(fn(&Hit) -> bool, i8),
     Release,
+    /// move to a thing and let go at once (no rest there)
+    Flick(fn(&Hit) -> bool, i8),
+    /// remember the Start pins and folders / compare them with what is there now (logs ok or FAIL)
+    Snap,
+    Expect(&'static str, fn(&StSnap, &StSnap) -> bool),
+}
+
+/// The Start page's pins as shown, and its folders.
+type StSnap = (Vec<String>, Vec<(String, Vec<String>)>);
+static ST_SNAP: Mutex<Option<StSnap>> = Mutex::new(None);
+
+/// The list after item `from` was let go at place `at` (0..=len, counted with the item still in its place).
+fn st_moved(v: &[String], from: usize, at: usize) -> Vec<String> {
+    let mut o = v.to_vec();
+    if from < o.len() {
+        let x = o.remove(from);
+        o.insert(if at > from { at - 1 } else { at }.min(o.len()), x);
+    }
+    o
 }
 
 fn selftest_steps() -> Vec<Step> {
@@ -5862,29 +5931,117 @@ fn selftest_steps() -> Vec<Step> {
         Key(VK_BACK),
         Ungroup,
         Check("ungrouped"),
-        // drag and drop on the Start page (Sajjad 2026-11-28): a new place, a folder, out of the folder
+        // drag and drop on the Start page (Sajjad 2026-11-28). A tile's left and right quarters mean "between these
+        // two", its middle "a folder"; a tile takes its new place only when it is let go.
+        // 1. forward: tile 0 let go on the right quarter of tile 2 lands between tiles 2 and 3
+        Snap,
         Press(|h| matches!(h, Hit::StartApp(0))),
         DragTo(|h| matches!(h, Hit::StartApp(2)), 40),
-        DragTo(|h| matches!(h, Hit::StartApp(2)), 42),
+        Check("mark between 2 and 3"),
         Release,
-        Check("dragged to a new place"),
+        Expect("dropped forward between two", |b, a| a.0 == st_moved(&b.0, 0, 3) && a.1 == b.1),
+        // 2. back: tile 4 on the left quarter of tile 1
+        Snap,
+        Press(|h| matches!(h, Hit::StartApp(4))),
+        DragTo(|h| matches!(h, Hit::StartApp(1)), -40),
+        Release,
+        Expect("dropped back between two", |b, a| a.0 == st_moved(&b.0, 4, 1)),
+        // 3. the start of the second row: between tiles 5 and 6
+        Snap,
+        Press(|h| matches!(h, Hit::StartApp(0))),
+        DragTo(|h| matches!(h, Hit::StartApp(6)), -40),
+        Check("mark at a row start"),
+        Release,
+        Expect("dropped at a row start", |b, a| a.0 == st_moved(&b.0, 0, 6)),
+        // 4. after the last tile: the end
+        Snap,
+        Press(|h| matches!(h, Hit::StartApp(1))),
+        DragTo(|h| matches!(h, Hit::StartApp(11)), 40),
+        Release,
+        Expect("dropped at the end", |b, a| a.0 == st_moved(&b.0, 1, b.0.len())),
+        // 5. next to itself, far from the grid, and Esc: nothing changes
+        Snap,
+        Press(|h| matches!(h, Hit::StartApp(3))),
+        DragTo(|h| matches!(h, Hit::StartApp(4)), -40),
+        Check("mark at its own place"),
+        Release,
+        Press(|h| matches!(h, Hit::StartApp(3))),
+        DragTo(|h| matches!(h, Hit::User), 0),
+        Check("no mark far from the grid"),
+        Release,
+        Press(|h| matches!(h, Hit::StartApp(2))),
+        DragTo(|h| matches!(h, Hit::StartApp(4)), 40),
+        Key(VK_ESCAPE),
+        Release,
+        Check("drag dropped by Esc"),
+        Expect("nothing changed", |b, a| a == b),
+        // 6. a folder: tile 0 let go on the middle of tile 1; then tile 2 joins it
+        Snap,
         Press(|h| matches!(h, Hit::StartApp(0))),
         DragTo(|h| matches!(h, Hit::StartApp(1)), 0),
-        DragTo(|h| matches!(h, Hit::StartApp(1)), 1),
-        DragTo(|h| matches!(h, Hit::StartApp(1)), 2),
+        Check("folder mark"),
         Release,
-        Check("folder made by dragging"),
+        Expect("folder made by dragging", |b, a| a.1.len() == 1 && a.1[0].1 == [b.0[1].clone(), b.0[0].clone()] && a.0[0].starts_with(FOLDER) && a.0[1..] == b.0[2..]),
+        Snap,
+        Press(|h| matches!(h, Hit::StartApp(2))),
+        DragTo(|h| matches!(h, Hit::StartApp(0)), 0),
+        Release,
+        Expect("joined the folder", |b, a| a.1.len() == 1 && a.1[0].1.len() == 3 && a.1[0].1[2] == b.0[2] && a.0.len() + 1 == b.0.len()),
+        // 7. inside the open folder: a new order
         Click(|h| matches!(h, Hit::StartApp(0))),
         Check("dragged folder open"),
+        Snap,
+        Press(|h| matches!(h, Hit::FolderApp(0))),
+        DragTo(|h| matches!(h, Hit::FolderApp(2)), 40),
+        Check("mark in the folder"),
+        Release,
+        Expect("new order in the folder", |b, a| a.1[0].1 == st_moved(&b.1[0].1, 0, 3) && a.0 == b.0),
+        // 8. out of the folder: outside its box the main grid comes back under the carried app, and it lands where
+        // the mark is
+        Snap,
         Press(|h| matches!(h, Hit::FolderApp(0))),
         DragTo(|h| matches!(h, Hit::BackBtn), 0),
-        DragTo(|h| matches!(h, Hit::BackBtn), 5),
+        Check("leaving the folder"),
+        Check("main grid under the carried app"),
+        DragTo(|h| matches!(h, Hit::StartApp(3)), -40),
+        Check("mark on the main grid"),
         Release,
-        Check("one dragged out"),
+        Expect("out of the folder to the marked place", |b, a| a.1[0].1[..] == b.1[0].1[1..] && a.0.len() == b.0.len() + 1 && a.0[3] == b.1[0].1[0] && a.0[..3] == b.0[..3] && a.0[4..] == b.0[3..]),
+        // 9. and back in, by letting it go on the folder
+        Snap,
+        Press(|h| matches!(h, Hit::StartApp(3))),
+        DragTo(|h| matches!(h, Hit::StartApp(0)), 0),
+        Release,
+        Expect("back into the folder", |b, a| a.1[0].1.len() == b.1[0].1.len() + 1 && a.0.len() + 1 == b.0.len()),
+        // 10. let go right outside the box, with no rest: out, right after its folder
+        Click(|h| matches!(h, Hit::StartApp(0))),
+        Check("folder open again"),
+        Snap,
+        Press(|h| matches!(h, Hit::FolderApp(0))),
+        Flick(|h| matches!(h, Hit::BackBtn), 0),
+        Check("flicked out"),
+        Check("home after the flick"),
+        Expect("flicked out of the folder", |b, a| a.0.get(1) == b.1[0].1.first() && a.1[0].1[..] == b.1[0].1[1..]),
+        // 11. the last two apps come out one by one: the folder goes away
+        Click(|h| matches!(h, Hit::StartApp(0))),
+        Check("folder of two open"),
         Press(|h| matches!(h, Hit::FolderApp(0))),
         DragTo(|h| matches!(h, Hit::BackBtn), 0),
-        DragTo(|h| matches!(h, Hit::BackBtn), 5),
+        Check("leaving the folder"),
+        Check("main grid under the carried app"),
+        DragTo(|h| matches!(h, Hit::StartApp(5)), 40),
         Release,
+        Check("one app left in the folder"),
+        Click(|h| matches!(h, Hit::StartApp(0))),
+        Check("folder of one open"),
+        Snap,
+        Press(|h| matches!(h, Hit::FolderApp(0))),
+        DragTo(|h| matches!(h, Hit::BackBtn), 0),
+        Check("leaving the folder"),
+        Check("main grid under the carried app"),
+        DragTo(|h| matches!(h, Hit::StartApp(0)), -40),
+        Release,
+        Expect("last app out, the folder is gone", |b, a| a.1.is_empty() && a.0.len() == b.0.len() && a.0.first() == b.1[0].1.first() && a.0[1..] == b.0[1..]),
         Check("folder emptied by dragging"),
         Char('n'),
         Char('o'),
@@ -5964,12 +6121,29 @@ impl App {
                 self.paint_panel();
                 "ungroup Work".into()
             }
+            Step::Snap => {
+                let now: StSnap = (start_pins(&self.m).into_iter().map(|x| x.0).collect(), self.m.cfg.start_folders.clone());
+                if let Ok(mut g) = ST_SNAP.lock() {
+                    *g = Some(now);
+                }
+                "snap".into()
+            }
+            Step::Expect(name, f) => {
+                let now: StSnap = (start_pins(&self.m).into_iter().map(|x| x.0).collect(), self.m.cfg.start_folders.clone());
+                let before = ST_SNAP.lock().ok().and_then(|g| g.clone()).unwrap_or_default();
+                // a wrong shape (a missing folder) is a failure too, not a crash
+                match std::panic::catch_unwind(|| f(&before, &now)) {
+                    Ok(true) => format!("expect {name}: ok"),
+                    _ => format!("expect {name}: FAIL, before {before:?}, now {now:?}"),
+                }
+            }
             Step::Check(name) => {
                 let p = self.panel.as_ref();
                 format!(
-                    "check {name}: page {:?}, view {:?}, sel {}, scope {}, query {:?}, hits {}, menu {}, letters {}, scroll {:.0}/{:.0}, rect {:?}, renaming {:?}, folders {:?}, qpage {:?}, best acts {}, pins {:?}, tile page {} of {}, carried {:?}, tiles {:?}",
+                    "check {name}: page {:?}, view {:?}, drag {:?}, sel {}, scope {}, query {:?}, hits {}, menu {}, letters {}, scroll {:.0}/{:.0}, rect {:?}, renaming {:?}, folders {:?}, qpage {:?}, best acts {}, pins {:?}, tile page {} of {}, carried {:?}, tiles {:?}",
                     p.map(|p| p.kind),
                     self.m.start_view,
+                    self.m.sdrag.as_ref().map(|d| (d.moved, d.at, d.folder.clone(), d.from.clone())),
                     self.m.sel,
                     self.m.scope,
                     self.m.query.text,
@@ -6040,6 +6214,16 @@ impl App {
                         post(h, WM_LBUTTONUP, 0, lp(0, 0));
                         "release".into()
                     }
+                    Step::Flick(f, dx) => match hits.iter().find(|(_, hh)| f(hh)) {
+                        Some((r, _)) => {
+                            let (x, y) = ((r.cx() + r.w * dx as f32 / 100.0 - rect.x) as i32, (r.cy() - rect.y) as i32);
+                            post(h, WM_MOUSEMOVE, 1, lp(x - 3, y));
+                            post(h, WM_MOUSEMOVE, 1, lp(x, y));
+                            post(h, WM_LBUTTONUP, 0, lp(x, y));
+                            format!("flick to {x},{y}")
+                        }
+                        None => "flick: nothing to point at".into(),
+                    },
                     Step::Move(f) | Step::Click(f) | Step::RClick(f) => match at(&hits, rect, f) {
                         Some((x, y)) => {
                             post(h, WM_MOUSEMOVE, 0, lp(x, y));
