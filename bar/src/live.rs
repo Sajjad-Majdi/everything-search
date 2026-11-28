@@ -695,6 +695,7 @@ impl App {
             // this island only: the window may be wider than it, and every other island has its own window
             cv.clip(pill);
             self.m.page_on = match self.panel.as_ref().filter(|p| p.bar == i).map(|p| p.kind) {
+                Some(PanelKind::Start) if self.m.start_view == StartView::Search => Some(Hit::Search),
                 Some(PanelKind::Start) => Some(Hit::Start),
                 Some(PanelKind::Launcher) => Some(Hit::Search),
                 _ => None,
@@ -1293,6 +1294,22 @@ impl App {
         self.m.ctx = None;
         self.m.hover = None;
         self.m.pressed = None;
+        self.mark_page_buttons();
+    }
+
+    /// Search is the Start page's own search (Sajjad 2026-11-28: no second search window): the Search button and
+    /// Win+S open Start in its search view, and close it when that view is already open.
+    fn toggle_search(&mut self, bar: usize) {
+        let here = self.panel.as_ref().is_some_and(|p| p.kind == PanelKind::Start && p.bar == bar);
+        if here && self.m.start_view == StartView::Search {
+            self.close_panel();
+            return;
+        }
+        if !here {
+            self.open_panel(PanelKind::Start, bar);
+        }
+        self.start_view(StartView::Search);
+        self.paint_panel();
         self.mark_page_buttons();
     }
 
@@ -2132,6 +2149,10 @@ impl App {
         }
         start_anim();
         self.paint_panel();
+        // the open-page mark moves between Start and Search
+        if (v == StartView::Search) != (old == StartView::Search) {
+            self.mark_page_buttons();
+        }
     }
 
     /// Typing goes to a search: the search page, or the Start page's search view.
@@ -4029,13 +4050,7 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                         a.open_panel(PanelKind::Start, i);
                     }
                 }
-                Hit::Search => {
-                    if open == Some((PanelKind::Launcher, i)) {
-                        a.close_panel();
-                    } else {
-                        a.open_panel(PanelKind::Launcher, i);
-                    }
-                }
+                Hit::Search => a.toggle_search(i),
                 Hit::Dock(d) => {
                     let page_open = a.panel.as_ref().is_some_and(|p| !matches!(p.kind, PanelKind::Preview(_)));
                     a.close_panel();
@@ -4497,7 +4512,11 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             let bar = a.bars.iter().position(|b| Some(b.mon.handle) == mon).unwrap_or(0);
             if wp.0 == 100 || wp.0 == 101 {
                 // Win+S: our search; Win+A: our Quick Settings (toggles like Windows)
-                let kind = if wp.0 == 100 { PanelKind::Launcher } else { PanelKind::Quick };
+                if wp.0 == 100 {
+                    a.toggle_search(bar);
+                    return;
+                }
+                let kind = PanelKind::Quick;
                 if a.kind() == Some(kind) {
                     a.close_panel();
                 } else {
