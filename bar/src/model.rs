@@ -449,6 +449,17 @@ pub fn remember_search(list: &mut Vec<String>, q: &str) {
     let _ = util::write_atomic(&util::data_dir().join("searches.json"), serde_json::to_string(list).unwrap_or_default().as_bytes());
 }
 
+/// A bar pin that is a file, a folder or a program by its path, not an app id: "path:<full path>".
+pub const PATH_PIN: &str = "path:";
+
+/// The name such a pin shows: the file or folder name (a shortcut or a program without its ending).
+pub fn path_pin_name(path: &str) -> String {
+    let p = std::path::Path::new(path);
+    let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let n = if ext == "lnk" || ext == "exe" { p.file_stem() } else { p.file_name() };
+    n.map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| path.to_string())
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct DockItem {
     pub key: String,
@@ -473,7 +484,22 @@ pub fn dock(pins: &[String], apps: &[App], wins: &[WinInfo], fg: isize, monitor:
         w.group == k || (!w.aumid.is_empty() && w.aumid == a.id) || (!a.path.is_empty() && w.exe.eq_ignore_ascii_case(&a.path))
     };
     for p in pins {
-        let Some(a) = apps.iter().find(|a| &a.id == p) else { continue };
+        let Some(a) = apps.iter().find(|a| &a.id == p) else {
+            // a file, folder or program pinned by its path (dropped on the bar)
+            if let Some(path) = p.strip_prefix(PATH_PIN) {
+                let mut it = DockItem { key: path.to_lowercase(), name: path_pin_name(path), icon: format!("exe:{path}"), app_id: Some(p.clone()), pinned: true, ..Default::default() };
+                for (i, w) in wins.iter().enumerate() {
+                    if !used[i] && w.exe.eq_ignore_ascii_case(path) {
+                        used[i] = true;
+                        it.windows.push(w.hwnd);
+                        it.active |= w.hwnd == fg;
+                        it.attention |= w.attention;
+                    }
+                }
+                out.push(it);
+            }
+            continue;
+        };
         let mut it = DockItem { key: a.group_key(), name: a.name.clone(), icon: format!("app:{}", a.id), app_id: Some(a.id.clone()), pinned: true, ..Default::default() };
         for (i, w) in wins.iter().enumerate() {
             if !used[i] && matches(a, w) {

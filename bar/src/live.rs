@@ -24,6 +24,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::PCWSTR;
 
+/// real drag and drop on the apps island (a child module: it works on the bar's own state)
+#[path = "dnd.rs"]
+mod dnd;
+
 const WM_STATUS: u32 = WM_APP + 10;
 const WM_APPS: u32 = WM_APP + 11;
 const WM_ACTS: u32 = WM_APP + 12;
@@ -159,6 +163,8 @@ const T_SELFTEST: usize = 6;
 const T_CARET: usize = 7;
 const T_SETTING: usize = 8;
 const T_AIWORK: usize = 9;
+/// the drag-and-drop test of a test copy (RTB_DND_TEST), once
+const T_DNDTEST: usize = 31;
 /// the language mark follows the foreground window's layout (a ~1 us check, so the mark changes at once)
 const T_LANG: usize = 10;
 /// a tooltip shows after the pointer rests 600 ms on a bar item
@@ -516,6 +522,10 @@ fn force_foreground(h: HWND) {
 
 /// Start an app on a worker: ShellExecute can take a while, and the UI thread must stay free.
 fn launch_bg(id: &str) {
+    // a pinned file or folder opens with the shell
+    if let Some(path) = id.strip_prefix(PATH_PIN) {
+        return shell_open(path);
+    }
     let id = id.to_string();
     std::thread::spawn(move || {
         let _c = util::Com::init();
@@ -562,6 +572,7 @@ impl App {
                 }
             }
             for i in b.isl {
+                dnd::revoke(i.surf.hwnd);
                 unsafe {
                     let _ = DestroyWindow(i.surf.hwnd);
                 }
@@ -628,6 +639,7 @@ impl App {
         // one window per island: add and remove to match the layout
         while b.isl.len() > pills.len() {
             if let Some(i) = b.isl.pop() {
+                dnd::revoke(i.surf.hwnd);
                 unsafe {
                     let _ = DestroyWindow(i.surf.hwnd);
                 }
@@ -640,6 +652,7 @@ impl App {
         while b.isl.len() < pills.len() {
             let Some(hwnd) = create_window(BAR_CLASS, WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, 0, 0, 1, 1) else { break };
             let Some(surf) = glass_surface(self.dev, hwnd, blur, true) else { break };
+            dnd::register(hwnd);
             b.isl.push(Island { surf, rect: R::default(), rgn: None });
             restack = true;
         }
@@ -3742,6 +3755,7 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             let Some((i, ox, oy)) = a.bar_of(h) else { return };
             if let Some(Hit::Dock(d)) = a.bars[i].lay.hit(x + ox, y + oy) {
                 if let Some(id) = a.bars[i].dock.get(d).filter(|x| x.pinned).and_then(|x| x.app_id.clone()) {
+                    dnd::reset();
                     a.drag_pin = Some((i, id, x + ox, false));
                     unsafe {
                         SetCapture(h);
@@ -3760,7 +3774,8 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             }
         })
         .is_some(),
-        WM_MOUSEMOVE if with_app(|a| a.drag_pin.is_some()).unwrap_or(false) => with_app(|a| {
+        WM_MOUSEMOVE if with_app(|a| a.drag_pin.is_some()).unwrap_or(false) => {
+            let r = with_app(|a| {
             let (x, y) = lparam_xy(lp);
             let Some((i, ox, oy)) = a.bar_of(h) else { return };
             let (x, y) = (x + ox, y + oy);
@@ -3776,6 +3791,10 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                 a.close_panel();
             }
             a.bars[i].preview_wait = None;
+            // off the island: a real drag carries it on (to the desktop, a folder, or back), see dnd.rs
+            if a.dnd_left(i, &id, x, y) {
+                return;
+            }
             // carried along the bar; well above it, dropping unpins (Sajjad 2026-11-28: drag in, out, around)
             let s = a.bars[i].mon.scale();
             let off = y < a.bars[i].lay.apps_isl.y - 36.0 * s;
@@ -3806,8 +3825,12 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                 }
             }
             a.paint_bar(i);
-        })
-        .is_some(),
+            })
+            .is_some();
+            // the real drag runs its own message loop until the drop: only with the app free again
+            dnd::drag_out(h);
+            r
+        }
         WM_MOUSEMOVE => with_app(|a| {
             let (x, y) = lparam_xy(lp);
             if let Some((i, ox, oy)) = a.bar_of(h) {
@@ -4321,6 +4344,13 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
         }
         WM_TIMER if wp.0 == T_QUIT => {
             unsafe { PostQuitMessage(0) };
+            true
+        }
+        WM_TIMER if wp.0 == T_DNDTEST => {
+            unsafe {
+                let _ = KillTimer(Some(h), T_DNDTEST);
+            }
+            dnd::selftest();
             true
         }
         WM_STATUS => with_app(|a| {
@@ -4996,6 +5026,7 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
 pub fn run(target: Option<taskbar::Target>, quit_after: Option<u64>, win_key: bool, standalone: bool, launch: (Vec<String>, String)) -> Result<(), String> {
     taskbar::log(&format!("starting {} ({})", env!("CARGO_PKG_VERSION"), if standalone { "settings only" } else { "bar" }));
     let _com = util::Com::init();
+    dnd::init();
     let _ = LAUNCH.set(launch);
     // Settings only: no taskbar, no Win key, no tray, no pipe (the bar it starts takes those)
     let (target, win_key) = if standalone { (None, false) } else { (target, win_key) };
@@ -5159,6 +5190,9 @@ pub fn run(target: Option<taskbar::Target>, quit_after: Option<u64>, win_key: bo
         // the self-test drives the pages with posted input: test copies only, never with the real taskbar
         if std::env::var("RTB_SELFTEST").is_ok() && !target.as_ref().is_some_and(|t| t.is_real()) {
             SetTimer(Some(main), T_SELFTEST, 250, None);
+        }
+        if std::env::var("RTB_DND_TEST").is_ok() && !target.as_ref().is_some_and(|t| t.is_real()) {
+            SetTimer(Some(main), T_DNDTEST, 3000, None);
         }
         taskbar::log(&format!("bar running: {} monitor(s), taskbar target {:?}", with_app(|a| a.bars.len()).unwrap_or(0), target.as_ref().map(|t| t.id())));
         let mut msg = MSG::default();
