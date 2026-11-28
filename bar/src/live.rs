@@ -711,6 +711,7 @@ impl App {
                 Some(PanelKind::Start) if self.m.start_view == StartView::Search => Some(Hit::Search),
                 Some(PanelKind::Start) => Some(Hit::Start),
                 Some(PanelKind::Launcher) => Some(Hit::Search),
+                Some(PanelKind::Settings) => Some(Hit::QSettings),
                 _ => None,
             };
             draw_bar(cv, &t_glass, &mut self.m, &mut isl.surf.icons, &b.dock, &lay, s, None, b.hover);
@@ -972,7 +973,7 @@ impl App {
             self.m.set_scroll = 0.0;
         }
         self.open_panel_inner(kind, bar);
-        if matches!(kind, PanelKind::Start | PanelKind::Launcher) {
+        if matches!(kind, PanelKind::Start | PanelKind::Launcher | PanelKind::Settings) {
             self.mark_page_buttons();
         }
         // how long a page takes from the click (or key) to its first frame on screen
@@ -2594,7 +2595,16 @@ impl App {
                     match name {
                         "Wi-Fi" => self.m.status.wifi_radio = Some(st.wifi_radio != Some(true)),
                         "Bluetooth" => self.m.status.bt_radio = Some(st.bt_radio != Some(true)),
-                        "Dark mode" => self.m.status.dark = !st.dark,
+                        "Dark mode" => {
+                            // the bar follows Windows from now on, so this switch changes the bar too (Sajjad
+                            // 2026-11-28: it changed nothing on the bar, which was set to Dark in its own settings)
+                            self.m.status.dark = !st.dark;
+                            if self.m.cfg.theme != ThemeMode::Auto {
+                                self.m.cfg.theme = ThemeMode::Auto;
+                                self.m.cfg.save();
+                            }
+                            self.paint_all();
+                        }
                         "Proxy" => self.m.status.proxy_on = !st.proxy_on,
                         "Airplane mode" => self.m.status.quick.airplane = st.quick.airplane.map(|a| !a),
                         "Mobile hotspot" => self.m.status.quick.hotspot = st.quick.hotspot.map(|a| !a),
@@ -2606,11 +2616,24 @@ impl App {
                             self.open_qpage(QPage::Project);
                             return;
                         }
-                        // Windscribe is never switched from here (hub rule): the tile opens its own window, where the
-                        // user connects (a running Windscribe brings its window forward)
+                        // Windscribe connects or disconnects in the background; its window stays closed (Sajjad
+                        // 2026-11-28). One switch at a time.
                         "Windscribe" => {
-                            shell_open(r"C:\Program Files\Windscribe\Windscribe.exe");
-                            self.close_panel();
+                            use std::sync::atomic::Ordering::SeqCst;
+                            if crate::model::WS_BUSY.swap(true, SeqCst) {
+                                return;
+                            }
+                            crate::model::WS_FAILED.store(false, SeqCst);
+                            let on = !st.vpns.iter().any(|v| v.id == "windscribe" && v.connected);
+                            self.m.ws_target = on;
+                            on_worker(self.status_slot.clone(), move || {
+                                if let Err(e) = settings::set_vpn("windscribe", on, Mode::Apply) {
+                                    taskbar::log(&format!("quick tile Windscribe: {e}"));
+                                    crate::model::WS_FAILED.store(true, SeqCst);
+                                }
+                                crate::model::WS_BUSY.store(false, SeqCst);
+                            });
+                            self.paint_panel();
                             return;
                         }
                         "Energy saver" | "Cast" => {
@@ -2629,7 +2652,6 @@ impl App {
                             "Airplane mode" => rtbcore::quick::set_airplane(st.quick.airplane != Some(true), Mode::Apply),
                             "Mobile hotspot" => rtbcore::quick::set_hotspot(st.quick.hotspot != Some(true), Mode::Apply),
                             "Night light" => settings::open_uri("ms-settings:nightlight", Mode::Apply),
-                            // Windscribe: read-only by rule
                             _ => Ok(serde_json::Value::Null),
                         };
                         if let Err(e) = r {
@@ -3627,8 +3649,8 @@ impl App {
 
 fn draw_tray(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, anchor: R, s: f32) -> (R, Vec<(R, Hit)>, Vec<R>) {
     // compact like Windows' own (Sajjad 2026-11-28: it was too big), icons at their own pixel size (sharp)
-    // the tray's icons, then the bar's own settings (Sajjad 2026-11-28: a place on the right island, not the quick panel)
-    let n = m.tray.len() + 1;
+    // the tray's icons (the bar's own settings has its own button at the island's right end)
+    let n = m.tray.len().max(1);
     let cols = n.min(6);
     let rows = n.div_ceil(6);
     let cell = (34.0 * s).round();
@@ -3664,16 +3686,6 @@ fn draw_tray(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, ancho
         }
         hits.push((r, hit));
     }
-    // the gear: Rust Taskbar's settings
-    let i = tray.len();
-    let r = R::new(panel.x + pad + (i % 6) as f32 * cell, panel.y + pad + (i / 6) as f32 * cell, cell, cell);
-    let hk = m.fx.get("tray:gear", if m.hover == Some(Hit::QSettings) { 1.0 } else { 0.0 }, 0.12);
-    let pk = m.fx.get("trayp:gear", if m.pressed == Some(Hit::QSettings) { 1.0 } else { 0.0 }, 0.08);
-    if hk > 0.001 {
-        cv.fill_round(r.inset(2.0 * s, 2.0 * s), 8.0 * s, t.hover.a(t.hover.3 * hk));
-    }
-    cv.glyph(crate::ui::g::SETTINGS, r, 14.0 * s * (1.0 - 0.1 * pk), t.text2);
-    hits.push((r, Hit::QSettings));
     (panel, hits, vec![])
 }
 
@@ -4259,6 +4271,14 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                         a.open_panel(PanelKind::Tray, i);
                     }
                 }
+                Hit::QSettings => {
+                    // a toggle, like the other buttons on the bar
+                    if open == Some((PanelKind::Settings, i)) {
+                        a.close_panel();
+                    } else {
+                        a.open_panel(PanelKind::Settings, i);
+                    }
+                }
                 Hit::Lang => {
                     // Sajjad: no list; a click switches the app in front to the next language at once
                     let front = a.app_front();
@@ -4426,7 +4446,7 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             unsafe {
                 let _ = GetCursorPos(&mut pt);
             }
-            let status_page = a.panel.as_ref().map(|p| (p.bar, matches!(p.kind, PanelKind::Quick | PanelKind::Tray | PanelKind::Calendar | PanelKind::BarMenu(BarMenu::Clock | BarMenu::Status | BarMenu::Lang))));
+            let status_page = a.panel.as_ref().map(|p| (p.bar, matches!(p.kind, PanelKind::Quick | PanelKind::Tray | PanelKind::Settings | PanelKind::Calendar | PanelKind::BarMenu(BarMenu::Clock | BarMenu::Status | BarMenu::Lang))));
             let mut open = 0;
             for i in 0..a.bars.len() {
                 let b = &mut a.bars[i];

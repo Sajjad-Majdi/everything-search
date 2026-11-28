@@ -1,8 +1,8 @@
 //! Settings and quick actions: read the state, and change it only in `Mode::Apply`.
 //!
 //! SAFETY: every setter takes `Mode`; `Mode::DryRun` validates and says what it would do, and never calls the
-//! changing API. Tests and probes use only DryRun. Windscribe has NO apply path at all (hub rule: never connect
-//! or toggle it from here); its switch is read-only + dry-run until Sajjad decides.
+//! changing API. Tests and probes use only DryRun. Windscribe connects and disconnects only on the user's own click
+//! (Sajjad 2026-11-28, through its CLI, in the background); agents and tests never apply it (hub rule).
 use crate::util::*;
 use serde_json::{Value, json};
 use windows::Win32::Foundation::*;
@@ -512,16 +512,74 @@ pub fn vpns() -> Vec<Vpn> {
             installed_running: run.iter().any(|n| n.starts_with("windscribe")),
             connected: ws_adapter.is_some(),
             detail: ws_adapter.map(|(n, _)| n.clone()).unwrap_or_default(),
-            can_switch: false,
+            can_switch: true,
         },
     ]
+}
+
+const WINDSCRIBE_DIR: &str = r"C:\Program Files\Windscribe";
+
+/// Run Windscribe's own CLI hidden (no window, no input: with an open input it waits forever) and give its output.
+/// It is stopped after `wait_s` seconds.
+fn windscribe_cli(args: &[&str], wait_s: u64) -> Res<String> {
+    use std::io::Read;
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let exe = std::path::Path::new(WINDSCRIBE_DIR).join("windscribe-cli.exe");
+    if !exe.is_file() {
+        return Err("Windscribe is not installed".into());
+    }
+    let mut ch = Command::new(exe).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).creation_flags(CREATE_NO_WINDOW).spawn().map_err(|e| format!("windscribe-cli: {e}"))?;
+    let t0 = std::time::Instant::now();
+    loop {
+        match ch.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if t0.elapsed().as_secs() < wait_s => std::thread::sleep(std::time::Duration::from_millis(100)),
+            _ => {
+                let _ = ch.kill();
+                return Err(format!("windscribe-cli {} did not finish in {wait_s} s", args.join(" ")));
+            }
+        }
+    }
+    let mut out = String::new();
+    if let Some(mut o) = ch.stdout.take() {
+        let _ = o.read_to_string(&mut out);
+    }
+    Ok(out)
+}
+
+/// Connect or disconnect Windscribe in the background (its window stays closed). Windscribe itself is started
+/// first when it is not running.
+fn set_windscribe(on: bool, mode: Mode) -> Res<Value> {
+    if mode == Mode::DryRun {
+        return dry(format!("{} Windscribe", if on { "connect" } else { "disconnect" }));
+    }
+    if running(&["windscribe.exe"]).is_empty() {
+        let exe = std::path::Path::new(WINDSCRIBE_DIR).join("Windscribe.exe");
+        std::process::Command::new(exe).spawn().map_err(|e| format!("Windscribe: {e}"))?;
+        // the CLI talks to the running app
+        for _ in 0..40 {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            if windscribe_cli(&["status"], 5).is_ok_and(|s| s.contains("Login state")) {
+                break;
+            }
+        }
+    }
+    let out = windscribe_cli(&[if on { "connect" } else { "disconnect" }], 60)?;
+    let st = windscribe_cli(&["status"], 8).unwrap_or_default();
+    let connected = st.lines().any(|l| l.trim_start().starts_with("Connect state:") && l.contains("Connected"));
+    if connected != on {
+        let why = out.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("no answer").trim().to_string();
+        return Err(format!("Windscribe did not {}: {why}", if on { "connect" } else { "disconnect" }));
+    }
+    Ok(json!({"windscribe": on}))
 }
 
 pub fn set_vpn(id: &str, on: bool, mode: Mode) -> Res<Value> {
     match id {
         "v2rayn" => set_proxy(on, None, mode),
-        // hub rule: never connect or toggle Windscribe from here, not even with --apply
-        "windscribe" => Ok(json!({"dry_run": true, "would": format!("{} Windscribe (read-only in this build)", if on { "connect" } else { "disconnect" }), "blocked": true})),
+        "windscribe" => set_windscribe(on, mode),
         _ => Err("unknown VPN".into()),
     }
 }
@@ -1080,6 +1138,17 @@ mod tests {
         assert!(p.on() && !p.local());
         assert!(!Proxy::default().on());
     }
+    #[test]
+    fn windscribe_status_is_read_without_a_window() {
+        // read only: `status` never connects
+        if std::path::Path::new(WINDSCRIBE_DIR).join("windscribe-cli.exe").is_file() && !running(&["windscribe.exe"]).is_empty() {
+            let t0 = std::time::Instant::now();
+            let out = windscribe_cli(&["status"], 15).unwrap();
+            assert!(out.contains("Connect state"), "{out}");
+            assert!(t0.elapsed().as_secs() < 15);
+        }
+    }
+
     /// Every setter in DryRun: reads only. (Run on the real PC: nothing may change.)
     #[test]
     fn dry_runs_change_nothing() {
@@ -1093,7 +1162,7 @@ mod tests {
         let _ = set_radio("bluetooth", false, Mode::DryRun);
         let _ = set_brightness(1, Mode::DryRun);
         assert!(power_action("shutdown", Mode::DryRun).unwrap()["dry_run"].as_bool().unwrap());
-        assert!(set_vpn("windscribe", true, Mode::Apply).unwrap()["blocked"].as_bool().unwrap()); // never acts
+        assert!(set_vpn("windscribe", true, Mode::DryRun).unwrap()["dry_run"].as_bool().unwrap());
         assert_eq!((dark_mode(), proxy().enabled, crate::audio::volume().ok().map(|v| (v.level, v.muted))), before);
     }
 

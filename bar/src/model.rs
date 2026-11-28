@@ -7,6 +7,11 @@ use rtbcore::*;
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 
+/// Windscribe is connecting or disconnecting now (its CLI runs on a worker).
+pub static WS_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The last Windscribe switch failed (shown on the tile until the next click).
+pub static WS_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum ThemeMode {
     Auto,
@@ -793,6 +798,8 @@ pub struct Model {
     pub qpage_t0: Option<std::time::Instant>,
     /// the page shown before it: it slides out while the new one slides in
     pub qpage_prev: QPage,
+    /// Windscribe asked to connect (true) or disconnect: shown on its tile while `WS_BUSY`
+    pub ws_target: bool,
     pub qdata: QData,
     pub qopen: Option<String>,
     pub qbusy: Option<String>,
@@ -896,6 +903,7 @@ impl Model {
             qpage: QPage::None,
             qpage_t0: None,
             qpage_prev: QPage::None,
+            ws_target: false,
             qdata: QData::default(),
             qopen: None,
             qbusy: None,
