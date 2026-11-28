@@ -960,10 +960,34 @@ impl App {
     }
 
     fn paint_all(&mut self) {
+        self.icons_follow_theme();
         for i in 0..self.bars.len() {
             self.paint_bar(i);
         }
         self.paint_panel();
+    }
+
+    /// A new light or dark look: every icon is made again. Windows gives apps (packaged apps, tray icons) other
+    /// pictures for a light and a dark bar, and the old ones stayed white on a light bar (Sajjad 2026-11-28).
+    fn icons_follow_theme(&mut self) {
+        static LAST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+        let now = if self.m.dark() { 2 } else { 1 };
+        let was = LAST.swap(now, Ordering::SeqCst);
+        if was == 0 || was == now {
+            return;
+        }
+        self.m.icons.retain(|k, _| k.contains("|thumb:"));
+        for b in self.bars.iter_mut() {
+            for i in b.isl.iter_mut() {
+                i.surf.icons.0.clear();
+            }
+            if let Some(w) = b.magwin.as_mut() {
+                w.surf.icons.0.clear();
+            }
+        }
+        if let Some(p) = self.panel.as_mut() {
+            p.surf.icons.0.clear();
+        }
     }
 
     fn open_panel(&mut self, kind: PanelKind, bar: usize) {
@@ -3840,7 +3864,9 @@ fn draw_tray(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, ancho
         if hk > 0.001 {
             cv.fill_round(r.inset(2.0 * s, 2.0 * s), 8.0 * s, t.hover.a(t.hover.3 * hk));
         }
-        let key = format!("trayicon:{}:{}", ic.owner, ic.uid);
+        // the icon's number is in the key: an app sends a new icon when the theme changes (light icons for a dark
+        // bar, dark ones for a light bar), and a cached old picture stayed (Sajjad 2026-11-28)
+        let key = format!("trayicon:{}:{}:{}", ic.owner, ic.uid, ic.rev);
         let k = format!("{}|{key}", isz as u32);
         if !icons.0.contains_key(&k) {
             let b = icons::hicon_to_image(windows::Win32::UI::WindowsAndMessaging::HICON(ic.icon as *mut _), isz as u32).and_then(|img| cv.make_bitmap(img.w, img.h, &img.px));

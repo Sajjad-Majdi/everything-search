@@ -71,6 +71,8 @@ pub struct TrayIcon {
     pub callback: u32,
     /// our own copy (CopyIcon), destroyed when the icon goes
     pub icon: isize,
+    /// a new number for every new icon (a freed handle can come back with another picture)
+    pub rev: u32,
     pub tip: String,
     pub hidden: bool,
     pub version: u32,
@@ -129,6 +131,8 @@ fn apply(icons: &mut Vec<TrayIcon>, d: &TrayNotifyData) -> bool {
                     let _ = DestroyIcon(HICON(t.icon as *mut _));
                 }
             }
+            static REV: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+            t.rev = REV.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             t.icon = if nid.hicon != 0 { unsafe { CopyIcon(HICON(nid.hicon as i32 as isize as *mut _)).map(|h| h.0 as isize).unwrap_or(0) } } else { 0 };
         }
         if nid.flags & NIF_TIP != 0 {
@@ -145,7 +149,7 @@ fn apply(icons: &mut Vec<TrayIcon>, d: &TrayNotifyData) -> bool {
             }
             let mut pid = 0u32;
             unsafe { GetWindowThreadProcessId(HWND(owner as *mut _), Some(&mut pid)) };
-            let mut t = TrayIcon { owner, uid: nid.uid, guid, callback: 0, icon: 0, tip: String::new(), hidden: false, version: 0, pid, exe: process_path(pid) };
+            let mut t = TrayIcon { owner, uid: nid.uid, guid, callback: 0, icon: 0, rev: 0, tip: String::new(), hidden: false, version: 0, pid, exe: process_path(pid) };
             fill(&mut t);
             icons.push(t);
             true
