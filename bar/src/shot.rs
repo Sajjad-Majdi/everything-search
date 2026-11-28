@@ -134,10 +134,10 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
     if m.cfg.status_fold && !o.sets.iter().any(|(k, _)| k == "foldk") {
         mo.fold = 0.0;
     }
-    m.query = o.query.clone();
+    m.query.set(&o.query);
     m.scope = o.scope;
     m.sel = o.sel;
-    if !m.query.is_empty() {
+    if !m.query.text.is_empty() {
         m.run_search(true, true);
         m.sel = o.sel;
     }

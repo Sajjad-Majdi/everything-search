@@ -1,5 +1,5 @@
-//! One-line editable text (the folder name being typed), taken from Win Tools' file manager (fm/src/bin/wfiles/fmt.rs),
-//! where every rule was measured on a real Windows EDIT control.
+//! One-line editable text (every text box of the bar: search, folder name, AI prompt, keys, Wi-Fi), taken from Win
+//! Tools' file manager (fm/src/bin/wfiles/fmt.rs), where every rule was measured on a real Windows EDIT control.
 #![allow(dead_code)]
 
 /// One-line editable text that behaves like the Windows EDIT control (the box Explorer renames a file in): UTF-16
@@ -109,6 +109,47 @@ impl Field {
     }
     pub fn len16(&self) -> usize {
         self.text.encode_utf16().count()
+    }
+    /// The program puts new text in the box (WM_SETTEXT): the caret at its end, nothing to undo.
+    pub fn set(&mut self, s: &str) {
+        *self = Field::new(s);
+    }
+    /// The program changes the text in place (the wrong-layout fix): a caret and selection that still fit stay.
+    pub fn set_keep(&mut self, s: &str) {
+        let (anchor, caret) = (self.anchor, self.caret);
+        let old = self.len16();
+        *self = Field::new(s);
+        if self.len16() == old {
+            self.anchor = anchor.min(old);
+            self.caret = caret.min(old);
+        }
+    }
+    /// Type or paste `s` as far as `max` UTF-16 units allow, the selection counted as free room (EDIT's
+    /// EM_LIMITTEXT: a character that does not fit is not typed, a paste that does not fit is cut). Control
+    /// characters never go in. Returns whether anything went in.
+    pub fn type_in(&mut self, s: &str, max: usize) -> bool {
+        let n = self.len16();
+        let (a, b) = self.sel_range();
+        let room = max.saturating_sub(n - (b.min(n) - a.min(n)));
+        let mut used = 0;
+        let t: String = s
+            .chars()
+            .filter(|c| !c.is_control())
+            .take_while(|c| {
+                used += c.len_utf16();
+                used <= room
+            })
+            .collect();
+        if t.is_empty() {
+            return false;
+        }
+        self.insert(&t);
+        true
+    }
+    /// What a secret box (a password) shows: one bullet per UTF-16 unit, so carets, selections and clicks on
+    /// the bullets are the same numbers as in the text.
+    pub fn masked(&self) -> String {
+        "\u{2022}".repeat(self.len16())
     }
     fn byte_at(&self, i16: usize) -> usize {
         let mut n = 0;
@@ -646,6 +687,47 @@ mod field_tests {
         x.select_all();
         x.scroll = 236.0;
         assert_eq!(x.scroll_for(330.0, 330.0, 94.0), 236.0);
+    }
+
+    #[test]
+    fn limits_set_and_masks() {
+        // a full box takes nothing more; a selection is free room; a paste is cut to fit
+        let mut x = Field::new("abcd");
+        assert!(!x.type_in("e", 4));
+        assert_eq!(x.text, "abcd");
+        x.select(1, 3);
+        assert!(x.type_in("XYZ", 4));
+        assert_eq!((x.text.as_str(), x.caret), ("aXYd", 3));
+        let mut x = Field::new("ab");
+        assert!(x.type_in("12345", 5));
+        assert_eq!(x.text, "ab123");
+        // a character of two units never goes in half
+        let mut x = Field::new("abc");
+        assert!(!x.type_in("\u{1F600}", 4));
+        assert!(x.type_in("\u{1F600}", 5));
+        assert_eq!(x.len16(), 5);
+        // control characters never go in
+        let mut x = Field::new("");
+        assert!(x.type_in("a\r\nb\tc\u{8}", 50));
+        assert_eq!(x.text, "abc");
+        // stale positions after the text got shorter
+        let mut x = f("ab", 7, 9);
+        assert!(x.type_in("c", 3));
+        assert_eq!(x.text, "abc");
+        // the program sets new text: caret at the end, no undo
+        let mut x = Field::new("old");
+        x.insert("er");
+        x.set("new text");
+        assert_eq!((x.caret, x.anchor, x.can_undo()), (8, 8, false));
+        // the wrong-layout fix keeps a caret in the middle when the length stays
+        let mut x = f("abcd", 1, 2);
+        x.set_keep("wxyz");
+        assert_eq!((x.text.as_str(), x.anchor, x.caret), ("wxyz", 1, 2));
+        x.set_keep("longer text");
+        assert_eq!((x.anchor, x.caret), (11, 11));
+        // one bullet per unit, also for a character of two units
+        assert_eq!(Field::new("a\u{1F600}b").masked().encode_utf16().count(), 4);
+        assert_eq!(Field::new("").masked(), "");
     }
 
     #[test]

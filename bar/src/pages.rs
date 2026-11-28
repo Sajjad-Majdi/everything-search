@@ -487,7 +487,7 @@ pub fn content_h(m: &Model, s: f32) -> f32 {
 /// A search field: glyph, the typed text or a dim placeholder, the blinking caret, a clear button; the
 /// wrong-layout chip when the text was switched.
 #[allow(clippy::too_many_arguments)]
-fn draw_field(cv: &Canvas, t: &Theme, m: &Model, field: R, rad: f32, size: f32, gsize: f32, placeholder: &str, typed: bool, hits: &mut Vec<(R, Hit)>, s: f32) {
+fn draw_field(cv: &Canvas, t: &Theme, m: &mut Model, field: R, rad: f32, size: f32, gsize: f32, placeholder: &str, typed: bool, hits: &mut Vec<(R, Hit)>, s: f32) {
     let calc = typed && m.results.calc.is_some();
     cv.fill_round(field, rad, t.field);
     let focus_w = if field.h > 48.0 * s { (1.5 * s).round().max(1.0) } else { 1.0 };
@@ -495,28 +495,23 @@ fn draw_field(cv: &Canvas, t: &Theme, m: &Model, field: R, rad: f32, size: f32, 
     let gw = (field.h * 0.62).round();
     cv.glyph(if calc { g::CALC } else { g::SEARCH }, R::new(field.x + (field.h - gw) / 2.0 + 2.0 * s, field.y, gw, field.h), gsize, t.text2);
     let tx = R::new(field.x + field.h * 0.95, field.y, field.w - field.h * 0.95 - 96.0 * s, field.h);
-    let caret_h = (size * 1.3).round();
-    let mut caret_x = tx.x - 2.0 * s;
-    if !typed || m.query.is_empty() {
+    // the search text is a real text box; it has the keys unless a folder name or another box is being typed in
+    let focused = m.renaming.is_none() && m.edit.is_none();
+    if !typed || m.query.text.is_empty() {
         cv.text(placeholder, tx, size, 400, Align::Left, t.text3);
-    } else {
-        let rtl = is_rtl_text(&m.query);
-        let qw = cv.measure(&m.query, size, 400).min(tx.w);
-        cv.text(&m.query, tx, size, 400, if rtl { Align::Right } else { Align::Left }, t.text);
-        caret_x = if rtl { tx.r() - qw - 2.0 * s } else { tx.x + qw + 1.0 * s };
     }
-    if m.caret {
-        cv.fill(R::new(caret_x.round(), (field.cy() - caret_h / 2.0).round(), (1.0 * s).round().max(1.0), caret_h), t.accent);
-    }
+    let ptr = if focused && typed { m.fptr.take() } else { None };
+    let caret = m.caret && focused;
+    crate::ui::field_body(cv, t, &mut m.query, ptr, tx, size, 400, t.text, false, focused, caret, s);
     let mut right = field.r() - 8.0 * s;
-    if typed && !m.query.is_empty() {
+    if typed && !m.query.text.is_empty() {
         let b = (field.h * 0.66).round();
         let cr = R::new(right - b, field.cy() - b / 2.0, b, b).snap();
         icon_button(cv, t, m, cr, g::CLOSE, Hit::ClearQuery, t.text2, s * 0.85);
         hits.push((cr, Hit::ClearQuery));
         right = cr.x - 6.0 * s;
     }
-    if let Some(orig) = m.undo.clone().filter(|_| typed && !m.query.is_empty()) {
+    if let Some(orig) = m.undo.clone().filter(|_| typed && !m.query.text.is_empty()) {
         // the text as it was typed, with ↺ to put it back
         let label = format!("{orig}  ↺");
         let cw = cv.measure(&label, 12.0 * s, 500) + 20.0 * s;
@@ -527,12 +522,13 @@ fn draw_field(cv: &Canvas, t: &Theme, m: &Model, field: R, rad: f32, size: f32, 
         cv.text_mixed(&label, chip, 12.0 * s, 500, Align::Center, t.text2);
         hits.push((chip, Hit::LayoutUndo));
     }
+    hits.push((tx, Hit::QueryText));
 }
 
 /// The scope chips (All, Apps, Files, Settings, Windows) with counts while typing. Returns their bottom.
 fn draw_chips(cv: &Canvas, t: &Theme, m: &Model, ix: f32, cy: f32, hits: &mut Vec<(R, Hit)>, s: f32) -> f32 {
     let chip_h = (28.0 * s).round();
-    let typed = !m.query.trim().is_empty();
+    let typed = !m.query.text.trim().is_empty();
     let mut cx = ix;
     for (i, name) in SCOPES.iter().enumerate() {
         let n = scope_count(m, i);
@@ -737,7 +733,7 @@ fn draw_results(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, ix
         y += (6.0 * s).round();
     }
     if none_found {
-        cv.text(&format!("No results for “{}”", m.query.trim()), R::new(ix + 12.0 * s, y + 4.0 * s, iw - 24.0 * s, 36.0 * s), 14.0 * s, 500, Align::Left, t.text2);
+        cv.text(&format!("No results for “{}”", m.query.text.trim()), R::new(ix + 12.0 * s, y + 4.0 * s, iw - 24.0 * s, 36.0 * s), 14.0 * s, 500, Align::Left, t.text2);
         y += (44.0 * s).round();
         let r = R::new(ix, y, iw, row_h);
         plate(cv, t, m, r, Hit::WebSearch, m.sel == 0, 10.0 * s);
@@ -745,7 +741,7 @@ fn draw_results(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, ix
             sel_rect = Some(r);
         }
         cv.glyph(g::GLOBE, R::new(r.x + 12.0 * s, r.y, 20.0 * s, r.h), 15.0 * s, t.accent);
-        cv.text(&format!("Search the web for “{}”", m.query.trim()), R::new(r.x + 44.0 * s, r.y, r.w - 60.0 * s, r.h), 13.5 * s, 400, Align::Left, t.text);
+        cv.text(&format!("Search the web for “{}”", m.query.text.trim()), R::new(r.x + 44.0 * s, r.y, r.w - 60.0 * s, r.h), 13.5 * s, 400, Align::Left, t.text);
         hits.push((r, Hit::WebSearch));
     }
     m.shown = if none_found { 0 } else { idx };
@@ -763,7 +759,7 @@ fn draw_view(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, v: St
         StartView::Home => draw_home(cv, t, m, icons, ix, top, iw, s),
         StartView::AllApps => draw_all(cv, t, m, icons, ix, top, iw, h, s),
         StartView::Folder(i) => draw_folder(cv, t, m, icons, i, ix, top, iw, s),
-        StartView::Search if m.query.trim().is_empty() => (vec![], None),
+        StartView::Search if m.query.text.trim().is_empty() => (vec![], None),
         StartView::Search => {
             let mut hits = vec![];
             let y = draw_chips(cv, t, m, ix, top, &mut hits, s) + (12.0 * s).round();
@@ -793,37 +789,14 @@ fn draw_folder(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, pin
         Some(_) => {
             let size = 14.0 * s;
             let caret_on = m.caret;
-            let ptr = m.rename_ptr.take();
+            let ptr = m.fptr.take();
             let Some(fld) = m.renaming.as_mut() else { return (hits, None) };
             let w = (cv.measure(&fld.text, size, 600) + 28.0 * s).max(160.0 * s).min(nr.w).round();
             let f = R::new(nr.x, nr.y - 2.0 * s, w, hh + 4.0 * s).snap();
             cv.fill_round(f, 8.0 * s, t.field);
             cv.stroke_round(f, 8.0 * s, t.accent.a(0.7), 1.0);
             let view = R::new(f.x + 10.0 * s, f.y, f.w - 20.0 * s, f.h);
-            let rtl = is_rtl_text(&fld.text);
-            // where the text starts: a Persian name that fits sits at the right, a long one scrolls
-            let start_x = |tw: f32, scroll: f32| if tw <= view.w { if rtl { view.r() - tw } else { view.x } } else { view.x - scroll };
-            // a press, drag or double-click from the last event: the character under the pointer
-            if let Some((px, shift, kind)) = ptr {
-                let (tw, _) = cv.field_caret(&fld.text, size, 600, 0, false);
-                let (i, lead) = cv.field_index(&fld.text, size, 600, px - start_x(tw, fld.scroll));
-                match kind {
-                    0 => fld.click(i, shift, lead),
-                    1 => fld.drag(i, lead),
-                    _ => {
-                        fld.click(i, false, lead);
-                        fld.double_click(false);
-                    }
-                }
-            }
-            let (tw, cx) = cv.field_caret(&fld.text, size, 600, fld.caret, fld.lead);
-            fld.scroll = if tw <= view.w { 0.0 } else { fld.scroll_for(cx, tw, view.w) };
-            let x0 = start_x(tw, fld.scroll);
-            cv.field_text(&fld.text, x0, view, size, 600, t.text, fld.sel_range(), t.accent.a(0.35));
-            if caret_on {
-                let x = (x0 + cx).clamp(view.x - 1.0, view.r() + 1.0).round();
-                cv.fill(R::new(x, (f.cy() - 9.0 * s).round(), (1.0 * s).round().max(1.0), (18.0 * s).round()), t.accent);
-            }
+            crate::ui::field_body(cv, t, fld, ptr, view, size, 600, t.text, false, true, caret_on, s);
             hits.push((f, Hit::FolderName));
         }
         None => {
@@ -1236,7 +1209,7 @@ pub fn draw_launcher(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCach
     let field_h = (54.0 * s).round();
     let row_h = (ROW_H * s).round();
     let chip_h = (28.0 * s).round();
-    let empty = m.query.trim().is_empty();
+    let empty = m.query.text.trim().is_empty();
     // content height
     let mut ch = pad + field_h + (10.0 * s).round() + chip_h + (12.0 * s).round();
     if empty {

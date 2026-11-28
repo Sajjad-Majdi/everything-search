@@ -337,6 +337,26 @@ pub enum EditField {
     WifiSsid,
 }
 
+impl EditField {
+    /// A key or password: drawn as bullets, never copied out.
+    pub fn secret(self) -> bool {
+        matches!(self, EditField::Key | EditField::WifiPass)
+    }
+    /// The most UTF-16 units it takes.
+    pub fn max(self) -> usize {
+        match self {
+            EditField::AiPrompt => 300,
+            EditField::WifiSsid => 32,
+            EditField::WifiPass => 63,
+            EditField::Key | EditField::Relay => 300,
+        }
+    }
+}
+
+/// The most UTF-16 units of the search text and of a folder name.
+pub const QUERY_MAX: usize = 260;
+pub const RENAME_MAX: usize = 40;
+
 /// A Quick Settings page in the panel's place (None = the tiles).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum QPage {
@@ -349,6 +369,8 @@ pub enum QPage {
     A11y,
     /// the desktop background: picture or slideshow, fit, AI pictures (Sajjad 2026-11-28: its own page)
     Background,
+    /// a new wallpaper made from a sentence (opened from the Background page; Sajjad 2026-11-28)
+    AiWall,
 }
 
 /// What the open Quick Settings page shows (read on the quick worker).
@@ -603,6 +625,15 @@ impl Fx {
     pub fn running(&self) -> bool {
         self.until.is_some_and(|u| std::time::Instant::now() < u)
     }
+    /// The value a key is set to (0 when it has none), without moving it.
+    pub fn peek(&self, key: &str) -> f32 {
+        self.vals.get(key).map(|e| e.1).unwrap_or(0.0)
+    }
+    /// Something drawn moves by itself (the AI page's light while a picture is made): keep painting a little longer.
+    pub fn keep(&mut self, secs: f32) {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs_f32(secs);
+        self.until = Some(self.until.map_or(end, |u| u.max(end)));
+    }
     /// Set a value with no motion (it follows something that moves by itself, like the magnifier).
     pub fn snap(&mut self, key: &str, v: f32) {
         self.vals.insert(key.to_string(), (v, v, std::time::Instant::now(), 0.0));
@@ -672,8 +703,8 @@ pub struct Model {
     pub tray: Vec<tray::TrayIcon>,
     pub icons: HashMap<String, Option<Image>>,
     pub recent: Vec<Recent>,
-    /// launcher
-    pub query: String,
+    /// launcher: the search text (a real text box)
+    pub query: crate::field::Field,
     /// the text as typed before a wrong-layout fix (the ↺ chip puts it back)
     pub undo: Option<String>,
     pub results: search::Results,
@@ -692,15 +723,15 @@ pub struct Model {
     pub start_view: StartView,
     /// the view before the last change (it slides out)
     pub prev_view: StartView,
-    /// a folder name being typed (folder view), and whether the first key replaces it
     /// the folder name being typed (a real text box: caret, selection, words, undo)
     pub renaming: Option<crate::field::Field>,
-    /// a press (0), drag (1) or double-click (2) in that box at page x, placed by the next paint (it measures)
-    pub rename_ptr: Option<(f32, bool, u8)>,
-    /// the button is down in the box: moves select
-    pub rename_drag: bool,
-    /// the last press in the box (a second one soon after, near it, is a double-click)
-    pub rename_last: Option<(std::time::Instant, f32)>,
+    /// a press (0), drag (1) or double-click (2) at page x in the text box that has the keys (Shift held),
+    /// placed by the next paint (it measures the text)
+    pub fptr: Option<(f32, bool, u8)>,
+    /// the button is down in that box: moves select
+    pub fdrag: bool,
+    /// the last press in a box (a second one soon after, near it, is a double-click)
+    pub flast: Option<(std::time::Instant, f32)>,
     /// the text caret in the focused field is shown (blinks)
     pub caret: bool,
     pub view_t0: Option<std::time::Instant>,
@@ -724,6 +755,8 @@ pub struct Model {
     /// AI wallpapers: the state, the prompt, the switch and whether a key is saved (read when a page opens)
     pub ai: AiState,
     pub ai_prompt: String,
+    /// the newest picture in Pictures\AI wallpapers (the AI page shows it before a new one is made)
+    pub ai_last: Option<String>,
     pub ai_on: bool,
     pub ai_key: bool,
     /// the picture maker is the user's own Gemini key (else the free one)
@@ -756,8 +789,8 @@ pub struct Model {
     pub layouts: Vec<(isize, u16, String)>,
     /// only the Settings page runs (the bar is off; the on/off switch there starts it)
     pub standalone: bool,
-    /// the text field being typed in, and its text
-    pub edit: Option<(EditField, String)>,
+    /// the text field being typed in (a real text box)
+    pub edit: Option<(EditField, crate::field::Field)>,
     /// wallpaper thumbnails are read right here (screenshots) instead of on a worker
     pub thumbs_sync: bool,
     /// how many results (best match first) the page could show; keys never select past them
@@ -784,7 +817,7 @@ impl Model {
             tray: vec![],
             icons: HashMap::new(),
             recent: vec![],
-            query: String::new(),
+            query: crate::field::Field::default(),
             undo: None,
             results: search::Results::default(),
             sel: 0,
@@ -798,9 +831,9 @@ impl Model {
             start_view: StartView::Home,
             prev_view: StartView::Home,
             renaming: None,
-            rename_ptr: None,
-            rename_drag: false,
-            rename_last: None,
+            fptr: None,
+            fdrag: false,
+            flast: None,
             caret: true,
             view_t0: None,
             all_scroll: 0.0,
@@ -827,6 +860,7 @@ impl Model {
             thumbs_sync: false,
             ai: AiState::Idle,
             ai_prompt: String::new(),
+            ai_last: None,
             ai_on: false,
             ai_key: false,
             ai_gemini: false,
@@ -915,9 +949,10 @@ impl Model {
         };
         self.search_gen += 1;
         self.shown = usize::MAX;
-        self.results = search::run_opts_n(&self.query, &self.apps, &self.windows, files, fix_layout, n_files, n_local);
+        self.results = search::run_opts_n(&self.query.text, &self.apps, &self.windows, files, fix_layout, n_files, n_local);
         if let Some(fixed) = self.results.layout_switched.clone() {
-            self.undo = Some(std::mem::replace(&mut self.query, fixed));
+            self.undo = Some(self.query.text.clone());
+            self.query.set_keep(&fixed);
         }
         self.sel = 0;
     }

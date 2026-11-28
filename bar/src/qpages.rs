@@ -42,6 +42,7 @@ pub fn page_title(p: QPage) -> &'static str {
         QPage::Project => "Project",
         QPage::A11y => "Accessibility",
         QPage::Background => "Background",
+        QPage::AiWall => "Create with AI",
         QPage::None => "",
     }
 }
@@ -53,7 +54,7 @@ pub fn page_link(p: QPage) -> (&'static str, &'static str) {
         QPage::Sound => ("More volume settings", "ms-settings:apps-volume"),
         QPage::Project => ("Display settings", "ms-settings:display"),
         QPage::A11y => ("More accessibility settings", "ms-settings:easeofaccess"),
-        QPage::Background => ("More background settings", "ms-settings:personalization-background"),
+        QPage::Background | QPage::AiWall => ("More background settings", "ms-settings:personalization-background"),
         QPage::None => ("", ""),
     }
 }
@@ -89,43 +90,21 @@ fn switch(cv: &Canvas, t: &Theme, r: R, on: bool, s: f32) {
     cv.circle(if on { r.r() - r.h / 2.0 } else { r.x + r.h / 2.0 }, r.cy(), k, if on { t.on_accent } else { t.text2 }, true, 0.0);
 }
 
+/// A text box of a page (a real text box: caret, selection, words, undo); a secret one shows bullets.
 #[allow(clippy::too_many_arguments)]
-fn field(cv: &Canvas, t: &Theme, m: &Model, r: R, which: EditField, placeholder: &str, secret: bool, hit: Hit, s: f32) {
+fn field(cv: &Canvas, t: &Theme, m: &mut Model, r: R, which: EditField, placeholder: &str, secret: bool, s: f32) {
     let stored = match which {
-        EditField::WifiPass => m.qpass.as_str(),
-        EditField::WifiSsid => m.qssid.as_str(),
-        _ => "",
+        EditField::WifiPass => m.qpass.clone(),
+        EditField::WifiSsid => m.qssid.clone(),
+        _ => String::new(),
     };
     let editing = matches!(&m.edit, Some((f, _)) if *f == which);
+    let fk = m.fx.get(&format!("qf:{which:?}"), if editing { 1.0 } else { 0.0 }, 0.15);
     cv.fill_round(r, 8.0 * s, t.field);
-    cv.stroke_round(r, 8.0 * s, if editing { t.accent.a(0.8) } else { t.field_border }, 1.0);
-    let text = match &m.edit {
-        Some((f, b)) if *f == which => {
-            if secret {
-                "•".repeat(b.chars().count().min(64))
-            } else {
-                b.clone()
-            }
-        }
-        _ => {
-            if secret {
-                "•".repeat(stored.chars().count().min(64))
-            } else {
-                stored.to_string()
-            }
-        }
-    };
+    cv.stroke_round(r, 8.0 * s, t.field_border.mix(t.accent.a(0.8), fk), 1.0);
+    let shown = if secret { "\u{2022}".repeat(stored.encode_utf16().count().min(64)) } else { stored };
     let tr = R::new(r.x + 10.0 * s, r.y, r.w - 20.0 * s, r.h);
-    if text.is_empty() && !editing {
-        cv.text(placeholder, tr, 12.5 * s, 400, Align::Left, t.text3);
-    } else {
-        cv.text(&text, tr, 12.5 * s, 400, Align::Left, t.text);
-    }
-    if editing && m.caret {
-        let cx = (tr.x + cv.measure(&text, 12.5 * s, 400).min(tr.w) + 1.0).round();
-        cv.fill(R::new(cx, (r.cy() - 8.0 * s).round(), 1.0, (16.0 * s).round()), t.accent);
-    }
-    let _ = hit;
+    crate::ui::edit_text(cv, t, m, which, tr, 12.5 * s, &shown, placeholder, s);
 }
 
 fn check(cv: &Canvas, t: &Theme, r: R, on: bool, label: &str, s: f32) {
@@ -201,6 +180,7 @@ fn body_h(cv: &Canvas, m: &Model, s: f32) -> f32 {
         QPage::Project => (PROJECT.len() + 1) as f32 * row,
         QPage::A11y => A11Y.len() as f32 * row,
         QPage::Background => crate::ui::bg_page_h(m, (PAGE_W - 28.0) * s, s),
+        QPage::AiWall => crate::ui::ai_page_h((PAGE_W - 28.0) * s, s),
         QPage::None => 0.0,
     }
 }
@@ -275,7 +255,7 @@ pub fn draw_qpage(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, 
     cv.clip(body_r);
     let head_hits = hits.len();
     y -= m.qscroll;
-    if !m.qdata.loaded && m.qpage != QPage::Background {
+    if !m.qdata.loaded && !matches!(m.qpage, QPage::Background | QPage::AiWall) {
         cv.text("Loading…", R::new(ix + 10.0 * s, y, iw, row), 13.0 * s, 400, Align::Left, t.text2);
     }
     match m.qpage {
@@ -318,6 +298,7 @@ pub fn draw_qpage(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, 
             }
         }
         QPage::Background => crate::ui::draw_bg_page(cv, t, m, icons, ix, iw, &mut y, &mut hits, s),
+        QPage::AiWall => crate::ui::draw_ai_page(cv, t, m, icons, ix, iw, &mut y, &mut hits, s),
         QPage::None => {}
     }
     cv.unclip();
@@ -360,7 +341,7 @@ pub fn draw_qpage(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, 
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_wifi(cv: &Canvas, t: &Theme, m: &Model, ix: f32, iw: f32, y: &mut f32, hits: &mut Vec<(R, Hit)>, s: f32) {
+fn draw_wifi(cv: &Canvas, t: &Theme, m: &mut Model, ix: f32, iw: f32, y: &mut f32, hits: &mut Vec<(R, Hit)>, s: f32) {
     let row = ROW * s;
     let Some(w) = m.qdata.wifi.clone() else {
         cv.text("Looking for networks…", R::new(ix + 10.0 * s, *y, iw, row), 13.0 * s, 400, Align::Left, t.text2);
@@ -413,7 +394,7 @@ fn draw_wifi(cv: &Canvas, t: &Theme, m: &Model, ix: f32, iw: f32, y: &mut f32, h
             } else {
                 if wifi_needs_key(m, n) {
                     let fr = R::new(r.x + 46.0 * s, yy, r.w - 56.0 * s, 32.0 * s);
-                    field(cv, t, m, fr, EditField::WifiPass, "Enter the network security key", true, Hit::QField(0), s);
+                    field(cv, t, m, fr, EditField::WifiPass, "Enter the network security key", true, s);
                     hits.push((fr, Hit::QField(0)));
                     yy += 40.0 * s;
                 }
@@ -449,7 +430,7 @@ fn draw_wifi(cv: &Canvas, t: &Theme, m: &Model, ix: f32, iw: f32, y: &mut f32, h
 }
 
 #[allow(clippy::too_many_arguments)]
-fn hidden_row(cv: &Canvas, t: &Theme, m: &Model, ix: f32, iw: f32, y: &mut f32, hits: &mut Vec<(R, Hit)>, s: f32) {
+fn hidden_row(cv: &Canvas, t: &Theme, m: &mut Model, ix: f32, iw: f32, y: &mut f32, hits: &mut Vec<(R, Hit)>, s: f32) {
     let row = ROW * s;
     let n = wifi_rows(m).len();
     let open = m.qopen.as_deref() == Some(HIDDEN);
@@ -462,11 +443,11 @@ fn hidden_row(cv: &Canvas, t: &Theme, m: &Model, ix: f32, iw: f32, y: &mut f32, 
     if open {
         let mut yy = r.y + row - 2.0 * s;
         let f1 = R::new(r.x + 46.0 * s, yy, r.w - 56.0 * s, 32.0 * s);
-        field(cv, t, m, f1, EditField::WifiSsid, "Network name (SSID)", false, Hit::QField(1), s);
+        field(cv, t, m, f1, EditField::WifiSsid, "Network name (SSID)", false, s);
         hits.push((f1, Hit::QField(1)));
         yy += 40.0 * s;
         let f2 = R::new(r.x + 46.0 * s, yy, r.w - 56.0 * s, 32.0 * s);
-        field(cv, t, m, f2, EditField::WifiPass, "Security key (empty for an open network)", true, Hit::QField(0), s);
+        field(cv, t, m, f2, EditField::WifiPass, "Security key (empty for an open network)", true, s);
         hits.push((f2, Hit::QField(0)));
         yy += 40.0 * s;
         let cr = R::new(r.x + 46.0 * s, yy, r.w - 56.0 * s, 28.0 * s);

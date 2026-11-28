@@ -98,6 +98,10 @@ pub mod g {
     pub const NEW_WINDOW: u32 = 0xE78B;
     pub const CLOSE: u32 = 0xE8BB;
     pub const DELETE: u32 = 0xE74D;
+    /// Segoe Fluent Icons "Sparkle" (three stars; checked in a rendering of the font, 2026-11-28)
+    pub const SPARKLE: u32 = 0xF4A5;
+    /// a bold arrow up (send)
+    pub const SEND_UP: u32 = 0xF0AD;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -119,6 +123,8 @@ pub enum Hit {
     LayoutUndo,
     // Start page
     StartField,
+    /// the text part of a search box (a press there places the caret)
+    QueryText,
     AllAppsBtn,
     BackBtn,
     /// a letter heading of All apps (opens the letter grid) / a letter in the grid
@@ -159,7 +165,9 @@ pub enum Hit {
     QBgOpen,
     /// a fit chip on the Background page (Windows' position code)
     QBgFitTo(u8),
-    /// AI wallpaper: the prompt field, Create, Set, Try again, the error line (opens Settings)
+    /// AI wallpaper: the Background page's row (opens the AI page); on that page the prompt field, Create, Set,
+    /// Try again, the error line (opens Settings)
+    QAiOpen,
     QAiField,
     QAiCreate,
     QAiSet,
@@ -877,6 +885,66 @@ pub fn result_groups(m: &Model) -> Vec<(&'static str, Vec<rtbcore::search::Hit>)
     out
 }
 
+/// The inside of a one-line text box (a real EDIT-like box, field.rs) in `view`: the text scrolled so the caret stays in
+/// sight, the selection behind it, and the caret while the box has the keys (`caret` = the blink is on). A press, drag
+/// or double-click waiting in `ptr` lands on the character under it here, where the text is measured. A secret box
+/// shows one bullet per UTF-16 unit, so caret, selection and clicks are the same numbers on the bullets.
+#[allow(clippy::too_many_arguments)]
+pub fn field_body(cv: &Canvas, t: &Theme, fld: &mut crate::field::Field, ptr: Option<(f32, bool, u8)>, view: R, size: f32, weight: u32, c: C, secret: bool, focused: bool, caret: bool, s: f32) {
+    let shown = if secret { fld.masked() } else { fld.text.clone() };
+    // Persian text reads right to left: while it fits it sits at the box's right side (the layout is never mirrored)
+    let rtl = !secret && is_rtl_text(&shown);
+    let start_x = |tw: f32, scroll: f32| if tw <= view.w { if rtl { view.r() - tw } else { view.x } } else { view.x - scroll };
+    if let Some((px, shift, kind)) = ptr.filter(|_| focused) {
+        let (tw, _) = cv.field_caret(&shown, size, weight, 0, false);
+        let (i, lead) = cv.field_index(&shown, size, weight, px - start_x(tw, fld.scroll));
+        match kind {
+            0 => fld.click(i, shift, lead),
+            1 => fld.drag(i, lead),
+            _ => {
+                fld.click(i, false, lead);
+                fld.double_click(false);
+            }
+        }
+    }
+    let (tw, cx) = cv.field_caret(&shown, size, weight, fld.caret, fld.lead);
+    if focused {
+        fld.scroll = if tw <= view.w { 0.0 } else { fld.scroll_for(cx, tw, view.w) };
+    }
+    let x0 = start_x(tw, fld.scroll);
+    let sel = if focused { fld.sel_range() } else { (0, 0) };
+    cv.field_text(&shown, x0, view, size, weight, c, sel, t.accent.a(if t.dark { 0.42 } else { 0.30 }));
+    if focused && caret {
+        let x = (x0 + cx).clamp(view.x - 1.0, view.r() + 1.0).round();
+        let h = (size * 1.3).round();
+        cv.fill(R::new(x, (view.cy() - h / 2.0).round(), (1.0 * s).round().max(1.0), h), t.accent);
+    }
+}
+
+/// The text of a page's text box `which` in `view`: the box being typed in (caret, selection), or what is stored
+/// (`stored`, already masked for a secret), or the dim placeholder.
+#[allow(clippy::too_many_arguments)]
+pub fn edit_text(cv: &Canvas, t: &Theme, m: &mut Model, which: EditField, view: R, size: f32, stored: &str, placeholder: &str, s: f32) {
+    let focused = matches!(&m.edit, Some((f, _)) if *f == which);
+    let ptr = if focused { m.fptr.take() } else { None };
+    let caret = m.caret;
+    match m.edit.as_mut() {
+        Some((f, fld)) if *f == which => {
+            if fld.text.is_empty() {
+                cv.text(placeholder, view, size, 400, Align::Left, t.text3);
+            }
+            field_body(cv, t, fld, ptr, view, size, 400, t.text, which.secret(), true, caret, s);
+        }
+        _ => {
+            if stored.is_empty() {
+                cv.text(placeholder, view, size, 400, Align::Left, t.text3);
+            } else {
+                cv.text(stored, view, size, 400, if is_rtl_text(stored) { Align::Right } else { Align::Left }, t.text);
+            }
+        }
+    }
+}
+
 pub fn action_button(cv: &Canvas, t: &Theme, r: R, label: &str, primary: bool, s: f32) {
     if primary {
         cv.fill_round(r, 10.0 * s, t.accent);
@@ -1074,7 +1142,7 @@ const FIT_ORDER: [(&str, u8); 6] = [("Fill", 4), ("Fit", 3), ("Stretch", 2), ("S
 pub fn bg_page_h(m: &Model, iw: f32, s: f32) -> f32 {
     let preview = (iw * 9.0 / 16.0).round();
     let pick = if m.status.background.slideshow { 56.0 * s } else { 26.0 * s + (((iw - 32.0 * s) / 5.0).floor() * 0.625).round() };
-    preview + pick + (8.0 + 14.0 + 36.0 + 16.0 + 16.0 + 26.0 + 2.0 * 40.0 + 12.0 + 20.0 + ai_h(m) + 8.0 + 8.0) * s
+    preview + pick + (8.0 + 14.0 + 36.0 + 16.0 + 16.0 + 26.0 + 2.0 * 40.0 + 12.0 + AI_ROW + 8.0 + 8.0) * s
 }
 
 /// A small heading on the Background page.
@@ -1192,102 +1260,240 @@ pub fn draw_bg_page(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache
         hits.push((r, hit));
     }
     *y += 2.0 * 40.0 * s + 12.0 * s;
-    // 5. a new picture made from a sentence
-    bg_head(cv, t, "Create with AI", ix, *y, iw, s);
-    *y += 20.0 * s;
-    draw_ai(cv, t, m, icons, ix, iw, *y, hits, s);
-    *y += (ai_h(m) + 8.0) * s;
+    // 5. a new picture made from a sentence: one row; its own page has the rest
+    let r = R::new(ix, *y, iw, (AI_ROW * s).round());
+    draw_ai_row(cv, t, m, r, s);
+    hits.push((r, Hit::QAiOpen));
+    *y = r.b() + 8.0 * s;
 }
 
-/// Height of the AI wallpaper part (at 100%).
-pub fn ai_h(m: &Model) -> f32 {
-    46.0 + match m.ai {
-        AiState::Done(_) => 82.0,
-        AiState::Failed(_) => 24.0,
-        _ => 0.0,
+/// Height of the Background page's "Create with AI" row (at 100%).
+pub const AI_ROW: f32 = 52.0;
+
+/// "Create with AI": a sparkle chip, the label and the way in (a small turning ring while a picture is made).
+fn draw_ai_row(cv: &Canvas, t: &Theme, m: &mut Model, r: R, s: f32) {
+    let hk = m.fx.get("aiopen", if m.hover == Some(Hit::QAiOpen) || m.pressed == Some(Hit::QAiOpen) { 1.0 } else { 0.0 }, 0.12);
+    let pk = m.fx.get("aiopenp", if m.pressed == Some(Hit::QAiOpen) { 1.0 } else { 0.0 }, 0.09);
+    let r = r.inset(1.5 * s * pk, 1.0 * s * pk);
+    cv.fill_round(r, 14.0 * s, t.tile);
+    if hk > 0.001 {
+        cv.fill_round(r, 14.0 * s, t.hover.a(t.hover.3 * hk));
     }
-}
-
-/// "Create with AI": a prompt field and Create; while working a light runs along the button; then the picture
-/// with Set and Try again, or one short line saying what went wrong.
-#[allow(clippy::too_many_arguments)]
-fn draw_ai(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, ix: f32, iw: f32, y0: f32, hits: &mut Vec<(R, Hit)>, s: f32) {
-    let y = (y0 + 6.0 * s).round();
-    let fh = (34.0 * s).round();
-    let bw = (92.0 * s).round();
-    let field = R::new(ix, y, iw - bw - 8.0 * s, fh);
-    let editing = matches!(m.edit, Some((EditField::AiPrompt, _)));
-    cv.fill_round(field, 10.0 * s, t.field);
-    cv.stroke_round(field, 10.0 * s, if editing { t.accent.a(0.7) } else { t.field_border }, 1.0);
-    cv.glyph(0xE7E7, R::new(field.x + 8.0 * s, field.y, 20.0 * s, field.h), 12.0 * s, t.accent);
-    let text = match &m.edit {
-        Some((EditField::AiPrompt, b)) => b.clone(),
-        _ => m.ai_prompt.clone(),
-    };
-    let tr = R::new(field.x + 34.0 * s, field.y, field.w - 42.0 * s, field.h);
-    if text.is_empty() {
-        cv.text("Describe a new wallpaper", tr, 12.5 * s, 400, Align::Left, t.text3);
+    cv.stroke_round(r, 14.0 * s, t.tile_border, 1.0);
+    // the chip: the accent running into a neighbouring hue, the sparkle on it
+    let chip = R::new(r.x + 9.0 * s, r.cy() - 17.0 * s, 34.0 * s, 34.0 * s).snap();
+    let (l, c, h) = crate::theme::to_oklch(t.accent);
+    let other = crate::theme::oklch(l, c.max(0.12), h + 55.0);
+    cv.fill_round_vgrad(chip, 10.0 * s, t.accent, other, 1.0);
+    let gk = 1.0 + 0.08 * hk;
+    cv.glyph(g::SPARKLE, chip, 16.0 * s * gk, t.on_accent);
+    let tx = chip.r() + 12.0 * s;
+    cv.text("Create with AI", R::new(tx, r.y, r.r() - tx - 40.0 * s, r.h), 13.5 * s, 600, Align::Left, t.text);
+    let end = R::new(r.r() - 32.0 * s, r.y, 22.0 * s, r.h);
+    if let AiState::Working(t0) = m.ai {
+        // a picture is being made: a short arc turns where the arrow was
+        let a = (t0.elapsed().as_secs_f32() / 0.9).fract();
+        let rr = 7.0 * s;
+        cv.circle(end.cx(), end.cy(), rr, t.track, false, 2.0 * s);
+        draw_arc(cv, end.cx(), end.cy(), rr, a, 0.28, t.accent, 2.0 * s);
+        m.fx.keep(0.1);
     } else {
-        let rtl = is_rtl_text(&text);
-        cv.text(&text, tr, 12.5 * s, 400, if rtl { Align::Right } else { Align::Left }, t.text);
+        cv.glyph(g::CHEVRON_RIGHT, R::new(end.x + 2.0 * s * hk, end.y, end.w, end.h), 10.0 * s, t.text2);
     }
-    if editing && m.caret {
-        let tw = cv.measure(&text, 12.5 * s, 400).min(tr.w);
-        let cx = if is_rtl_text(&text) { tr.r() - tw - 2.0 * s } else if text.is_empty() { tr.x - 2.0 * s } else { tr.x + tw + 1.0 * s };
-        cv.fill(R::new(cx.round(), (field.cy() - 8.0 * s).round(), (1.0 * s).round().max(1.0), (16.0 * s).round()), t.accent);
-    }
-    hits.push((field, Hit::QAiField));
-    let b = R::new(field.r() + 8.0 * s, y, bw, fh).snap();
-    match m.ai {
-        AiState::Working(t0) => {
-            cv.fill_round(b, 10.0 * s, t.accent.a(0.35));
-            // a soft light runs along the button while the picture is made
-            let k = (t0.elapsed().as_secs_f32() / 1.4).fract();
-            if cv.clip_round(b, 10.0 * s) {
-                let lx = b.x - 30.0 * s + (b.w + 60.0 * s) * k;
-                cv.fill_round(R::new(lx - 20.0 * s, b.y, 40.0 * s, b.h), 10.0 * s, t.accent.a(0.45));
+}
+
+/// A short arc of a circle: from `start` (0..1 of a turn, from the top, clockwise) over `len` of a turn.
+fn draw_arc(cv: &Canvas, cx: f32, cy: f32, r: f32, start: f32, len: f32, c: C, w: f32) {
+    let n = 14;
+    let pts: Vec<(f32, f32)> = (0..=n)
+        .map(|i| {
+            let a = (start + len * i as f32 / n as f32) * std::f32::consts::TAU;
+            (cx + r * a.sin(), cy - r * a.cos())
+        })
+        .collect();
+    cv.polyline(&pts, c, w);
+}
+
+/// Height of the AI page's body (`iw` in pixels): the picture frame and the prompt box.
+pub fn ai_page_h(iw: f32, s: f32) -> f32 {
+    (iw * 9.0 / 16.0).round() + (8.0 + 12.0 + 44.0 + 10.0) * s
+}
+
+/// The AI page ("Create with AI"): a 16:9 frame (the last AI picture, a soft aurora while a new one is made, the new
+/// picture fading in with Set as background and Try again) and under it the prompt box with a round send button.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_ai_page(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, ix: f32, iw: f32, y: &mut f32, hits: &mut Vec<(R, Hit)>, s: f32) {
+    *y += 8.0 * s;
+    let f = R::new(ix, *y, iw, (iw * 9.0 / 16.0).round()).snap();
+    let rad = 14.0 * s;
+    let working = matches!(m.ai, AiState::Working(_));
+    let done = match &m.ai {
+        AiState::Done(p) => Some(p.clone()),
+        _ => None,
+    };
+    let failed = match &m.ai {
+        AiState::Failed(e) => Some(e.clone()),
+        _ => None,
+    };
+    // motion: the aurora comes and goes, the new picture rises into place
+    let work = m.fx.get("ai:work", if working { 1.0 } else { 0.0 }, 0.45);
+    let reveal = m.fx.get("ai:reveal", if done.is_some() { 1.0 } else { 0.0 }, 0.7);
+    // 1. what the frame holds under the motion: the last picture, or a calm empty frame
+    let base = if done.is_none() && failed.is_none() { m.ai_last.clone() } else { None };
+    match &base {
+        Some(p) => {
+            wall_thumb(cv, t, m, icons, p, f, rad, s);
+        }
+        None => {
+            cv.fill_round(f, rad, t.tile);
+            let (l, c, h) = crate::theme::to_oklch(t.accent);
+            let tint = crate::theme::oklch(l, c, h + 40.0);
+            if cv.clip_round(f, rad) {
+                cv.glow(f.x + f.w * 0.28, f.y + f.h * 0.3, f.w * 0.55, f.h * 0.8, t.accent.a(if t.dark { 0.10 } else { 0.08 }));
+                cv.glow(f.x + f.w * 0.78, f.y + f.h * 0.75, f.w * 0.5, f.h * 0.75, tint.a(if t.dark { 0.08 } else { 0.07 }));
                 cv.pop_layer();
             }
-            cv.text("Creating", b, 12.5 * s, 600, Align::Center, t.text);
-        }
-        _ => {
-            action_button(cv, t, b, "Create", true, s);
-            if m.pressed == Some(Hit::QAiCreate) {
-                cv.fill_round(b, 10.0 * s, t.hover);
-            }
-            hits.push((b, Hit::QAiCreate));
+            let gy = if failed.is_some() { f.cy() - 14.0 * s } else { f.cy() };
+            cv.glyph(g::SPARKLE, R::new(f.x, gy - 30.0 * s, f.w, 60.0 * s), 40.0 * s, t.text3.a(t.text3.3 * 0.55));
+            cv.stroke_round(f, rad, t.tile_border, 1.0);
         }
     }
-    let y2 = y + fh + 8.0 * s;
-    match m.ai.clone() {
-        AiState::Done(path) => {
-            let pw = (128.0 * s).round();
-            let ph = (pw * 9.0 / 16.0).round();
-            let pr = R::new(ix, y2 + 2.0 * s, pw, ph).snap();
-            cv.fill_round(pr, 8.0 * s, t.tile);
-            if let Some(bm) = icons.get(cv, m, &format!("thumb:{path}"), pw as u32) {
-                if cv.clip_round(pr, 8.0 * s) {
-                    // the thumbnail is 16:10: centred in the 16:9 frame
-                    let th = (pw * 5.0 / 8.0).round();
-                    cv.bitmap(&bm, R::new(pr.x, pr.cy() - th / 2.0, pw, th), 1.0);
-                    cv.pop_layer();
-                }
-            }
-            cv.stroke_round(pr, 8.0 * s, t.tile_border, 1.0);
-            let sb = R::new(pr.r() + 12.0 * s, pr.y + 4.0 * s, 96.0 * s, 30.0 * s).snap();
-            action_button(cv, t, sb, "Set", true, s);
-            hits.push((sb, Hit::QAiSet));
-            let ab = R::new(sb.x, sb.b() + 8.0 * s, 96.0 * s, 30.0 * s).snap();
-            action_button(cv, t, ab, "Try again", false, s);
-            hits.push((ab, Hit::QAiAgain));
+    // 2. the aurora while the picture is made
+    if work > 0.001 {
+        if let AiState::Working(t0) = m.ai {
+            m.fx.keep(0.1);
+            aurora(cv, t, f, rad, t0.elapsed().as_secs_f32(), work, s);
+        } else {
+            // fading out: frozen where it was
+            aurora(cv, t, f, rad, m.fx.peek("ai:t"), work, s);
         }
-        AiState::Failed(e) => {
-            let r = R::new(ix + 2.0 * s, y2, iw, 20.0 * s);
-            cv.text(&e, r, 12.0 * s, 500, Align::Left, t.danger);
-            hits.push((r, Hit::QAiError));
-        }
-        _ => {}
     }
+    if let AiState::Working(t0) = m.ai {
+        m.fx.snap("ai:t", t0.elapsed().as_secs_f32());
+    }
+    // 3. the new picture: fades in and settles from a little larger
+    if let Some(p) = &done {
+        if reveal > 0.001 && cv.clip_round(f, rad) {
+            let layer = cv.push_opacity(f, reveal);
+            let k = 1.0 + 0.06 * (1.0 - reveal);
+            let big = R::new(f.cx() - f.w * k / 2.0, f.cy() - f.h * k / 2.0, f.w * k, f.h * k);
+            wall_thumb(cv, t, m, icons, p, big, 0.0, s);
+            // the action bar on a soft shade at the picture's foot
+            let shade = R::new(f.x, f.b() - 64.0 * s, f.w, 64.0 * s);
+            cv.fill_band(shade, (shade.x, shade.y), (shade.x, shade.b()), &[(0.0, C(0.0, 0.0, 0.0, 0.0)), (1.0, C(0.0, 0.0, 0.0, 0.55))]);
+            if layer {
+                cv.pop_layer();
+            }
+            cv.pop_layer();
+            cv.stroke_round(f, rad, t.tile_border, 1.0);
+            let lift = (8.0 * s * (1.0 - reveal)).round();
+            let bh = (32.0 * s).round();
+            let by = f.b() - bh - 10.0 * s + lift;
+            let w1 = (cv.measure("Set as background", 12.5 * s, 600) + 28.0 * s).round();
+            let w2 = (cv.measure("Try again", 12.5 * s, 600) + 28.0 * s).round();
+            let b1 = R::new(f.x + 10.0 * s, by, w1, bh).snap();
+            let b2 = R::new(b1.r() + 8.0 * s, by, w2, bh).snap();
+            photo_button(cv, t, m, b1, "Set as background", true, Hit::QAiSet, reveal, s);
+            photo_button(cv, t, m, b2, "Try again", false, Hit::QAiAgain, reveal, s);
+            if reveal > 0.5 {
+                hits.push((b1, Hit::QAiSet));
+                hits.push((b2, Hit::QAiAgain));
+            }
+        }
+    }
+    // 4. what went wrong: one short red line under the faint sparkle
+    if let Some(e) = &failed {
+        let r = R::new(f.x + 16.0 * s, f.cy() + 22.0 * s, f.w - 32.0 * s, 22.0 * s);
+        cv.text(e, r, 12.5 * s, 500, Align::Center, t.danger);
+        hits.push((r, Hit::QAiError));
+    }
+    *y = f.b() + 12.0 * s;
+    // 5. the prompt box, with the send button at its end
+    let fr = R::new(ix, *y, iw, (44.0 * s).round());
+    let focused = matches!(m.edit, Some((EditField::AiPrompt, _)));
+    let fk = m.fx.get("ai:focus", if focused { 1.0 } else { 0.0 }, 0.15);
+    cv.fill_round(fr, fr.h / 2.0, t.field);
+    cv.stroke_round(fr, fr.h / 2.0, t.field_border.mix(t.accent.a(0.75), fk), 1.0_f32.max((1.0 + 0.5 * fk) * s).round().max(1.0));
+    cv.glyph(g::SPARKLE, R::new(fr.x + 12.0 * s, fr.y, 20.0 * s, fr.h), 14.0 * s, t.accent.mix(t.text3, 1.0 - fk));
+    let d = (32.0 * s).round();
+    let send = R::new(fr.r() - 6.0 * s - d, fr.cy() - d / 2.0, d, d).snap();
+    let view = R::new(fr.x + 40.0 * s, fr.y, send.x - 8.0 * s - (fr.x + 40.0 * s), fr.h);
+    let stored = m.ai_prompt.clone();
+    edit_text(cv, t, m, EditField::AiPrompt, view, 13.0 * s, &stored, "Describe a wallpaper", s);
+    let text_now = match &m.edit {
+        Some((EditField::AiPrompt, fld)) => fld.text.clone(),
+        _ => stored,
+    };
+    let ready = !text_now.trim().is_empty() && !working;
+    let on = m.fx.get("ai:ready", if ready { 1.0 } else { 0.0 }, 0.18);
+    let hov = m.fx.get("ai:send", if ready && (m.hover == Some(Hit::QAiCreate) || m.pressed == Some(Hit::QAiCreate)) { 1.0 } else { 0.0 }, 0.12);
+    let press = m.fx.get("ai:sendp", if ready && m.pressed == Some(Hit::QAiCreate) { 1.0 } else { 0.0 }, 0.08);
+    let rr = d / 2.0 * (1.0 + 0.06 * hov - 0.08 * press);
+    let fill = t.track.mix(t.accent.mix(C::hex(0xFFFFFF), 0.12 * hov), on);
+    cv.circle(send.cx(), send.cy(), rr, fill, true, 0.0);
+    if let AiState::Working(t0) = m.ai {
+        let a = (t0.elapsed().as_secs_f32() / 0.9).fract();
+        draw_arc(cv, send.cx(), send.cy(), 8.0 * s, a, 0.3, t.accent, 2.0 * s);
+    } else {
+        cv.glyph(g::SEND_UP, R::new(send.x, send.y - 2.0 * s * hov, send.w, send.h), 13.0 * s, t.text3.mix(t.on_accent, on));
+    }
+    hits.push((send, Hit::QAiCreate));
+    hits.push((fr, Hit::QAiField));
+    *y = fr.b() + 10.0 * s;
+}
+
+/// A button laid on a picture (white text on a dark glass, or the accent).
+#[allow(clippy::too_many_arguments)]
+fn photo_button(cv: &Canvas, t: &Theme, m: &mut Model, r: R, label: &str, primary: bool, hit: Hit, op: f32, s: f32) {
+    let hk = m.fx.get(&format!("aib:{label}"), if m.hover == Some(hit) || m.pressed == Some(hit) { 1.0 } else { 0.0 }, 0.12);
+    let pk = m.fx.get(&format!("aibp:{label}"), if m.pressed == Some(hit) { 1.0 } else { 0.0 }, 0.08);
+    let r = r.inset(1.5 * s * pk, 1.0 * s * pk);
+    let white = C(1.0, 1.0, 1.0, 1.0);
+    if primary {
+        cv.fill_round(r, r.h / 2.0, t.accent.mix(white, 0.14 * hk).a(op));
+        cv.text(label, r, 12.5 * s, 600, Align::Center, t.on_accent.a(op));
+    } else {
+        cv.fill_round(r, r.h / 2.0, C(0.0, 0.0, 0.0, (0.38 + 0.14 * hk) * op));
+        cv.stroke_round(r, r.h / 2.0, white.a(0.28 * op), 1.0);
+        cv.text(label, r, 12.5 * s, 600, Align::Center, white.a(op));
+    }
+}
+
+/// The light while a picture is made: three soft lights of the accent's neighbouring hues drift and breathe over a
+/// deep tint, a band of light sweeps across, and the sparkle pulses in the middle. `k` = how much of it shows.
+fn aurora(cv: &Canvas, t: &Theme, f: R, rad: f32, time: f32, k: f32, s: f32) {
+    if !cv.clip_round(f, rad) {
+        return;
+    }
+    let layer = k < 0.999 && cv.push_opacity(f, k);
+    let (l, c, h) = crate::theme::to_oklch(t.accent);
+    let c = c.max(0.11);
+    let (ll, deep) = if t.dark { (0.70, crate::theme::oklch(0.22, c * 0.55, h)) } else { (0.80, crate::theme::oklch(0.93, c * 0.35, h)) };
+    let _ = l;
+    cv.fill(f, deep);
+    let lights = [(h - 35.0, 0.0f32, 0.31f32, 0.23f32), (h + 45.0, 2.1, 0.23, 0.29), (h + 130.0, 4.2, 0.27, 0.19), (h, 1.0, 0.19, 0.35)];
+    for (i, (hue, ph, w1, w2)) in lights.iter().enumerate() {
+        let col = crate::theme::oklch(ll, c * 1.1, *hue);
+        let cx = f.x + f.w * (0.5 + 0.36 * (time * w1 + ph).sin());
+        let cy = f.y + f.h * (0.5 + 0.34 * (time * w2 + ph * 1.3).cos());
+        let breathe = 0.5 + 0.5 * (time * 1.3 + i as f32 * 1.7).sin();
+        let a = if t.dark { 0.42 + 0.22 * breathe } else { 0.38 + 0.2 * breathe };
+        cv.glow(cx, cy, f.w * (0.42 + 0.06 * breathe), f.h * (0.62 + 0.08 * breathe), col.a(a));
+    }
+    // a band of light sweeps across, slanted
+    let sweep = (time / 2.4).fract();
+    let bx = f.x - f.w * 0.4 + f.w * 1.8 * sweep;
+    let bw = f.w * 0.28;
+    let light = if t.dark { 0.20 } else { 0.42 };
+    cv.fill_band(f, (bx - bw, f.y), (bx + bw, f.y + f.h * 0.45), &[(0.0, C(1.0, 1.0, 1.0, 0.0)), (0.5, C(1.0, 1.0, 1.0, light)), (1.0, C(1.0, 1.0, 1.0, 0.0))]);
+    // the sparkle breathes in the middle
+    let p = 0.5 + 0.5 * (time * 2.2).sin();
+    let gc = if t.dark { C(1.0, 1.0, 1.0, 0.70 + 0.25 * p) } else { crate::theme::oklch(0.45, c, h).a(0.65 + 0.25 * p) };
+    cv.glyph(g::SPARKLE, R::new(f.x, f.cy() - 30.0 * s, f.w, 60.0 * s), (30.0 + 5.0 * p) * s, gc);
+    if layer {
+        cv.pop_layer();
+    }
+    cv.pop_layer();
 }
 
 pub struct QuickLayout {

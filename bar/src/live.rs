@@ -15,7 +15,8 @@ use rtbcore::settings::Mode;
 use rtbcore::*;
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use crate::field::Field;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -70,7 +71,7 @@ pub fn q_load(p: QPage, nearby: bool) -> QData {
         }
         QPage::Project => d.project = rtbcore::quick::project_mode(),
         QPage::A11y => d.a11y = rtbcore::quick::a11y(),
-        QPage::Background | QPage::None => {}
+        QPage::Background | QPage::AiWall | QPage::None => {}
     }
     // the Project tile shows the mode on the tiles too
     if p != QPage::Project {
@@ -158,7 +159,6 @@ const T_PREVIEW_CLOSE: usize = 5;
 const T_SELFTEST: usize = 6;
 const T_CARET: usize = 7;
 const T_SETTING: usize = 8;
-const T_AIWORK: usize = 9;
 /// the language mark follows the foreground window's layout (a ~1 us check, so the mark changes at once)
 const T_LANG: usize = 10;
 /// a tooltip shows after the pointer rests 600 ms on a bar item
@@ -1002,7 +1002,15 @@ impl App {
         m.armed = None;
         m.caret = true;
         m.renaming = None;
-        m.edit = None;
+        if let Some((EditField::AiPrompt, f)) = m.edit.take() {
+            m.ai_prompt = f.text;
+        }
+        m.fptr = None;
+        m.fdrag = false;
+        m.flast = None;
+        if kind == PanelKind::Quick {
+            m.ai_last = rtbcore::aiwall::last_saved();
+        }
         if matches!(kind, PanelKind::Quick | PanelKind::Settings) {
             m.ai_on = rtbcore::aiwall::enabled();
             m.ai_key = rtbcore::aiwall::has_key();
@@ -1010,7 +1018,7 @@ impl App {
         }
         if kind == PanelKind::Start {
             m.sel = 0;
-            m.query.clear();
+            m.query.set("");
             m.undo = None;
             m.scope = 0;
             m.results = search::Results::default();
@@ -1023,7 +1031,7 @@ impl App {
             m.letters = false;
         }
         if kind == PanelKind::Launcher {
-            m.query.clear();
+            m.query.set("");
             m.undo = None;
             m.scope = 0;
             m.results = search::Results::default();
@@ -1132,8 +1140,9 @@ impl App {
 
     /// Make an AI wallpaper for this monitor from the prompt (on a worker; a light runs along Create meanwhile).
     fn ai_create(&mut self) {
-        if let Some((EditField::AiPrompt, b)) = self.m.edit.take() {
-            self.m.ai_prompt = b;
+        // the prompt box keeps the keys (change a word, Enter again)
+        if let Some((EditField::AiPrompt, b)) = self.m.edit.as_ref() {
+            self.m.ai_prompt = b.text.clone();
         }
         if matches!(self.m.ai, AiState::Working(_)) {
             return;
@@ -1153,7 +1162,8 @@ impl App {
         self.m.ai = AiState::Working(std::time::Instant::now());
         let slot = self.ai_slot.clone();
         let icons = self.icon_slot.clone();
-        let tw: Vec<u32> = self.bars.iter().map(|b| (128.0 * b.mon.scale()).round() as u32).collect();
+        // its preview in the AI page's frame (and the small one of the background rows)
+        let tw: Vec<u32> = self.bars.iter().flat_map(|b| [crate::ui::thumb_px(true, b.mon.scale()), crate::ui::thumb_px(false, b.mon.scale())]).collect();
         std::thread::spawn(move || {
             let _c = util::Com::init();
             let r = rtbcore::aiwall::generate(&prompt, w, h, false);
@@ -1176,15 +1186,14 @@ impl App {
                 let _ = PostMessageW(Some(hw), WM_AIWALL, WPARAM(0), LPARAM(0));
             }
         });
-        let main = HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _);
-        unsafe {
-            SetTimer(Some(main), T_AIWORK, 60, None);
-        }
+        // the frame's light moves on the motion timer while the picture is made
+        start_anim();
     }
 
     /// Enter in a text field: keep what was typed (the AI prompt starts a picture).
     fn commit_edit(&mut self) {
-        let Some((f, b)) = self.m.edit.take() else { return };
+        let Some((f, fld)) = self.m.edit.take() else { return };
+        let b = fld.text;
         match f {
             EditField::AiPrompt => {
                 self.m.ai_prompt = b;
@@ -1219,6 +1228,11 @@ impl App {
         // the small size (rows, recent tiles) for every picture, the page's preview size too for the current one
         let sizes: Vec<u32> = self.bars.iter().flat_map(|b| [crate::ui::thumb_px(false, b.mon.scale()), crate::ui::thumb_px(true, b.mon.scale())]).collect();
         let current = bg.current.clone();
+        // the AI page shows the newest AI picture big
+        let ai_last = self.m.ai_last.clone().unwrap_or_default();
+        if !ai_last.is_empty() {
+            paths.push(ai_last.clone());
+        }
         let have: Vec<String> = self.m.icons.keys().cloned().collect();
         let slot = self.icon_slot.clone();
         std::thread::spawn(move || {
@@ -1226,7 +1240,7 @@ impl App {
             let mut batch = vec![];
             for p in &paths {
                 for (k, &n) in sizes.iter().enumerate() {
-                    if k % 2 == 1 && *p != current {
+                    if k % 2 == 1 && *p != current && *p != ai_last {
                         continue;
                     }
                     let key = format!("{n}|thumb:{p}");
@@ -1680,9 +1694,9 @@ impl App {
             }
             "setting" => {
                 let st = self.m.status.clone();
-                let nums: Option<u32> = self.m.query.split_whitespace().filter_map(|w| util::to_ascii_digits(w).trim_end_matches('%').parse().ok()).next();
-                let on_word = self.m.query.split_whitespace().any(|w| w == "on" || w == "روشن");
-                let off_word = self.m.query.split_whitespace().any(|w| w == "off" || w == "خاموش");
+                let nums: Option<u32> = self.m.query.text.split_whitespace().filter_map(|w| util::to_ascii_digits(w).trim_end_matches('%').parse().ok()).next();
+                let on_word = self.m.query.text.split_whitespace().any(|w| w == "on" || w == "روشن");
+                let off_word = self.m.query.text.split_whitespace().any(|w| w == "off" || w == "خاموش");
                 let flip = move |cur: bool| if on_word { true } else if off_word { false } else { !cur };
                 let target = hit.target.clone();
                 // on a worker (a radio takes 1-3 s); the page repaints when the new status is read
@@ -1726,9 +1740,9 @@ impl App {
     /// Enter (or a click) on the selected thing of the Start page or the search page.
     fn launcher_enter(&mut self, second: bool) {
         if let Some(c) = &self.m.results.calc {
-            if !self.m.query.trim().is_empty() && self.m.sel == 0 && self.searching() {
+            if !self.m.query.text.trim().is_empty() && self.m.sel == 0 && self.searching() {
                 copy_text(&c.text);
-                remember_search(&mut self.m.searches, &self.m.query);
+                remember_search(&mut self.m.searches, &self.m.query.text);
                 self.close_panel();
                 return;
             }
@@ -1768,7 +1782,7 @@ impl App {
             }
             return;
         }
-        if self.m.query.trim().is_empty() {
+        if self.m.query.text.trim().is_empty() {
             // the Start page's search view with only spaces typed: nothing to open
             if self.kind() == Some(PanelKind::Start) {
                 return;
@@ -1786,8 +1800,8 @@ impl App {
         let hits = flat_hits(&self.m);
         if hits.is_empty() {
             // nothing found: the one row is "Search the web"
-            web_search(&self.m.query);
-            remember_search(&mut self.m.searches, &self.m.query);
+            web_search(&self.m.query.text);
+            remember_search(&mut self.m.searches, &self.m.query.text);
             self.close_panel();
             return;
         }
@@ -1797,7 +1811,7 @@ impl App {
             self.m.armed = Some(h.target.clone());
             return;
         }
-        remember_search(&mut self.m.searches, &self.m.query);
+        remember_search(&mut self.m.searches, &self.m.query.text);
         if self.act_hit(&h, second) {
             self.close_panel();
         } else {
@@ -2122,7 +2136,7 @@ impl App {
         self.m.letters = false;
         self.m.ctx = None;
         if v != StartView::Search {
-            self.m.query.clear();
+            self.m.query.set("");
             self.m.scope = 0;
             self.m.undo = None;
             self.m.results = search::Results::default();
@@ -2157,6 +2171,86 @@ impl App {
         start_pins(&self.m).get(pin).and_then(|(id, _)| id.strip_prefix(FOLDER).map(String::from))
     }
 
+    /// The text box that has the keys now: a folder name, a page's box, or the search text.
+    fn focused_field(&mut self) -> Option<&mut Field> {
+        if self.m.renaming.is_some() {
+            return self.m.renaming.as_mut();
+        }
+        if self.m.edit.is_some() {
+            return self.m.edit.as_mut().map(|e| &mut e.1);
+        }
+        if self.searching() {
+            return Some(&mut self.m.query);
+        }
+        None
+    }
+
+    /// The text box under a press, if it can take the keys: Some(None) = the folder name or the search text,
+    /// Some(Some(f)) = a page's box.
+    fn field_hit(&self, hit: Option<Hit>) -> Option<Option<EditField>> {
+        match hit? {
+            Hit::FolderName if self.m.renaming.is_some() => Some(None),
+            Hit::QueryText if self.searching() && self.m.renaming.is_none() => Some(None),
+            Hit::QAiField => Some(Some(EditField::AiPrompt)),
+            Hit::SetField(0) => Some(Some(EditField::Key)),
+            Hit::SetField(1) => Some(Some(EditField::Relay)),
+            Hit::QField(0) => Some(Some(EditField::WifiPass)),
+            Hit::QField(1) => Some(Some(EditField::WifiSsid)),
+            _ => None,
+        }
+    }
+
+    /// Leave the page box being typed in: the AI prompt stays as typed, the others are kept as with Enter.
+    fn leave_edit(&mut self) {
+        match self.m.edit.as_ref().map(|e| e.0) {
+            Some(EditField::AiPrompt) => {
+                if let Some((_, f)) = self.m.edit.take() {
+                    self.m.ai_prompt = f.text;
+                }
+            }
+            Some(_) => self.commit_edit(),
+            None => {}
+        }
+    }
+
+    /// Page box `which` takes the keys, holding what it stores, the caret at its end.
+    fn focus_edit(&mut self, which: EditField) {
+        if self.m.edit.as_ref().map(|e| e.0) == Some(which) {
+            return;
+        }
+        self.leave_edit();
+        let start = match which {
+            EditField::AiPrompt => self.m.ai_prompt.clone(),
+            EditField::Key => String::new(),
+            EditField::Relay => rtbcore::aiwall::relay_saved().0,
+            EditField::WifiPass => self.m.qpass.clone(),
+            EditField::WifiSsid => self.m.qssid.clone(),
+        };
+        self.m.edit = Some((which, Field::new(&start)));
+        self.m.caret = true;
+        let main = HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _);
+        unsafe {
+            SetTimer(Some(main), T_CARET, 530, None);
+        }
+    }
+
+    /// The search text changed (typed, deleted, pasted, undone): search again. With nothing left the Start page
+    /// comes back; a shorter text drops the wrong-layout chip; pasted text is never "fixed".
+    fn query_changed(&mut self, before: &str, pasted: bool) {
+        if self.m.query.text.len() < before.len() {
+            self.m.undo = None;
+        }
+        self.m.ctx = None;
+        self.m.armed = None;
+        self.no_layout_fix = pasted;
+        if self.m.query.text.is_empty() && self.kind() == Some(PanelKind::Start) {
+            self.start_view(StartView::Home);
+            return;
+        }
+        self.search_now();
+        self.paint_panel();
+    }
+
     /// Keep the folder name being typed (a taken or empty name keeps the old one).
     fn commit_rename(&mut self) {
         let Some(buf) = self.m.renaming.take() else { return };
@@ -2174,7 +2268,7 @@ impl App {
         self.m.scope = i % SCOPES.len();
         self.m.sel = 0;
         self.m.armed = None;
-        if !self.m.query.trim().is_empty() {
+        if !self.m.query.text.trim().is_empty() {
             self.search_now();
         }
         self.paint_panel();
@@ -2337,7 +2431,7 @@ impl App {
                             }
                         }
                         self.m.armed = None;
-                        remember_search(&mut self.m.searches, &self.m.query);
+                        remember_search(&mut self.m.searches, &self.m.query.text);
                         if self.do_act(act) {
                             self.close_panel();
                             return;
@@ -2350,7 +2444,7 @@ impl App {
                 let hits = flat_hits(&self.m);
                 if let Some(h) = hits.get(i) {
                     if let Some((_, act)) = row_acts(&self.m, h).get(k).cloned() {
-                        remember_search(&mut self.m.searches, &self.m.query);
+                        remember_search(&mut self.m.searches, &self.m.query.text);
                         let close_win = matches!(act, CtxAct::CloseWindow(_));
                         if self.do_act(act) {
                             self.close_panel();
@@ -2364,7 +2458,7 @@ impl App {
                     }
                 }
             }
-            Hit::StartField => {
+            Hit::StartField | Hit::QueryText => {
                 // the field already has the keys; from another view it goes back home
                 if kind == Some(PanelKind::Start) && self.m.start_view != StartView::Search {
                     self.start_view(StartView::Home);
@@ -2429,15 +2523,15 @@ impl App {
             }
             Hit::RecentSearch(i) => {
                 if let Some(q) = self.m.searches.get(i).cloned() {
-                    self.m.query = q;
+                    self.m.query.set(&q);
                     self.m.undo = None;
                     self.no_layout_fix = true;
                     self.search_now();
                 }
             }
             Hit::WebSearch => {
-                web_search(&self.m.query);
-                remember_search(&mut self.m.searches, &self.m.query);
+                web_search(&self.m.query.text);
+                remember_search(&mut self.m.searches, &self.m.query.text);
                 self.close_panel();
                 return;
             }
@@ -2446,7 +2540,7 @@ impl App {
                     self.start_view(StartView::Home);
                     return;
                 }
-                self.m.query.clear();
+                self.m.query.set("");
                 self.m.undo = None;
                 self.m.results = search::Results::default();
                 self.m.sel = 0;
@@ -2454,7 +2548,7 @@ impl App {
             }
             Hit::LayoutUndo => {
                 if let Some(u) = self.m.undo.take() {
-                    self.m.query = u;
+                    self.m.query.set(&u);
                 }
                 self.no_layout_fix = true;
                 self.search_now();
@@ -2579,10 +2673,16 @@ impl App {
                 });
                 return;
             }
-            Hit::QAiField => {
-                if !matches!(self.m.edit, Some((EditField::AiPrompt, _))) {
-                    self.m.edit = Some((EditField::AiPrompt, self.m.ai_prompt.clone()));
+            Hit::QAiField => self.focus_edit(EditField::AiPrompt),
+            Hit::QAiOpen => {
+                // the AI page: its prompt box has the keys at once
+                if matches!(self.m.ai, AiState::Failed(_)) {
+                    self.m.ai = AiState::Idle;
                 }
+                self.open_qpage(QPage::AiWall);
+                self.focus_edit(EditField::AiPrompt);
+                self.paint_panel();
+                return;
             }
             Hit::QAiCreate | Hit::QAiAgain => self.ai_create(),
             Hit::QAiSet => {
@@ -2600,13 +2700,7 @@ impl App {
                     return;
                 }
             }
-            Hit::SetField(k) => {
-                let f = if k == 0 { EditField::Key } else { EditField::Relay };
-                if self.m.edit.as_ref().map(|e| e.0) != Some(f) {
-                    let start = if k == 1 { rtbcore::aiwall::relay_saved().0 } else { String::new() };
-                    self.m.edit = Some((f, start));
-                }
-            }
+            Hit::SetField(k) => self.focus_edit(if k == 0 { EditField::Key } else { EditField::Relay }),
             Hit::SetClear(k) => {
                 if k == 0 {
                     rtbcore::aiwall::clear_key();
@@ -2644,6 +2738,11 @@ impl App {
                 });
             }
             Hit::QBack => {
+                // the AI page goes back to the Background page it came from
+                if self.m.qpage == QPage::AiWall {
+                    self.open_qpage(QPage::Background);
+                    return;
+                }
                 m_reset_qpage(&mut self.m);
                 self.m.qpage_t0 = Some(std::time::Instant::now());
                 start_anim();
@@ -2663,13 +2762,7 @@ impl App {
                 return;
             }
             Hit::QCheck => self.m.qauto = !self.m.qauto,
-            Hit::QField(k) => {
-                let f = if k == 0 { EditField::WifiPass } else { EditField::WifiSsid };
-                if self.m.edit.as_ref().map(|e| e.0) != Some(f) {
-                    let start = if k == 0 { self.m.qpass.clone() } else { self.m.qssid.clone() };
-                    self.m.edit = Some((f, start));
-                }
-            }
+            Hit::QField(k) => self.focus_edit(if k == 0 { EditField::WifiPass } else { EditField::WifiSsid }),
             Hit::QLink => {
                 shell_open(crate::qpages::page_link(self.m.qpage).1);
                 self.close_panel();
@@ -2740,7 +2833,7 @@ impl App {
                             return;
                         }
                     }
-                    QPage::Background | QPage::None => {}
+                    QPage::Background | QPage::AiWall | QPage::None => {}
                 }
             }
             Hit::QBtn(i, k) => {
@@ -3046,7 +3139,7 @@ impl App {
             let need = crate::qpages::wifi_needs_key(&self.m, n);
             if need && pass.is_empty() {
                 self.m.qmsg = Some((key, "Enter the network security key".into(), true));
-                self.m.edit = Some((EditField::WifiPass, String::new()));
+                self.m.edit = Some((EditField::WifiPass, Field::default()));
                 self.paint_panel();
                 return;
             }
@@ -3561,7 +3654,60 @@ fn rename_field(name: &str) -> crate::field::Field {
     f
 }
 
-/// Put text on the clipboard (Ctrl+C / Ctrl+X in the folder name).
+/// Ctrl and Shift held now. The self-test can hold them too (posted keys never change the key state).
+fn key_mods() -> (bool, bool) {
+    let t = TEST_MODS.load(Ordering::SeqCst);
+    unsafe { (GetKeyState(VK_CONTROL.0 as i32) < 0 || t & 1 != 0, GetKeyState(VK_SHIFT.0 as i32) < 0 || t & 2 != 0) }
+}
+static TEST_MODS: AtomicU8 = AtomicU8::new(0);
+
+/// A typed character in a text box: Backspace (Ctrl+Backspace comes as DEL), or a letter as far as `max` UTF-16
+/// units allow. Returns whether the text changed.
+fn field_char(f: &mut Field, c: char, max: usize) -> bool {
+    let before = f.text.clone();
+    match c {
+        '\u{8}' => {
+            f.key(0x08, false, false);
+        }
+        '\u{7f}' => {
+            f.key(0x08, true, false);
+        }
+        c if !c.is_control() => {
+            f.type_in(&c.to_string(), max);
+        }
+        _ => return false,
+    }
+    f.text != before
+}
+
+/// An editing key in a text box (field.rs holds the EDIT control's rules): the caret keys with Shift and Ctrl,
+/// Delete, Ctrl+Delete, Ctrl+A, Ctrl+Z and the clipboard (Ctrl+C / X / V, Ctrl+Insert, Shift+Insert, Shift+Delete).
+/// A secret box never gives its text out. A paste takes the first line, as a one-line EDIT does. None when it is
+/// not an editing key; else whether the text changed.
+fn field_key(f: &mut Field, k: VIRTUAL_KEY, ctrl: bool, shift: bool, max: usize, secret: bool) -> Option<bool> {
+    let before = f.text.clone();
+    let copy = ctrl && !shift && (k == VK_C || k == VK_INSERT);
+    let cut = (ctrl && !shift && k == VK_X) || (shift && !ctrl && k == VK_DELETE && f.has_sel());
+    let paste = (ctrl && !shift && k == VK_V) || (shift && !ctrl && k == VK_INSERT);
+    if copy || cut {
+        if secret || !f.has_sel() {
+            return Some(false);
+        }
+        set_clipboard_text(&f.selected());
+        if cut {
+            f.delete_sel();
+        }
+    } else if paste {
+        let t = clipboard_text();
+        let line = t.split(['\r', '\n']).next().unwrap_or_default();
+        f.type_in(line, max);
+    } else if !f.key(k.0, ctrl, shift) {
+        return None;
+    }
+    Some(f.text != before)
+}
+
+/// Put text on the clipboard (Ctrl+C / Ctrl+X in a text box).
 fn set_clipboard_text(s: &str) {
     use windows::Win32::System::DataExchange::*;
     use windows::Win32::System::Memory::*;
@@ -3664,8 +3810,15 @@ fn m_reset_qpage(m: &mut Model) {
     m.qmsg = None;
     m.qpass.clear();
     m.qssid.clear();
-    if matches!(m.edit, Some((EditField::WifiPass | EditField::WifiSsid, _))) {
-        m.edit = None;
+    match m.edit.as_ref().map(|e| e.0) {
+        Some(EditField::WifiPass | EditField::WifiSsid) => m.edit = None,
+        // leaving the AI page keeps what was typed
+        Some(EditField::AiPrompt) => {
+            if let Some((_, f)) = m.edit.take() {
+                m.ai_prompt = f.text;
+            }
+        }
+        _ => {}
     }
 }
 
@@ -4359,22 +4512,13 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             }
         })
         .is_some(),
-        WM_TIMER if wp.0 == T_AIWORK => with_app(|a| {
-            if matches!(a.m.ai, AiState::Working(_)) {
-                if a.kind() == Some(PanelKind::Quick) {
-                    a.paint_panel();
-                }
-            } else {
-                unsafe {
-                    let _ = KillTimer(Some(h), T_AIWORK);
-                }
-            }
-        })
-        .is_some(),
         WM_AIWALL => with_app(|a| {
             let Some(r) = a.ai_slot.lock().ok().and_then(|mut s| s.take()) else { return };
             a.m.ai = match r {
-                Ok(p) => AiState::Done(p),
+                Ok(p) => {
+                    a.m.ai_last = Some(p.clone());
+                    AiState::Done(p)
+                }
                 Err(e) => AiState::Failed(e),
             };
             if a.kind() == Some(PanelKind::Quick) {
@@ -4609,8 +4753,9 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                 a.slider_to(i, x);
                 return;
             }
-            if a.m.rename_drag && a.m.renaming.is_some() {
-                a.m.rename_ptr = Some((x, false, 1));
+            // the button is down in a text box: the selection follows the pointer
+            if a.m.fdrag {
+                a.m.fptr = Some((x, false, 1));
                 a.paint_panel();
                 return;
             }
@@ -4675,7 +4820,11 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
         })
         .is_some(),
         WM_CAPTURECHANGED => with_app(|a| {
-            a.m.rename_drag = false;
+            if std::mem::take(&mut a.m.fdrag) {
+                if let Some(f) = a.focused_field() {
+                    f.end_drag();
+                }
+            }
             let dragged = a.panel.as_mut().and_then(|p| p.drag.take());
             if dragged.is_some() && a.kind() == Some(PanelKind::Settings) {
                 a.m.cfg.save();
@@ -4694,14 +4843,21 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             let (x, y) = panel_xy(a, lp);
             let Some(p) = a.panel.as_ref() else { return };
             let hit = p.hits.iter().find(|(r, _)| r.has(x, y)).map(|(_, h)| *h);
-            if a.m.renaming.is_some() && hit == Some(Hit::FolderName) {
+            // a press in a text box: it takes the keys and the caret goes under the pointer; a drag selects, a
+            // second press soon after selects a word (a drag then grows by words), Shift extends the selection
+            if let Some(which) = a.field_hit(hit) {
+                match which {
+                    Some(f) => a.focus_edit(f),
+                    None => a.leave_edit(),
+                }
+                a.m.ctx = None;
                 let s = a.panel.as_ref().and_then(|p| a.bars.get(p.bar)).map(|b| b.mon.scale()).unwrap_or(1.0);
-                let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
-                let dbl_ms = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime() } as u128;
-                let dbl = a.m.rename_last.is_some_and(|(t, x0)| t.elapsed().as_millis() <= dbl_ms && (x - x0).abs() < 4.0 * s);
-                a.m.rename_last = if dbl { None } else { Some((std::time::Instant::now(), x)) };
-                a.m.rename_ptr = Some((x, shift, if dbl { 2 } else { 0 }));
-                a.m.rename_drag = true;
+                let (_, shift) = key_mods();
+                let dbl_ms = unsafe { GetDoubleClickTime() } as u128;
+                let dbl = !shift && a.m.flast.is_some_and(|(t, x0)| t.elapsed().as_millis() <= dbl_ms && (x - x0).abs() < 4.0 * s);
+                a.m.flast = if dbl { None } else { Some((std::time::Instant::now(), x)) };
+                a.m.fptr = Some((x, shift, if dbl { 2 } else { 0 }));
+                a.m.fdrag = true;
                 a.m.caret = true;
                 unsafe {
                     SetCapture(h);
@@ -4713,15 +4869,9 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                 a.commit_rename();
             }
             if let Some((f, _)) = a.m.edit.as_ref() {
-                let own = matches!((f, hit), (EditField::AiPrompt, Some(Hit::QAiField | Hit::QAiCreate)) | (EditField::Key, Some(Hit::SetField(0))) | (EditField::Relay, Some(Hit::SetField(1))) | (EditField::WifiPass, Some(Hit::QField(0))) | (EditField::WifiSsid, Some(Hit::QField(1))));
+                let own = matches!((f, hit), (EditField::AiPrompt, Some(Hit::QAiField | Hit::QAiCreate | Hit::QAiSet | Hit::QAiAgain)));
                 if !own {
-                    if *f == EditField::AiPrompt {
-                        if let Some((_, b)) = a.m.edit.take() {
-                            a.m.ai_prompt = b;
-                        }
-                    } else {
-                        a.commit_edit();
-                    }
+                    a.leave_edit();
                 }
             }
             // a click beside an open in-page menu only closes the menu
@@ -4753,9 +4903,9 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
         .is_some(),
         WM_LBUTTONUP => with_app(|a| {
             let (x, y) = panel_xy(a, lp);
-            if a.m.rename_drag {
-                a.m.rename_drag = false;
-                if let Some(f) = a.m.renaming.as_mut() {
+            if a.m.fdrag {
+                a.m.fdrag = false;
+                if let Some(f) = a.focused_field() {
                     f.end_drag();
                 }
                 unsafe {
@@ -4854,38 +5004,13 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                 char::from_u32(u).unwrap_or('\0')
             };
             a.m.caret = true;
-            // a text field being typed in takes the keys
-            if let Some((_, buf)) = a.m.edit.as_mut() {
-                match c {
-                    '\u{8}' => {
-                        buf.pop();
-                    }
-                    c if !c.is_control() && buf.chars().count() < 300 => buf.push(c),
-                    _ => return,
+            // a page's text box or a folder name takes the keys
+            if a.m.edit.is_some() || a.m.renaming.is_some() {
+                let max = a.m.edit.as_ref().map(|e| e.0.max()).unwrap_or(RENAME_MAX);
+                let Some(f) = a.focused_field() else { return };
+                if field_char(f, c, max) {
+                    a.paint_panel();
                 }
-                a.paint_panel();
-                return;
-            }
-            // a folder name being typed takes the keys
-            if let Some(f) = a.m.renaming.as_mut() {
-                match c {
-                    // Backspace, Ctrl+Backspace
-                    '\u{8}' => {
-                        f.key(0x08, false, false);
-                    }
-                    '\u{7f}' => {
-                        f.key(0x08, true, false);
-                    }
-                    c if !c.is_control() => {
-                        let (a0, b0) = f.sel_range();
-                        if f.len16() - (b0 - a0) < 40 {
-                            f.insert(&c.to_string());
-                        }
-                    }
-                    _ => return,
-                }
-                a.m.caret = true;
-                a.paint_panel();
                 return;
             }
             // typing on the Start page searches right there: the results take the middle part
@@ -4898,41 +5023,24 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             if !a.searching() {
                 return;
             }
-            match c {
-                '\u{8}' => {
-                    if a.m.query.pop().is_none() {
-                        return;
-                    }
-                    a.m.undo = None;
-                    if a.m.query.is_empty() && a.kind() == Some(PanelKind::Start) {
-                        // nothing typed any more: the Start page comes back
-                        a.start_view(StartView::Home);
-                        return;
-                    }
-                }
-                c if !c.is_control() => a.m.query.push(c),
-                _ => return,
+            let before = a.m.query.text.clone();
+            if field_char(&mut a.m.query, c, QUERY_MAX) {
+                a.query_changed(&before, false);
             }
-            a.m.ctx = None;
-            a.m.armed = None;
-            a.no_layout_fix = false;
-            a.search_now();
-            a.paint_panel();
         })
         .is_some(),
         WM_SYSKEYDOWN if VIRTUAL_KEY(wp.0 as u16) == VK_RETURN => with_app(|a| {
             // Alt+Enter: search the web for what is typed
-            if a.searching() && !a.m.query.trim().is_empty() {
-                web_search(&a.m.query);
-                remember_search(&mut a.m.searches, &a.m.query);
+            if a.searching() && !a.m.query.text.trim().is_empty() {
+                web_search(&a.m.query.text);
+                remember_search(&mut a.m.searches, &a.m.query.text);
                 a.close_panel();
             }
         })
         .is_some(),
         WM_KEYDOWN => with_app(|a| {
             let k = VIRTUAL_KEY(wp.0 as u16);
-            let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
-            let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+            let (ctrl, shift) = key_mods();
             let kind = a.kind();
             let start = kind == Some(PanelKind::Start);
             let all = start && a.m.start_view == StartView::AllApps;
@@ -4942,26 +5050,30 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                 _ => None,
             };
             a.m.caret = true;
-            // a text field: Enter keeps it, Esc drops it, Ctrl+V pastes
-            if a.m.edit.is_some() {
+            // a page's text box: Enter keeps it (the AI prompt makes the picture), Esc drops it, the rest edits
+            if let Some(which) = a.m.edit.as_ref().map(|e| e.0) {
                 match k {
                     VK_RETURN if lp.0 & 0x4000_0000 == 0 => {
-                        let f = a.m.edit.as_ref().map(|e| e.0);
-                        a.commit_edit();
-                        if f == Some(EditField::WifiSsid) {
-                            a.m.edit = Some((EditField::WifiPass, a.m.qpass.clone()));
-                        } else if f == Some(EditField::WifiPass) {
-                            a.wifi_connect_open();
+                        if which == EditField::AiPrompt {
+                            a.ai_create();
+                        } else {
+                            a.commit_edit();
+                            if which == EditField::WifiSsid {
+                                a.focus_edit(EditField::WifiPass);
+                            } else if which == EditField::WifiPass {
+                                a.wifi_connect_open();
+                            }
                         }
                     }
                     VK_ESCAPE => a.m.edit = None,
-                    VK_V if ctrl => {
-                        let text: String = clipboard_text().chars().filter(|c| !c.is_control()).take(300).collect();
-                        if let Some((_, b)) = a.m.edit.as_mut() {
-                            b.push_str(&text);
+                    // Backspace comes as a typed character
+                    VK_BACK => return,
+                    _ => {
+                        let Some((f, fld)) = a.m.edit.as_mut() else { return };
+                        if field_key(fld, k, ctrl, shift, f.max(), f.secret()).is_none() {
+                            return;
                         }
                     }
-                    _ => return,
                 }
                 a.paint_panel();
                 return;
@@ -4971,41 +5083,34 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                 match k {
                     VK_RETURN => a.commit_rename(),
                     VK_ESCAPE => a.m.renaming = None,
-                    // Backspace comes as a typed character
                     VK_BACK => return,
                     _ => {
                         let Some(f) = a.m.renaming.as_mut() else { return };
-                        match k {
-                            VK_C | VK_X if ctrl => {
-                                let t = f.selected();
-                                if t.is_empty() {
-                                    return;
-                                }
-                                set_clipboard_text(&t);
-                                if k == VK_X {
-                                    f.delete_sel();
-                                }
-                            }
-                            VK_V if ctrl => {
-                                let t: String = clipboard_text().chars().filter(|c| !c.is_control()).collect();
-                                let (a0, b0) = f.sel_range();
-                                let room = 40usize.saturating_sub(f.len16() - (b0 - a0));
-                                let t: String = t.chars().take(room).collect();
-                                if t.is_empty() {
-                                    return;
-                                }
-                                f.insert(&t);
-                            }
-                            _ => {
-                                if !f.key(k.0, ctrl, shift) {
-                                    return;
-                                }
-                            }
+                        if field_key(f, k, ctrl, shift, RENAME_MAX, false).is_none() {
+                            return;
                         }
-                        a.m.caret = true;
                     }
                 }
                 a.paint_panel();
+                return;
+            }
+            // the search text is a real text box: caret keys, selection, clipboard, undo. Up and Down still move
+            // through the results; on the Start page's grids, with nothing typed, the arrows still move the tiles
+            let paste = (ctrl && !shift && k == VK_V) || (shift && !ctrl && k == VK_INSERT);
+            let edit_key = paste || matches!(k, VK_LEFT | VK_RIGHT | VK_HOME | VK_END | VK_DELETE) || (ctrl && matches!(k, VK_A | VK_C | VK_X | VK_Z | VK_INSERT));
+            if edit_key && ((searching && (!a.m.query.text.is_empty() || paste)) || (paste && start)) {
+                if paste && !searching {
+                    if clipboard_text().trim().is_empty() {
+                        return;
+                    }
+                    a.start_view(StartView::Search);
+                }
+                let before = a.m.query.text.clone();
+                match field_key(&mut a.m.query, k, ctrl, shift, QUERY_MAX, false) {
+                    None => {}
+                    Some(true) => a.query_changed(&before, paste),
+                    Some(false) => a.paint_panel(),
+                }
                 return;
             }
             let s = a.panel.as_ref().and_then(|p| a.bars.get(p.bar)).map(|b| b.mon.scale()).unwrap_or(1.0);
@@ -5033,7 +5138,7 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                 } else if start && !searching {
                     a.m.sel = home_nav(start_pins(&a.m).len(), a.m.recent.len().min(RECENT_N), a.m.sel, dir);
                 } else if searching && matches!(dir, Nav::Up | Nav::Down) {
-                    let n = if a.m.query.trim().is_empty() { a.m.recent.len().min(RECENT_N) } else { flat_hits(&a.m).len().max(1) };
+                    let n = if a.m.query.text.trim().is_empty() { a.m.recent.len().min(RECENT_N) } else { flat_hits(&a.m).len().max(1) };
                     a.m.sel = if dir == Nav::Down { (a.m.sel + 1).min(n.saturating_sub(1)) } else { a.m.sel.saturating_sub(1) };
                     a.m.armed = None;
                 }
@@ -5049,8 +5154,8 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                     } else if all || folder.is_some() || (start && searching) {
                         a.start_view(StartView::Home);
                         return;
-                    } else if kind == Some(PanelKind::Launcher) && !a.m.query.is_empty() {
-                        a.m.query.clear();
+                    } else if kind == Some(PanelKind::Launcher) && !a.m.query.text.is_empty() {
+                        a.m.query.set("");
                         a.m.undo = None;
                         a.m.results = search::Results::default();
                         a.m.sel = 0;
@@ -5058,26 +5163,6 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                     } else {
                         a.close_panel();
                         return;
-                    }
-                    a.paint_panel();
-                }
-                // paste into the field being typed in
-                VK_V if ctrl => {
-                    let text: String = clipboard_text().chars().filter(|c| !c.is_control()).take(200).collect();
-                    if text.is_empty() {
-                        return;
-                    }
-                    if start || kind == Some(PanelKind::Launcher) {
-                        if start && a.m.start_view != StartView::Search {
-                            if text.trim().is_empty() {
-                                return;
-                            }
-                            a.start_view(StartView::Search);
-                        }
-                        a.m.query.push_str(&text);
-                        a.m.armed = None;
-                        a.no_layout_fix = true;
-                        a.search_now();
                     }
                     a.paint_panel();
                 }
@@ -5621,7 +5706,7 @@ impl App {
                     self.m.start_view,
                     self.m.sel,
                     self.m.scope,
-                    self.m.query,
+                    self.m.query.text,
                     p.map(|p| p.hits.len()).unwrap_or(0),
                     self.m.ctx.as_ref().map(|c| c.rows.len()).unwrap_or(0),
                     self.m.letters,

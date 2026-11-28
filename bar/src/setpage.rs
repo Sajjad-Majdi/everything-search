@@ -110,7 +110,6 @@ pub fn draw_settings(cv: &Canvas, t: &Theme, m: &mut Model, w: f32, h: f32, s: f
     glass(cv, t, panel, 24.0 * s, s, None, true, m.cfg.blur);
     let max_scroll = (ph_full - ph).max(0.0);
     m.set_scroll = m.set_scroll.clamp(0.0, max_scroll);
-    let m = &*m;
     let mut hits: Vec<(R, Hit)> = vec![];
     let mut sliders = vec![R::default(); 2];
     let hov = |hh: Hit| hover == Some(hh);
@@ -208,7 +207,7 @@ fn label(cv: &Canvas, t: &Theme, rr: R, glyph: u32, text: &str, s: f32) -> f32 {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_row(cv: &Canvas, t: &Theme, m: &Model, row: &Row, rr: R, s: f32, hover: Option<Hit>, hits: &mut Vec<(R, Hit)>, sliders: &mut [R]) {
+fn draw_row(cv: &Canvas, t: &Theme, m: &mut Model, row: &Row, rr: R, s: f32, hover: Option<Hit>, hits: &mut Vec<(R, Hit)>, sliders: &mut [R]) {
     let hov = |hh: Hit| hover == Some(hh);
     match row {
         Row::Theme => {
@@ -308,28 +307,17 @@ fn draw_row(cv: &Canvas, t: &Theme, m: &Model, row: &Row, rr: R, s: f32, hover: 
             label(cv, t, rr, *glyph, text, s);
             let fw = 210.0 * s;
             let r = R::new(rr.r() - fw, rr.y + 10.0 * s, fw, rr.h - 20.0 * s);
-            let editing = matches!((&m.edit, k), (Some((EditField::Key, _)), 0) | (Some((EditField::Relay, _)), 1));
+            let which = if *k == 0 { EditField::Key } else { EditField::Relay };
+            let editing = matches!(&m.edit, Some((f, _)) if *f == which);
+            let fk = m.fx.get(&format!("sf:{k}"), if editing { 1.0 } else { 0.0 }, 0.15);
             cv.fill_round(r, 10.0 * s, t.field);
-            cv.stroke_round(r, 10.0 * s, if editing { t.accent.a(0.7) } else { t.field_border }, 1.0);
+            cv.stroke_round(r, 10.0 * s, t.field_border.mix(t.accent.a(0.7), fk), 1.0);
             let (relay, _) = rtbcore::aiwall::relay_saved();
-            let shown = if *k == 0 { if m.ai_key { "Saved ••••••••".to_string() } else { String::new() } } else { relay.clone() };
+            let shown = if *k == 0 { if m.ai_key { "Saved \u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}".to_string() } else { String::new() } } else { relay.clone() };
             let clear = if *k == 0 { m.ai_key } else { !relay.is_empty() };
-            let placeholder = if *k == 0 { "Paste your key" } else { "https://…" };
-            let txt = match (&m.edit, k) {
-                (Some((EditField::Key, b)), 0) => "•".repeat(b.chars().count().min(40)),
-                (Some((EditField::Relay, b)), 1) => b.clone(),
-                _ => shown,
-            };
+            let placeholder = if *k == 0 { "Paste your key" } else { "https://\u{2026}" };
             let tr = R::new(r.x + 10.0 * s, r.y, r.w - if clear { 40.0 * s } else { 20.0 * s }, r.h);
-            if txt.is_empty() {
-                cv.text(placeholder, tr, 12.5 * s, 400, Align::Left, t.text3);
-            } else {
-                cv.text(&txt, tr, 12.5 * s, 400, Align::Left, t.text);
-            }
-            if editing && m.caret {
-                let cx = (tr.x + cv.measure(&txt, 12.5 * s, 400).min(tr.w) + 1.0).round();
-                cv.fill(R::new(cx, (r.cy() - 8.0 * s).round(), 1.0, (16.0 * s).round()), t.accent);
-            }
+            crate::ui::edit_text(cv, t, m, which, tr, 12.5 * s, &shown, placeholder, s);
             hits.push((r, Hit::SetField(*k)));
             if clear {
                 let c = R::new(r.r() - 28.0 * s, r.cy() - 11.0 * s, 22.0 * s, 22.0 * s);

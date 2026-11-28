@@ -239,6 +239,35 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    /// A soft round light: `c` in the middle fading to nothing at the ellipse's edge (the AI page's aurora).
+    pub fn glow(&self, cx: f32, cy: f32, rx: f32, ry: f32, c: C) {
+        if c.3 <= 0.0 || rx <= 0.0 || ry <= 0.0 {
+            return;
+        }
+        unsafe {
+            let stops = [
+                D2D1_GRADIENT_STOP { position: 0.0, color: c.d2() },
+                D2D1_GRADIENT_STOP { position: 0.45, color: c.a(c.3 * 0.55).d2() },
+                D2D1_GRADIENT_STOP { position: 1.0, color: c.a(0.0).d2() },
+            ];
+            let Ok(coll) = self.dc.CreateGradientStopCollection(&stops, D2D1_COLOR_SPACE_SRGB, D2D1_COLOR_SPACE_SRGB, D2D1_BUFFER_PRECISION_8BPC_UNORM, D2D1_EXTEND_MODE_CLAMP, D2D1_COLOR_INTERPOLATION_MODE_STRAIGHT) else { return };
+            let props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES { center: Vector2 { X: cx, Y: cy }, gradientOriginOffset: Vector2 { X: 0.0, Y: 0.0 }, radiusX: rx, radiusY: ry };
+            let Ok(br) = self.dc.CreateRadialGradientBrush(&props, None, &coll) else { return };
+            self.dc.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: cx, Y: cy }, radiusX: rx, radiusY: ry }, &br);
+        }
+    }
+
+    /// Fill `r` with a straight gradient from `p0` to `p1` through `stops` (position 0..1, colour): a band of light.
+    pub fn fill_band(&self, r: R, p0: (f32, f32), p1: (f32, f32), stops: &[(f32, C)]) {
+        unsafe {
+            let st: Vec<D2D1_GRADIENT_STOP> = stops.iter().map(|(p, c)| D2D1_GRADIENT_STOP { position: *p, color: c.d2() }).collect();
+            let Ok(coll) = self.dc.CreateGradientStopCollection(&st, D2D1_COLOR_SPACE_SRGB, D2D1_COLOR_SPACE_SRGB, D2D1_BUFFER_PRECISION_8BPC_UNORM, D2D1_EXTEND_MODE_CLAMP, D2D1_COLOR_INTERPOLATION_MODE_STRAIGHT) else { return };
+            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: Vector2 { X: p0.0, Y: p0.1 }, endPoint: Vector2 { X: p1.0, Y: p1.1 } };
+            let Ok(br) = self.dc.CreateLinearGradientBrush(&props, None, &coll) else { return };
+            self.dc.FillRectangle(&r.d2(), &br);
+        }
+    }
+
     /// A rounded outline whose colour runs from `top` to `bottom` (the light edge of liquid glass).
     pub fn stroke_round_vgrad(&self, r: R, rad: f32, top: C, bottom: C, w: f32) {
         unsafe {

@@ -47,6 +47,18 @@ fn save_settings(v: &Value) -> Res<()> {
     write_atomic(&settings_path(), serde_json::to_string_pretty(v).unwrap_or_default().as_bytes())
 }
 
+/// The newest picture made so far (in Pictures\AI wallpapers), if any.
+pub fn last_saved() -> Option<String> {
+    let dir = PathBuf::from(std::env::var("USERPROFILE").ok()?).join("Pictures").join("AI wallpapers");
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().to_ascii_lowercase().ends_with(".jpg"))
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .max_by_key(|(t, _)| *t)
+        .map(|(_, p)| p.to_string_lossy().into_owned())
+}
+
 /// The Settings switch (off by default).
 pub fn enabled() -> bool {
     settings()["enabled"].as_bool().unwrap_or(false)
