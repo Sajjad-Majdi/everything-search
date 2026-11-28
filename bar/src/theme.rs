@@ -98,7 +98,9 @@ pub fn glass_alpha(dark: bool, transp: u8) -> (f32, f32) {
     }
     let k = transp.min(100) as f32 / 100.0;
     let l = |a: f32, b: f32| a + (b - a) * k;
-    if dark { (l(0.92, 0.44), l(0.96, 0.72)) } else { (l(0.92, 0.40), l(0.96, 0.74)) }
+    // light glass stays light over a dark wallpaper: thinner light glass let the dark show through and turned the
+    // islands a dirty grey, still looking dark (Sajjad 2026-11-28)
+    if dark { (l(0.92, 0.44), l(0.96, 0.72)) } else { (l(0.95, 0.66), l(0.97, 0.84)) }
 }
 
 impl Theme {
@@ -173,8 +175,8 @@ impl Theme {
                 danger: C::hex(0xC93636),
                 net_up: C::hex(0xB97C0C),
                 mem: C::hex(0x7656DA),
-                shadow: 0.55,
-                glass_shadow: 0.55,
+                shadow: 0.35,
+                glass_shadow: 0.30,
                 solid: tint(C::hex(0xEEF2F6), acc, 0.06),
             }
         };
