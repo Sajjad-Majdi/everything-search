@@ -27,6 +27,8 @@ pub struct WinInfo {
     pub group: String,
     pub monitor: isize,
     pub minimized: bool,
+    /// maximized (a change is told like a new title: the bar's islands go away over a maximized app)
+    pub maximized: bool,
     pub attention: bool,
     /// opening order (smaller = opened earlier); windows found at start keep Z order
     pub seq: u64,
@@ -37,7 +39,7 @@ impl WinInfo {
         json!({
             "hwnd": self.hwnd, "pid": self.pid, "title": self.title, "class": self.class, "aumid": self.aumid,
             "exe": self.exe, "group": self.group, "monitor": self.monitor, "minimized": self.minimized,
-            "attention": self.attention, "seq": self.seq,
+            "maximized": self.maximized, "attention": self.attention, "seq": self.seq,
         })
     }
 }
@@ -159,7 +161,7 @@ pub fn info(h: HWND, seq: u64) -> WinInfo {
         format!("pid:{app_pid}")
     };
     let monitor = unsafe { windows::Win32::Graphics::Gdi::MonitorFromWindow(h, windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST).0 as isize };
-    WinInfo { hwnd: h.0 as isize, pid: app_pid, title: window_text(h), class, aumid, exe, group, monitor, minimized: unsafe { IsIconic(h).as_bool() }, attention: false, seq }
+    WinInfo { hwnd: h.0 as isize, pid: app_pid, title: window_text(h), class, aumid, exe, group, monitor, minimized: unsafe { IsIconic(h).as_bool() }, maximized: unsafe { IsZoomed(h).as_bool() }, attention: false, seq }
 }
 
 /// All app windows now, in Z order (top first).
@@ -229,6 +231,7 @@ pub fn snapshot_default_relay() -> Vec<WinInfo> {
                     group: w["group"].as_str().unwrap_or("").into(),
                     monitor: w["monitor"].as_i64().unwrap_or(0) as isize,
                     minimized: w["minimized"].as_bool().unwrap_or(false),
+                    maximized: w["maximized"].as_bool().unwrap_or(false),
                     attention: w["attention"].as_bool().unwrap_or(false),
                     seq: w["seq"].as_u64().unwrap_or(0),
                 })
@@ -332,9 +335,10 @@ fn recheck(h: HWND) {
         (Some(old), true) => {
             let title = window_text(h);
             let minimized = unsafe { IsIconic(h).as_bool() };
+            let maximized = unsafe { IsZoomed(h).as_bool() };
             let monitor = unsafe { windows::Win32::Graphics::Gdi::MonitorFromWindow(h, windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST).0 as isize };
-            if title != old.title || minimized != old.minimized || monitor != old.monitor {
-                let w = WinInfo { title, minimized, monitor, ..old };
+            if title != old.title || minimized != old.minimized || maximized != old.maximized || monitor != old.monitor {
+                let w = WinInfo { title, minimized, maximized, monitor, ..old };
                 TRACKER.with(|t| {
                     if let Some(t) = t.borrow_mut().as_mut() {
                         t.wins.insert(key, w.clone());

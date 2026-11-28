@@ -32,7 +32,8 @@ pub struct ShotOpts {
     pub scope: usize,
     /// selected item
     pub sel: usize,
-    /// settings and motion: transp, strength, left, fold, magnify, magx (pointer x), foldk (0..1)
+    /// settings and motion: transp, strength, left, lvis / avis / svis (fold), max, magnify, magx (pointer x),
+    /// foldk (0..1)
     pub sets: Vec<(String, String)>,
 }
 
@@ -111,14 +112,21 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
         m.cfg.theme = if d { ThemeMode::Dark } else { ThemeMode::Light };
     }
     let mut mo = crate::ui::Motion::default();
+    let (mut maxed, mut foldk) = (false, None);
     for (k, v) in &o.sets {
         let n: f32 = v.parse().unwrap_or(0.0);
         match k.as_str() {
             "transp" => m.cfg.transp = n as u8,
             "strength" => m.cfg.strength = n as u8,
             "left" => m.cfg.left = n as u8,
-            "fold" => m.cfg.status_fold = n > 0.0,
-            "foldk" => mo.fold = n,
+            "top" => m.cfg.status_top = n > 0.0,
+            // islands hidden at their edge: fold (old name) / svis = status, lvis = left, avis = apps; max = a
+            // maximized app (all away); foldk = how far out every hidden one is (0 away .. 1 out)
+            "fold" | "svis" => m.cfg.autohide[STATUS] = n > 0.0,
+            "lvis" => m.cfg.autohide[LEFT] = n > 0.0,
+            "avis" => m.cfg.autohide[APPS] = n > 0.0,
+            "max" => maxed = n > 0.0,
+            "foldk" => foldk = Some(n),
             "magnify" => m.cfg.magnify = n > 0.0,
             "langpop" => m.lang_pop = std::time::Instant::now().checked_sub(std::time::Duration::from_millis(600)),
             "net" => m.cfg.meter = n > 0.0,
@@ -131,8 +139,14 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
         }
     }
     m.cfg.blur = m.cfg.transp > 0;
-    if m.cfg.status_fold && !o.sets.iter().any(|(k, _)| k == "foldk") {
-        mo.fold = 0.0;
+    // the left island turned off is away for good
+    if m.cfg.left >= 2 {
+        mo.fold[LEFT] = 0.0;
+    }
+    for k in 0..3 {
+        if m.cfg.autohide[k] || (maxed && m.cfg.hide_on_max) {
+            mo.fold[k] = foldk.unwrap_or(0.0);
+        }
     }
     m.query.set(&o.query);
     m.scope = o.scope;

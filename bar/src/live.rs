@@ -169,8 +169,54 @@ const T_DNDTEST: usize = 31;
 const T_LANG: usize = 10;
 /// a tooltip shows after the pointer rests 600 ms on a bar item
 const T_TIP: usize = 11;
-/// a folded status island checks every 400 ms whether the pointer left it (then it folds again)
+/// an island that hides and is out checks every 400 ms whether the pointer, its page or a drag still keeps it
+/// out (else it slides away again)
 const T_FOLD: usize = 12;
+
+/// The island a page belongs to: while it is open, that island stays out. The Settings page belongs to none
+/// (an island set to hide there goes away at once, so the choice shows on the bar itself).
+fn page_island(k: PanelKind) -> Option<usize> {
+    match k {
+        PanelKind::Start | PanelKind::Launcher | PanelKind::Menu(_) | PanelKind::Preview(_) | PanelKind::BarMenu(BarMenu::Start) => Some(APPS),
+        PanelKind::Quick | PanelKind::Tray | PanelKind::Calendar | PanelKind::BarMenu(BarMenu::Clock | BarMenu::Status | BarMenu::Lang) => Some(STATUS),
+        PanelKind::WsMenu(_) => Some(LEFT),
+        _ => None,
+    }
+}
+
+/// What a window looks like for the maximized check.
+#[derive(Clone, Copy, Debug, Default)]
+struct MaxProbe {
+    monitor: isize,
+    maximized: bool,
+    minimized: bool,
+    visible: bool,
+    cloaked: bool,
+}
+
+fn probe_window(hw: isize) -> MaxProbe {
+    let h = HWND(hw as *mut _);
+    unsafe {
+        if !IsWindow(Some(h)).as_bool() {
+            return MaxProbe::default();
+        }
+        MaxProbe {
+            monitor: windows::Win32::Graphics::Gdi::MonitorFromWindow(h, windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST).0 as isize,
+            maximized: IsZoomed(h).as_bool(),
+            minimized: IsIconic(h).as_bool(),
+            visible: IsWindowVisible(h).as_bool(),
+            cloaked: winlist::cloaked(h),
+        }
+    }
+}
+
+/// The monitors with a maximized app on them (pure rule, for tests).
+fn maxed_monitors(probes: &[MaxProbe]) -> Vec<isize> {
+    let mut v: Vec<isize> = probes.iter().filter(|p| p.maximized && !p.minimized && p.visible && !p.cloaked && p.monitor != 0).map(|p| p.monitor).collect();
+    v.sort_unstable();
+    v.dedup();
+    v
+}
 
 /// An eased move from one value to another (cubic ease-out): the value now, and whether it still runs.
 fn ease_val(a: &(f32, f32, std::time::Instant), dur: f32) -> (f32, bool) {
@@ -302,8 +348,10 @@ struct Bar {
     /// the magnifier is on)
     shade: Option<Island>,
     shade_key: Option<(R, Vec<R>, bool)>,
-    /// the status island's fold (0 folded .. 1 open): from, to, start
-    fold: (f32, f32, std::time::Instant),
+    /// each island's slide (LEFT, APPS, STATUS): 1 out .. 0 away at its screen edge; from, to, start
+    fold: [(f32, f32, std::time::Instant); 3],
+    /// a maximized app is on this monitor (with the option on, its islands go away)
+    maxed: bool,
     /// a motion of this bar is running (one more frame after it ends)
     moving: bool,
 }
@@ -391,6 +439,8 @@ struct App {
     look_dirty: bool,
     /// when time.ir last failed (no new try for 10 minutes)
     cal_fail: Option<std::time::Instant>,
+    /// the self-test's own maximized window (test copies on a hidden desktop only)
+    test_win: isize,
 }
 
 thread_local! {
@@ -581,14 +631,20 @@ impl App {
     }
 
     fn build_bars(&mut self) {
+        // each monitor's islands go on where they were in the new windows (out, away, or sliding)
+        let old: Vec<(isize, [(f32, f32, std::time::Instant); 3], bool)> = self.bars.iter().map(|b| (b.mon.handle, b.fold, b.maxed)).collect();
         self.destroy_bars();
         for mon in monitors::list() {
+            let now = std::time::Instant::now();
+            // a new monitor: what is set to hide starts away, with no motion
+            let first = |k: usize| if self.m.cfg.autohide[k] || (k == LEFT && self.m.cfg.left >= 2) { 0.0 } else { 1.0 };
+            let (fold, maxed) = old.iter().find(|o| o.0 == mon.handle).map(|o| (o.1, o.2)).unwrap_or(([0, 1, 2].map(|k| (first(k), first(k), now)), false));
             let s = mon.scale();
             let strip = ((ISL_H + EDGE * 2.0) * s).ceil() as i32;
             let (x, w) = (mon.rect.left, mon.rect.right - mon.rect.left);
             // the status island at the top (option) needs the whole height
             let (y, h) = if self.m.cfg.status_top { (mon.rect.top, mon.rect.bottom - mon.rect.top) } else { (mon.rect.bottom - strip, strip) };
-            self.bars.push(Bar { isl: vec![], mon, origin: (x, y), size: (w, h), lay: BarLayout::default(), dock: vec![], hover: None, hidden_for_fullscreen: false, glide: None, preview_wait: None, mag_x: 0.0, mag: (0.0, 0.0, std::time::Instant::now()), magwin: None, shade: None, shade_key: None, fold: (0.0, 0.0, std::time::Instant::now()), moving: false });
+            self.bars.push(Bar { isl: vec![], mon, origin: (x, y), size: (w, h), lay: BarLayout::default(), dock: vec![], hover: None, hidden_for_fullscreen: false, glide: None, preview_wait: None, mag_x: 0.0, mag: (0.0, 0.0, std::time::Instant::now()), magwin: None, shade: None, shade_key: None, fold, maxed, moving: false });
         }
     }
 
@@ -612,7 +668,7 @@ impl App {
         let (w, h) = (b.size.0 as f32, b.size.1 as f32);
         let mo = Motion {
             mag: if self.m.cfg.magnify { Some((b.mag_x, ease_val(&b.mag, MAG_S).0)) } else { None },
-            fold: ease_val(&b.fold, FOLD_S).0,
+            fold: b.fold.map(|f| ease_val(&f, FOLD_S).0),
         };
         let lay = layout_bar(&self.meas, &self.m, &b.dock, w, h, s, &mo);
         // motion: the hover plate glides between tiles in 120 ms
@@ -631,7 +687,12 @@ impl App {
         };
         let pills: Vec<R> = lay.islands().iter().map(|r| R::new(r.x.floor(), r.y.floor(), r.w.ceil(), r.h.ceil())).collect();
         let plates = lay.plates(s);
-        let apps_k = lay.islands().iter().position(|r| *r == lay.apps_isl);
+        let apps_k = lay.apps_index();
+        // a window of a sliding island ends at the screen's sides and bottom (the next monitor never shows it)
+        let on_screen = |r: R| {
+            let (x0, x1, y1) = (r.x.max(0.0), r.r().min(w), r.b().min(h));
+            R::new(x0, r.y, (x1 - x0).max(1.0), (y1 - r.y).max(1.0))
+        };
         // a live window draws its glass only: the shade window below draws the islands' shadows
         let t_glass = Theme { glass_shadow: 0.0, ..t };
         let blur = self.m.cfg.blur;
@@ -663,10 +724,10 @@ impl App {
             // window is made once for the widest magnified island plus the room the icons grow into. While the
             // magnifier works nothing about the window changes: a window call and the picture drawn for it reach
             // the screen in different frames, and that shows as a jump
-            let roomy = glassy && self.m.cfg.magnify && Some(k) == apps_k;
+            let roomy = glassy && self.m.cfg.magnify && Some(k) == apps_k && !lay.handle[APPS];
             let win = if roomy {
                 let (reach, room, a) = (mag_reach(lay.tile), (MAG_ROOM * s).ceil(), lay.apps_rest);
-                R::new((a.x - reach).floor(), (a.y - room).floor(), (a.w + 2.0 * reach).ceil(), (a.h + room).ceil())
+                on_screen(R::new((a.x - reach).floor(), (a.y - room).floor(), (a.w + 2.0 * reach).ceil(), (a.h + room).ceil()))
             } else {
                 pill
             };
@@ -761,7 +822,7 @@ impl App {
                     x1 = x1.max(isl.rect.r());
                     y1 = y1.max(isl.rect.b());
                 }
-                let r = R::new((x0 - mg).floor(), (y0 - mg).floor(), (x1 - x0 + 2.0 * mg).ceil(), (y1 - y0 + 2.0 * mg).ceil());
+                let r = on_screen(R::new((x0 - mg).floor(), (y0 - mg).floor(), (x1 - x0 + 2.0 * mg).ceil(), (y1 - y0 + 2.0 * mg).ceil()));
                 if r != sh.rect {
                     let first = sh.rect == R::default();
                     sh.rect = r;
@@ -997,6 +1058,9 @@ impl App {
             self.m.set_scroll = 0.0;
         }
         self.open_panel_inner(kind, bar);
+        if page_island(kind).is_some() {
+            self.fold_check();
+        }
         if matches!(kind, PanelKind::Start | PanelKind::Launcher | PanelKind::Settings) {
             self.mark_page_buttons();
         }
@@ -1391,7 +1455,8 @@ impl App {
         // islands in panel (monitor) coordinates
         let off_y = (b.origin.1 - p.origin.1) as f32;
         let shift = |r: R| R::new(r.x, r.y + off_y, r.w, r.h);
-        let hit_rect = |want: Hit| b.lay.hits.iter().find(|(_, x)| *x == want).map(|(r, _)| shift(*r));
+        // pages open where the islands are when out (never at one that slides, or at a handle)
+        let hit_rect = |want: Hit| b.lay.rest_hit(want).map(shift);
         // the in-page menu opened or closed since the last frame: its motion starts
         let now = std::time::Instant::now();
         match (&self.m.ctx, self.m.ctx_last.is_some()) {
@@ -1451,40 +1516,40 @@ impl App {
         let mut new_sel: Option<R> = None;
         let (panel_r, hits, sliders) = match p.kind {
             PanelKind::Launcher => {
-                let l = draw_launcher(cv, &t, &mut self.m, &mut p.surf.icons, w, h, s, shift(b.lay.apps_isl).y, None);
+                let l = draw_launcher(cv, &t, &mut self.m, &mut p.surf.icons, w, h, s, shift(b.lay.rest[APPS]).y, None);
                 new_sel = l.sel;
                 (l.panel, l.hits, vec![])
             }
             PanelKind::Start => {
-                let l = draw_start(cv, &t, &mut self.m, &mut p.surf.icons, w, s, shift(b.lay.apps_isl), None);
+                let l = draw_start(cv, &t, &mut self.m, &mut p.surf.icons, w, s, shift(b.lay.rest[APPS]), None);
                 new_sel = l.sel;
                 (l.panel, l.hits, vec![])
             }
             PanelKind::Quick => {
                 self.m.scr_h = (b.mon.rect.bottom - b.mon.rect.top) as f32;
-                let q = draw_quick(cv, &t, &mut self.m, &mut p.surf.icons, shift(b.lay.status_isl), s, None);
+                let q = draw_quick(cv, &t, &mut self.m, &mut p.surf.icons, shift(b.lay.rest[STATUS]), s, None);
                 let (_, mut v) = draw_ctx(cv, &t, &self.m, q.panel, s);
                 v.extend(q.hits);
                 (q.panel, v, q.sliders)
             }
             PanelKind::Tray => {
-                let anchor = hit_rect(Hit::Tray).unwrap_or(shift(b.lay.status_isl));
+                let anchor = hit_rect(Hit::Tray).unwrap_or(shift(b.lay.rest[STATUS]));
                 draw_tray(cv, &t, &mut self.m, &mut p.surf.icons, anchor, s)
             }
             PanelKind::Menu(i) => {
                 let rows = b.dock.get(i).map(|d| dock_menu(d, &self.m)).unwrap_or_default();
-                let anchor = hit_rect(Hit::Dock(i)).unwrap_or(shift(b.lay.apps_isl));
+                let anchor = hit_rect(Hit::Dock(i)).unwrap_or(shift(b.lay.rest[APPS]));
                 let (r, hs) = draw_menu(cv, &t, &self.m, &rows, anchor, w, s, p.hover);
                 (r, hs, vec![])
             }
             PanelKind::WsMenu(i) => {
                 let rows = ws_menu(&self.m);
-                let anchor = hit_rect(Hit::Workspace(i)).or_else(|| hit_rect(Hit::Desk(i))).unwrap_or(shift(b.lay.ws_isl));
+                let anchor = hit_rect(Hit::Workspace(i)).or_else(|| hit_rect(Hit::Desk(i))).unwrap_or(shift(b.lay.rest[LEFT]));
                 let (r, hs) = draw_menu(cv, &t, &self.m, &rows, anchor, w, s, p.hover);
                 (r, hs, vec![])
             }
             PanelKind::Tip(hh) => {
-                let anchor = hit_rect(hh).unwrap_or(shift(b.lay.status_isl));
+                let anchor = hit_rect(hh).unwrap_or(shift(b.lay.rest[STATUS]));
                 let text = tip_text(&self.m, hh, &b.dock).unwrap_or_default();
                 (draw_tip(cv, &t, &self.m, &text, anchor, w, s), vec![], vec![])
             }
@@ -1502,7 +1567,7 @@ impl App {
                 (r, hs, vec![])
             }
             PanelKind::Calendar => {
-                let anchor = hit_rect(Hit::Clock).unwrap_or(shift(b.lay.status_isl));
+                let anchor = hit_rect(Hit::Clock).unwrap_or(shift(b.lay.rest[STATUS]));
                 let (r, hs) = crate::calpage::draw_calendar(cv, &t, &self.m, anchor, w, h, s, p.hover);
                 (r, hs, vec![])
             }
@@ -1511,7 +1576,7 @@ impl App {
             }
             PanelKind::Preview(i) => {
                 let d = b.dock.get(i).cloned().unwrap_or_default();
-                let anchor = hit_rect(Hit::Dock(i)).unwrap_or(shift(b.lay.apps_isl));
+                let anchor = hit_rect(Hit::Dock(i)).unwrap_or(shift(b.lay.rest[APPS]));
                 let (r, hs, fr) = draw_preview(cv, &t, &mut self.m, &mut p.surf.icons, &d, anchor, w, s, p.hover);
                 frames = fr.into_iter().zip(d.windows.iter().copied()).collect::<Vec<(R, isize)>>();
                 (r, hs, vec![])
@@ -1665,6 +1730,7 @@ impl App {
             self.m.tray = tray::icons();
         }
         self.check_fullscreen();
+        self.check_maximized();
         // Windows stopped or started showing transparency (energy saver, the Transparency effects switch)
         let blur_flip = self.blur_changed();
         for i in 0..self.bars.len() {
@@ -1687,6 +1753,102 @@ impl App {
                         let _ = ShowWindow(i.surf.hwnd, if hide { SW_HIDE } else { SW_SHOWNA });
                     }
                 }
+            }
+        }
+    }
+
+    /// Is island `k` of bar `i` set to go away now: auto-hide, or a maximized app on that monitor (option)? The
+    /// left island set to None goes away for good (no handle).
+    fn hiding(&self, i: usize, k: usize) -> bool {
+        let c = &self.m.cfg;
+        let Some(b) = self.bars.get(i) else { return false };
+        (k == LEFT && c.left >= 2) || c.autohide[k] || (c.hide_on_max && b.maxed)
+    }
+
+    /// The pointer reached island `k` (its handle, or the island on its way out): it slides in.
+    fn reveal(&mut self, i: usize, k: usize) {
+        if !self.hiding(i, k) || (k == LEFT && self.m.cfg.left >= 2) {
+            return;
+        }
+        let Some(b) = self.bars.get_mut(i) else { return };
+        if b.fold[k].1 < 1.0 {
+            b.fold[k] = (ease_val(&b.fold[k], FOLD_S).0, 1.0, std::time::Instant::now());
+            b.moving = true;
+            start_anim();
+        }
+        let main = HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _);
+        unsafe {
+            SetTimer(Some(main), T_FOLD, 400, None);
+        }
+    }
+
+    /// Every island out or away. One that hides goes away unless the pointer is in it (or in its handle), one
+    /// of its pages is open, or an app is carried over the bar; one that does not hide comes out. T_FOLD runs
+    /// while an island that hides is out.
+    fn fold_check(&mut self) {
+        let mut pt = POINT { x: i32::MIN / 2, y: i32::MIN / 2 };
+        unsafe {
+            if GetCursorPos(&mut pt).is_err() {
+                pt = POINT { x: i32::MIN / 2, y: i32::MIN / 2 };
+            }
+        }
+        let page = self.panel.as_ref().and_then(|p| page_island(p.kind).map(|k| (p.bar, k)));
+        let carried = self.m.ddrag.is_some() || self.drag_pin.is_some() || self.m.dock_drop.is_some();
+        let now = std::time::Instant::now();
+        let mut watch = false;
+        let mut moved = false;
+        for i in 0..self.bars.len() {
+            for k in 0..3 {
+                let hide = self.hiding(i, k);
+                let gone = k == LEFT && self.m.cfg.left >= 2;
+                let b = &self.bars[i];
+                let s = b.mon.scale();
+                let (px, py) = ((pt.x - b.origin.0) as f32, (pt.y - b.origin.1) as f32);
+                let here = b.lay.isl(k).has(px, py) || (b.fold[k].1 >= 1.0 && b.lay.rest[k].inset(-6.0 * s, -6.0 * s).has(px, py));
+                let keep = !gone && (here || page == Some((i, k)) || (k == APPS && carried));
+                let want = if !hide || keep { 1.0 } else { 0.0 };
+                let b = &mut self.bars[i];
+                if want != b.fold[k].1 {
+                    b.fold[k] = (ease_val(&b.fold[k], FOLD_S).0, want, now);
+                    b.moving = true;
+                    moved = true;
+                }
+                watch |= hide && !gone && want == 1.0;
+            }
+        }
+        if moved {
+            start_anim();
+        }
+        let main = HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _);
+        unsafe {
+            if watch {
+                SetTimer(Some(main), T_FOLD, 400, None);
+            } else {
+                let _ = KillTimer(Some(main), T_FOLD);
+            }
+        }
+    }
+
+    /// Which monitors have a maximized app now (a window of the bar's list, or the self-test's own window,
+    /// that is maximized, shown, not minimized and on this virtual desktop). Its islands go away (option).
+    fn check_maximized(&mut self) {
+        let mut probes: Vec<MaxProbe> = self.m.windows.iter().map(|w| probe_window(w.hwnd)).collect();
+        if self.test_win != 0 {
+            probes.push(probe_window(self.test_win));
+        }
+        let on = maxed_monitors(&probes);
+        let mut changed = false;
+        for b in &mut self.bars {
+            let m = on.contains(&b.mon.handle);
+            if m != b.maxed {
+                b.maxed = m;
+                changed = true;
+            }
+        }
+        if changed {
+            self.fold_check();
+            for i in 0..self.bars.len() {
+                self.paint_bar(i);
             }
         }
     }
@@ -3291,7 +3453,7 @@ impl App {
         let old = std::mem::replace(&mut self.m.status.kb_mark, mark);
         self.m.kb_anim = Some((old, std::time::Instant::now()));
         // the status island is folded away: the new language shows in a small island for a moment
-        if self.m.cfg.status_fold && self.bars.iter().any(|b| b.fold.1 < 1.0) {
+        if self.bars.iter().any(|b| b.fold[STATUS].1 < 1.0) {
             self.m.lang_pop = Some(std::time::Instant::now());
             for b in &mut self.bars {
                 b.moving = true;
@@ -3321,6 +3483,10 @@ impl App {
         let mut rebuild_page = false;
         // leaving workspaces: every window they hid comes back first
         let mut leave_ws = false;
+        // an island goes away or comes out (no new windows: the islands slide)
+        let mut refold = false;
+        let mut left_changed = false;
+        let mut status_moved = false;
         match o {
             0 => c.theme = [ThemeMode::Auto, ThemeMode::Dark, ThemeMode::Light][v.min(2) as usize].clone(),
             1 => c.accent = if v == 0 { None } else { ACCENTS.get(v as usize - 1).copied() },
@@ -3330,20 +3496,46 @@ impl App {
             21 => c.meter_ram = !c.meter_ram,
             4 => c.launcher_center = v == 0,
             5 => {
-                c.status_top = v == 1;
-                rebuild = true;
+                if c.status_top != (v == 1) {
+                    c.status_top = v == 1;
+                    rebuild = true;
+                    status_moved = true;
+                }
             }
-            12 => {
-                let to = v.min(2);
+            // the left island's content (it comes on with it), or off (30, 2); it slides in or away, and with
+            // Desktops the dock shows only this desktop's windows
+            12 | 30 => {
+                let to = match (o, v) {
+                    (12, v) => v.min(1),
+                    (_, 2..) => 2,
+                    // shown or auto-hide: on, with what it held
+                    _ if c.left >= 2 => c.left_was.min(1),
+                    _ => c.left,
+                };
+                if o == 30 && v < 2 {
+                    c.autohide[LEFT] = v == 1;
+                }
                 if c.left == 0 && to != 0 {
                     leave_ws = true;
                 }
+                if c.left < 2 && to == 2 {
+                    c.left_was = c.left;
+                }
+                if to < 2 {
+                    c.left_was = to;
+                }
+                left_changed = c.left != to;
                 c.left = to;
-                rebuild = true;
+                refold = true;
             }
-            13 => {
-                c.status_fold = !c.status_fold;
-                rebuild = true;
+            // the apps and status islands: shown (0) or auto-hide (1)
+            31 | 32 => {
+                c.autohide[(o - 30) as usize] = v == 1;
+                refold = true;
+            }
+            33 => {
+                c.hide_on_max = !c.hide_on_max;
+                refold = true;
             }
             14 => {
                 c.magnify = !c.magnify;
@@ -3373,17 +3565,50 @@ impl App {
             self.show_all_workspaces();
             self.m.ws.merge_all();
         }
-        // icons are drawn per theme only once: a new theme or glass keeps them; a rebuild makes new windows
-        if rebuild || rebuild_page {
-            let bar = self.panel.as_ref().map(|p| p.bar).unwrap_or(0);
-            if rebuild {
-                // open_panel below replaces the page without closing it (closing ends a Settings-only run)
-                self.build_bars();
-                self.paint_all();
+        if left_changed {
+            // the dock shows only this desktop's windows with Desktops: read the windows again
+            let main = HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _);
+            unsafe {
+                let _ = PostMessageW(Some(main), WM_WINS, WPARAM(0), LPARAM(0));
             }
+        }
+        if refold {
+            self.fold_check();
+        }
+        // icons are drawn per theme only once: a new theme or glass keeps them; a rebuild makes new windows
+        if rebuild_page {
+            let bar = self.panel.as_ref().map(|p| p.bar).unwrap_or(0);
+            // open_panel replaces the page without closing it (closing ends a Settings-only run)
             self.open_panel(PanelKind::Settings, bar);
+        } else if rebuild {
+            self.build_bars();
+            if status_moved {
+                // the status island comes in from the right at its new place
+                let now = std::time::Instant::now();
+                for b in &mut self.bars {
+                    b.fold[STATUS] = (0.0, 1.0, now);
+                    b.moving = true;
+                }
+                start_anim();
+            }
+            self.fold_check();
+            self.paint_all();
+            self.raise_panel();
         } else {
             self.paint_all();
+            // a new island window goes on top of the others: the page stays above the bar
+            if left_changed {
+                self.raise_panel();
+            }
+        }
+    }
+
+    /// The open page above the bar's windows again (new island windows go to the top).
+    fn raise_panel(&self) {
+        if let Some(p) = self.panel.as_ref() {
+            unsafe {
+                let _ = SetWindowPos(p.surf.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
         }
     }
 
@@ -3419,7 +3644,7 @@ impl App {
                 let b = &self.bars[i];
                 let (a, bb, c) = LANG_POP_S;
                 let pop = self.m.lang_pop.is_some_and(|t| t.elapsed().as_secs_f32() < a + bb + c);
-                let running = ease_val(&b.mag, MAG_S).1 || ease_val(&b.fold, FOLD_S).1 || pop;
+                let running = ease_val(&b.mag, MAG_S).1 || b.fold.iter().any(|f| ease_val(f, FOLD_S).1) || pop;
                 self.paint_bar(i);
                 self.bars[i].moving = running;
                 moving |= running;
@@ -4306,14 +4531,10 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                         start_anim();
                     }
                 }
-                if a.m.cfg.status_fold && a.bars[i].lay.status_isl.has(x, y) && a.bars[i].fold.1 < 1.0 {
-                    let b = &mut a.bars[i];
-                    b.fold = (ease_val(&b.fold, FOLD_S).0, 1.0, now);
-                    b.moving = true;
-                    start_anim();
-                    let main = HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _);
-                    unsafe {
-                        SetTimer(Some(main), T_FOLD, 400, None);
+                // an island away (or on its way): the pointer at its handle brings it back
+                for k in 0..3 {
+                    if a.bars[i].fold[k].1 < 1.0 && a.bars[i].lay.isl(k).has(x, y) {
+                        a.reveal(i, k);
                     }
                 }
                 if repaint && hit == a.bars[i].hover {
@@ -4635,37 +4856,7 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
         .is_some(),
         WM_TIMER if wp.0 == T_TICK => with_app(|a| a.tick()).is_some(),
         WM_TIMER if wp.0 == T_LANG => with_app(|a| a.refresh_lang()).is_some(),
-        WM_TIMER if wp.0 == T_FOLD => with_app(|a| {
-            // fold the status island again once the pointer is away and none of its pages is open
-            let mut pt = POINT::default();
-            unsafe {
-                let _ = GetCursorPos(&mut pt);
-            }
-            let status_page = a.panel.as_ref().map(|p| (p.bar, matches!(p.kind, PanelKind::Quick | PanelKind::Tray | PanelKind::Settings | PanelKind::Calendar | PanelKind::BarMenu(BarMenu::Clock | BarMenu::Status | BarMenu::Lang))));
-            let mut open = 0;
-            for i in 0..a.bars.len() {
-                let b = &mut a.bars[i];
-                if b.fold.1 < 1.0 {
-                    continue;
-                }
-                let r = b.lay.status_isl;
-                let inside = r.has((pt.x - b.origin.0) as f32, (pt.y - b.origin.1) as f32);
-                if inside || status_page == Some((i, true)) {
-                    open += 1;
-                } else {
-                    b.fold = (ease_val(&b.fold, FOLD_S).0, 0.0, std::time::Instant::now());
-                    b.moving = true;
-                    start_anim();
-                }
-            }
-            if open == 0 {
-                let main = HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _);
-                unsafe {
-                    let _ = KillTimer(Some(main), T_FOLD);
-                }
-            }
-        })
-        .is_some(),
+        WM_TIMER if wp.0 == T_FOLD => with_app(|a| a.fold_check()).is_some(),
         WM_TIMER if wp.0 == T_TIP => with_app(|a| {
             unsafe {
                 let _ = KillTimer(Some(h), T_TIP);
@@ -4961,6 +5152,7 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             // a new app in front, or the shell's language event: the mark follows at once
             a.refresh_lang();
             a.check_fullscreen();
+            a.check_maximized();
             for i in 0..a.bars.len() {
                 a.paint_bar(i);
             }
@@ -5605,7 +5797,7 @@ pub fn run(target: Option<taskbar::Target>, quit_after: Option<u64>, win_key: bo
         let slot = q_slot.clone();
         std::thread::spawn(move || q_worker(q_rx, slot));
     }
-    let app = App { dev, meas, m, bars: vec![], panel: None, acts: acts.clone(), status_slot: status_slot.clone(), apps_slot: apps_slot.clone(), recent_slot, files_tx, files_slot, bright_at: None, ai_slot: Arc::new(Mutex::new(None)), device_lost: false, apps_at: Some(std::time::Instant::now()), setting_due: false, high_surrogate: None, icon_slot: Arc::new(Mutex::new(vec![])), selftest_i: 0, menu_at: R::default(), lang_target: 0, q_tx, q_slot, q_age: 0, closing: None, drag_pin: None, tip_wait: None, look_dirty: false, cal_fail: None, meter: meter::Meter::new(), last_minute: String::new(), no_layout_fix: false, tray_on: target.is_some() };
+    let app = App { dev, meas, m, bars: vec![], panel: None, acts: acts.clone(), status_slot: status_slot.clone(), apps_slot: apps_slot.clone(), recent_slot, files_tx, files_slot, bright_at: None, ai_slot: Arc::new(Mutex::new(None)), device_lost: false, apps_at: Some(std::time::Instant::now()), setting_due: false, high_surrogate: None, icon_slot: Arc::new(Mutex::new(vec![])), selftest_i: 0, menu_at: R::default(), lang_target: 0, q_tx, q_slot, q_age: 0, closing: None, drag_pin: None, tip_wait: None, look_dirty: false, cal_fail: None, test_win: 0, meter: meter::Meter::new(), last_minute: String::new(), no_layout_fix: false, tray_on: target.is_some() };
     APP.with(|a| *a.borrow_mut() = Some(app));
     with_app(|a| {
         a.build_bars();
@@ -5778,6 +5970,8 @@ enum Step {
     /// remember the Start pins and folders / compare them with what is there now (logs ok or FAIL)
     Snap,
     Expect(&'static str, fn(&StSnap, &StSnap) -> bool),
+    /// the self-test's own window on its hidden desktop: maximized (true) or gone (false)
+    MaxWin(bool),
 }
 
 /// The Start page's pins as shown, and its folders.
@@ -6090,11 +6284,40 @@ fn selftest_steps() -> Vec<Step> {
         Click(|h| matches!(h, Hit::SetOpt(0, 0))),
         Click(|h| matches!(h, Hit::SetOpt(12, 1))),
         Check("left desktops"),
-        Click(|h| matches!(h, Hit::SetOpt(12, 2))),
+        Click(|h| matches!(h, Hit::SetOpt(30, 2))),
         Click(|h| matches!(h, Hit::SetOpt(12, 0))),
-        Click(|h| matches!(h, Hit::SetOpt(13, 0))),
-        Check("status folds"),
-        Click(|h| matches!(h, Hit::SetOpt(13, 0))),
+        // the islands (Sajjad 2026-11-28): each one shown or hidden at its edge, the left one's content, the
+        // status place, and all of them away over a maximized app
+        Click(|h| matches!(h, Hit::SetOpt(32, 1))),
+        Check("status auto-hide"),
+        Click(|h| matches!(h, Hit::SetOpt(31, 1))),
+        Click(|h| matches!(h, Hit::SetOpt(30, 1))),
+        Check("all auto-hide"),
+        Click(|h| matches!(h, Hit::SetOpt(30, 2))),
+        Check("left off"),
+        Click(|h| matches!(h, Hit::SetOpt(12, 1))),
+        Check("left desktops hidden"),
+        Click(|h| matches!(h, Hit::SetOpt(30, 0))),
+        Click(|h| matches!(h, Hit::SetOpt(31, 0))),
+        Click(|h| matches!(h, Hit::SetOpt(32, 0))),
+        Click(|h| matches!(h, Hit::SetOpt(12, 0))),
+        Check("all shown"),
+        MaxWin(true),
+        Check("maximized app"),
+        // a page of an island keeps it out over the maximized app (the test window took the focus: the
+        // settings page closed)
+        Open(PanelKind::Start),
+        Check("start keeps the apps island out"),
+        Key(VK_ESCAPE),
+        Open(PanelKind::Settings),
+        Click(|h| matches!(h, Hit::SetOpt(33, 0))),
+        Check("maximized, option off"),
+        Click(|h| matches!(h, Hit::SetOpt(33, 0))),
+        MaxWin(false),
+        Check("app gone"),
+        Click(|h| matches!(h, Hit::SetOpt(5, 1))),
+        Check("status top"),
+        Click(|h| matches!(h, Hit::SetOpt(5, 0))),
         Wheel(-240),
         Wheel(240),
         Check("settings scrolled"),
@@ -6110,6 +6333,41 @@ fn selftest_log(line: &str) {
 }
 
 impl App {
+    /// The islands for the self-test log: settings, then per monitor whether a maximized app is there and each
+    /// island's slide target (1 out, 0 away).
+    fn islands_state(&self) -> String {
+        let c = &self.m.cfg;
+        let bars: Vec<String> = self.bars.iter().map(|b| format!("max {} out {:?}", b.maxed, b.fold.map(|f| f.1))).collect();
+        format!("auto-hide {:?} left {} top {} hide-on-max {} | {}", c.autohide, c.left, c.status_top, c.hide_on_max, bars.join(" | "))
+    }
+
+    /// The self-test's own window, on its hidden desktop: made and maximized, or gone.
+    fn selftest_window(&mut self, on: bool) {
+        unsafe {
+            if on {
+                if self.test_win == 0 {
+                    let cls = util::wide("RustTaskbarSelfTestWin");
+                    let hinst = windows::Win32::System::LibraryLoader::GetModuleHandleW(None).unwrap_or_default();
+                    unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+                        unsafe { DefWindowProcW(h, m, wp, lp) }
+                    }
+                    let wc = WNDCLASSW { lpfnWndProc: Some(proc), hInstance: hinst.into(), lpszClassName: PCWSTR(cls.as_ptr()), ..Default::default() };
+                    RegisterClassW(&wc);
+                    let title = util::wide("Rust Taskbar self-test window");
+                    if let Ok(h) = CreateWindowExW(WINDOW_EX_STYLE(0), PCWSTR(cls.as_ptr()), PCWSTR(title.as_ptr()), WS_OVERLAPPEDWINDOW, 100, 100, 400, 300, None, None, Some(hinst.into()), None) {
+                        self.test_win = h.0 as isize;
+                    }
+                }
+                if self.test_win != 0 {
+                    let _ = ShowWindow(HWND(self.test_win as *mut _), SW_SHOWMAXIMIZED);
+                }
+            } else if self.test_win != 0 {
+                let _ = DestroyWindow(HWND(self.test_win as *mut _));
+                self.test_win = 0;
+            }
+        }
+    }
+
     /// One self-test step; false when the list is done.
     fn selftest_step(&mut self, i: usize) -> bool {
         let steps = selftest_steps();
@@ -6165,10 +6423,15 @@ impl App {
                     _ => format!("expect {name}: FAIL, before {before:?}, now {now:?}"),
                 }
             }
+            Step::MaxWin(on) => {
+                self.selftest_window(on);
+                self.check_maximized();
+                format!("test window {}", if on { "maximized" } else { "gone" })
+            }
             Step::Check(name) => {
                 let p = self.panel.as_ref();
                 format!(
-                    "check {name}: page {:?}, view {:?}, drag {:?}, sel {}, scope {}, query {:?}, hits {}, menu {}, letters {}, scroll {:.0}/{:.0}, rect {:?}, renaming {:?}, folders {:?}, qpage {:?}, best acts {}, pins {:?}, tile page {} of {}, carried {:?}, tiles {:?}",
+                    "check {name}: page {:?}, view {:?}, drag {:?}, sel {}, scope {}, query {:?}, hits {}, menu {}, letters {}, scroll {:.0}/{:.0}, rect {:?}, renaming {:?}, folders {:?}, qpage {:?}, best acts {}, pins {:?}, tile page {} of {}, carried {:?}, tiles {:?}, islands {}",
                     p.map(|p| p.kind),
                     self.m.start_view,
                     self.m.sdrag.as_ref().map(|d| (d.moved, d.at, d.folder.clone(), d.from.clone())),
@@ -6189,7 +6452,8 @@ impl App {
                     self.m.qtpage + 1,
                     self.m.qgrid.pages,
                     self.m.qdrag.as_ref().map(|d| (d.name.clone(), d.to)),
-                    quick_tiles(&self.m).iter().map(|t| t.name).collect::<Vec<_>>()
+                    quick_tiles(&self.m).iter().map(|t| t.name).collect::<Vec<_>>(),
+                    self.islands_state()
                 )
             }
             _ => {
@@ -6273,5 +6537,33 @@ impl App {
         };
         selftest_log(&format!("step {i}: {what}"));
         true
+    }
+}
+
+#[cfg(test)]
+mod island_tests {
+    use super::*;
+    #[test]
+    fn maximized_apps_per_monitor() {
+        let p = |monitor: isize, maximized: bool| MaxProbe { monitor, maximized, minimized: false, visible: true, cloaked: false };
+        assert!(maxed_monitors(&[]).is_empty());
+        assert_eq!(maxed_monitors(&[p(1, false), p(2, true), p(2, true)]), vec![2]);
+        // minimized, hidden (workspaces), on another virtual desktop (cloaked), or gone: not there
+        assert!(maxed_monitors(&[MaxProbe { minimized: true, ..p(1, true) }]).is_empty());
+        assert!(maxed_monitors(&[MaxProbe { visible: false, ..p(1, true) }]).is_empty());
+        assert!(maxed_monitors(&[MaxProbe { cloaked: true, ..p(1, true) }]).is_empty());
+        assert!(maxed_monitors(&[MaxProbe::default()]).is_empty());
+        assert_eq!(maxed_monitors(&[p(3, true), p(1, true)]), vec![1, 3]);
+    }
+    #[test]
+    fn pages_keep_their_island_out() {
+        assert_eq!(page_island(PanelKind::Start), Some(APPS));
+        assert_eq!(page_island(PanelKind::Preview(2)), Some(APPS));
+        assert_eq!(page_island(PanelKind::Quick), Some(STATUS));
+        assert_eq!(page_island(PanelKind::BarMenu(BarMenu::Lang)), Some(STATUS));
+        assert_eq!(page_island(PanelKind::WsMenu(0)), Some(LEFT));
+        // the settings page shows a new choice on the bar at once: it keeps nothing out
+        assert_eq!(page_island(PanelKind::Settings), None);
+        assert_eq!(page_island(PanelKind::Tip(Hit::Clock)), None);
     }
 }

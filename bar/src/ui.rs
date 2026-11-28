@@ -40,17 +40,33 @@ pub fn lang_pop_k(m: &Model) -> f32 {
     }
 }
 
-/// What moves on the bar right now: the magnifier (pointer x, strength 0..1) and the status island's fold
-/// (0 folded to the clock .. 1 open).
+/// What moves on the bar right now: the magnifier (pointer x, strength 0..1) and each island's slide (1 out ..
+/// 0 slid away into its screen edge, where only a thin handle stays).
 #[derive(Clone, Copy, Debug)]
 pub struct Motion {
     pub mag: Option<(f32, f32)>,
-    pub fold: f32,
+    /// LEFT, APPS, STATUS
+    pub fold: [f32; 3],
 }
 
 impl Default for Motion {
     fn default() -> Self {
-        Motion { mag: None, fold: 1.0 }
+        Motion { mag: None, fold: [1.0; 3] }
+    }
+}
+
+/// Below this an island has slid away: only its handle is there.
+pub const FOLDED: f32 = 0.04;
+/// the apps island's handle at the bottom edge: thin, so a maximized app keeps almost all of its last row
+pub const HANDLE_B: f32 = 6.0;
+
+/// The island a bar item belongs to (activities belong to none: they stay where they are).
+pub fn hit_island(h: &Hit) -> Option<usize> {
+    match h {
+        Hit::Workspace(_) | Hit::WsAdd | Hit::Desk(_) | Hit::DeskAdd => Some(LEFT),
+        Hit::Start | Hit::Search | Hit::Dock(_) => Some(APPS),
+        Hit::Tray | Hit::Meter | Hit::Lang | Hit::Quick | Hit::Clock | Hit::QSettings => Some(STATUS),
+        _ => None,
     }
 }
 
@@ -230,40 +246,70 @@ pub struct BarLayout {
     pub mag_on: bool,
     /// the apps island with no magnification (the place its window is made for)
     pub apps_rest: R,
-    /// the status island is folded away: only its handle line shows
-    pub status_handle: bool,
-    /// folded, showing only a new keyboard language for a moment
+    /// an island (LEFT, APPS, STATUS) has slid away: its rectangle is the thin handle at its screen edge
+    pub handle: [bool; 3],
+    /// the status island is away, showing only a new keyboard language for a moment
     pub lang_pop: bool,
+    /// each island out, where it stays (pages open from here, and the pointer keeps it out inside it)
+    pub rest: [R; 3],
+    /// the bar items where they are with every island out
+    pub rest_hits: Vec<(R, Hit)>,
+    /// the strip's size: a sliding island's window ends at the screen's left, right and bottom edges (the
+    /// next monitor never shows it); (0, 0) = no limit
+    pub bounds: (f32, f32),
 }
 
 impl BarLayout {
-    pub fn islands(&self) -> Vec<R> {
-        let mut v = vec![self.ws_isl, self.apps_isl, self.status_isl];
-        v.extend(self.acts.iter().copied());
-        v.retain(|r| r.w > 0.0);
+    /// The part of `r` on this monitor (an island sliding away goes over the edge).
+    fn on_screen(&self, r: R) -> R {
+        if self.bounds.0 <= 0.0 || r.w <= 0.0 {
+            return r;
+        }
+        let (x0, x1, y1) = (r.x.max(0.0), r.r().min(self.bounds.0), r.b().min(self.bounds.1));
+        // all of it past the edge (a moment before it becomes its handle): one pixel at the edge keeps its
+        // window, so no other island's window changes places in that frame
+        if x1 <= x0 || y1 <= r.y { R::new(x0.min(self.bounds.0 - 1.0), r.y.min(self.bounds.1 - 1.0), 1.0, 1.0) } else { R::new(x0, r.y, x1 - x0, y1 - r.y) }
+    }
+    /// Every island window: (its rectangle on the screen, its glass plate as drawn (None: a handle draws no
+    /// glass), which island it is (None: an activity)).
+    fn parts(&self, s: f32) -> Vec<(R, Option<(R, f32)>, Option<usize>)> {
+        let rad = RAD * s;
+        let fit = |r: R, rad: f32| (r, rad.min(r.w / 2.0).min(r.h / 2.0));
+        let mut v = vec![];
+        for (k, r) in [self.ws_isl, self.apps_isl, self.status_isl].into_iter().enumerate() {
+            v.push((self.on_screen(r), if self.handle[k] { None } else { Some(fit(r, rad)) }, Some(k)));
+        }
+        v.extend(self.acts.iter().map(|r| (self.on_screen(*r), Some(fit(*r, r.h / 2.0)), None)));
+        v.retain(|p| p.0.w > 0.0);
         v
+    }
+    /// Island `k` (LEFT, APPS, STATUS) where it is now: out, sliding, or its handle.
+    pub fn isl(&self, k: usize) -> R {
+        match k {
+            LEFT => self.ws_isl,
+            APPS => self.apps_isl,
+            _ => self.status_isl,
+        }
+    }
+    pub fn islands(&self) -> Vec<R> {
+        self.parts(1.0).into_iter().map(|p| p.0).collect()
+    }
+    /// Which of `islands` is the apps island.
+    pub fn apps_index(&self) -> Option<usize> {
+        self.parts(1.0).iter().position(|p| p.2 == Some(APPS))
     }
     pub fn hit(&self, x: f32, y: f32) -> Option<Hit> {
         self.hits.iter().find(|(r, _)| r.has(x, y)).map(|(_, h)| *h)
     }
     /// The glass plate of each island, in the order of `islands`: its rectangle and corner radius exactly as
-    /// `draw_bar` draws it (None: the island shows no glass, the folded status handle). The blur behind an
-    /// island and its shadow take their shape from here.
+    /// `draw_bar` draws it (None: the island shows no glass, a handle). The blur behind an island and its
+    /// shadow take their shape from here. A sliding island's plate goes on past the screen edge.
     pub fn plates(&self, s: f32) -> Vec<Option<(R, f32)>> {
-        let rad = RAD * s;
-        let fit = |r: R, rad: f32| (r, rad.min(r.w / 2.0).min(r.h / 2.0));
-        let mut v = vec![];
-        if self.ws_isl.w > 0.0 {
-            v.push(Some(fit(self.ws_isl, rad)));
-        }
-        if self.apps_isl.w > 0.0 {
-            v.push(Some(fit(self.apps_isl, rad)));
-        }
-        if self.status_isl.w > 0.0 {
-            v.push(if self.status_handle { None } else { Some(fit(self.status_isl, rad)) });
-        }
-        v.extend(self.acts.iter().filter(|r| r.w > 0.0).map(|r| Some(fit(*r, r.h / 2.0))));
-        v
+        self.parts(s).into_iter().map(|p| p.1).collect()
+    }
+    /// Where the bar item is with its island out (pages open there, never at a sliding island).
+    pub fn rest_hit(&self, want: Hit) -> Option<R> {
+        self.rest_hits.iter().find(|(_, h)| *h == want).map(|(r, _)| *r)
     }
 }
 
@@ -295,10 +341,12 @@ fn clock_lines(m: &Model) -> (String, String) {
 }
 
 pub fn layout_bar(cv: &Canvas, m: &Model, dock: &[DockItem], w: f32, h: f32, s: f32, mo: &Motion) -> BarLayout {
-    let mut lay = BarLayout::default();
+    let mut lay = BarLayout { bounds: (w, h), ..Default::default() };
     let ih = ISL_H * s;
     let y = h - EDGE * s - ih;
     let pad = 5.0 * s;
+    let hw = (HANDLE_W * s).round();
+    let fold = mo.fold.map(|k| k.clamp(0.0, 1.0));
     // status island width from its parts
     let (l1, l2) = clock_lines(m);
     let clock_w = cv.measure(&l1, 12.5 * s, 600).max(cv.measure(&l2, 11.0 * s, 400)) + 22.0 * s;
@@ -311,76 +359,32 @@ pub fn layout_bar(cv: &Canvas, m: &Model, dock: &[DockItem], w: f32, h: f32, s: 
     let seps = 4.0 * 7.0 * s;
     // whole pixels everywhere on the bar (sharp text and icons)
     let status_full = (pad * 2.0 + tray_w + meter_w + lang_w + cluster_w + clock_w + gear_w + seps).round();
-    // folded (option): only the clock; the pointer opens it, the parts slide in from the right
     let sy = if m.cfg.status_top { EDGE * s } else { y };
     let open = R::new(w - EDGE * s - status_full, sy, status_full, ih);
-    lay.status_isl = if m.cfg.status_fold {
-        // folded: only a thin handle at the screen's right edge, as tall as the strip so the corner reaches it
-        let k = mo.fold.clamp(0.0, 1.0);
-        let hw = (HANDLE_W * s).round();
-        let handle = if m.cfg.status_top { R::new(w - hw, 0.0, hw, sy + ih) } else { R::new(w - hw, sy, hw, h - sy) };
-        lay.status_handle = k < 0.04;
-        let l = |a: f32, b: f32| a + (b - a) * k;
-        let pk = lang_pop_k(m);
-        if lay.status_handle && pk > 0.0 {
-            // folded and the keyboard language changed: a small island with the new language grows from the
-            // corner, stays a moment, and goes back into the handle (Sajjad 2026-11-28)
-            lay.status_handle = false;
-            lay.lang_pop = true;
-            let pill = R::new(w - EDGE * s - LANG_POP_W * s, sy, LANG_POP_W * s, ih);
-            let l = |a: f32, b: f32| a + (b - a) * pk;
-            R::new(l(handle.x, pill.x).round(), l(handle.y, pill.y).round(), l(handle.w, pill.w).round(), l(handle.h, pill.h).round())
-        } else {
-            R::new(l(handle.x, open.x).round(), l(handle.y, open.y).round(), l(handle.w, open.w).round(), l(handle.h, open.h).round())
-        }
-    } else {
-        open
-    };
-    // status hits, placed from the right edge; a part folded out of the island is not there
-    // (the language pop holds only the language)
-    let isl_x = if lay.lang_pop { f32::MAX } else { lay.status_isl.x };
-    if lay.lang_pop {
-        let si = lay.status_isl;
-        lay.hits.push((R::new(si.x + 4.0 * s, si.y + 4.0 * s, (si.w - 8.0 * s).max(0.0), si.h - 8.0 * s), Hit::Lang));
-    }
-    let mut x = open.r() - status_full + pad + (lay.status_isl.r() - open.r()).max(0.0);
+    // the status items, with the island out
+    let mut x = open.x + pad;
     let cell = |x: f32, cw: f32| R::new(x, sy + 4.0 * s, cw, ih - 8.0 * s);
-    let push = |hits: &mut Vec<(R, Hit)>, r: R, hh: Hit| {
-        if r.r() > isl_x + 6.0 * s {
-            hits.push((r, hh));
-        }
-    };
-    push(&mut lay.hits, cell(x, tray_w), Hit::Tray);
+    lay.hits.push((cell(x, tray_w), Hit::Tray));
     x += tray_w + 7.0 * s;
     if meter_w > 0.0 {
-        push(&mut lay.hits, cell(x, meter_w), Hit::Meter);
+        lay.hits.push((cell(x, meter_w), Hit::Meter));
         x += meter_w + 7.0 * s;
     }
-    push(&mut lay.hits, cell(x, lang_w), Hit::Lang);
+    lay.hits.push((cell(x, lang_w), Hit::Lang));
     x += lang_w + 7.0 * s;
-    push(&mut lay.hits, cell(x, cluster_w), Hit::Quick);
+    lay.hits.push((cell(x, cluster_w), Hit::Quick));
     x += cluster_w;
-    push(&mut lay.hits, cell(x, clock_w), Hit::Clock);
+    lay.hits.push((cell(x, clock_w), Hit::Clock));
     x += clock_w + 7.0 * s;
-    push(&mut lay.hits, cell(x, gear_w), Hit::QSettings);
-
-    // live activities: pills left of the status island (bar row)
-    let mut ax = if m.cfg.status_top { w - EDGE * s } else { lay.status_isl.x - 8.0 * s };
-    for (i, a) in m.activities.iter().enumerate().take(3) {
-        let label = activity_label(a);
-        let pw = (cv.measure(&label, 12.0 * s, 600) + 44.0 * s).min(220.0 * s).round();
-        let r = R::new(ax - pw, y + 6.0 * s, pw, ih - 12.0 * s);
-        lay.acts.push(r);
-        lay.hits.push((r, Hit::Activity(i)));
-        ax = r.x - 8.0 * s;
-    }
-    let right_limit = if m.cfg.status_top { ax } else { ax.min(lay.status_isl.x - 8.0 * s) };
+    lay.hits.push((cell(x, gear_w), Hit::QSettings));
 
     // the left island: workspaces (names), Windows' desktops (numbers), or nothing; the current one on a plate,
-    // "+" at the end
-    if m.cfg.left < 2 {
+    // a plus at the end. Just turned off, it slides away with what it held
+    let left = if m.cfg.left < 2 { Some(m.cfg.left) } else if fold[LEFT] > FOLDED { Some(m.cfg.left_was.min(1)) } else { None };
+    let mut ws_open = R::default();
+    if let Some(content) = left {
         let mut wx = EDGE * s + pad;
-        if m.cfg.left == 0 {
+        if content == 0 {
             for (i, wsp) in m.ws.list.iter().enumerate() {
                 let ww = (cv.measure(&wsp.name, 13.0 * s, 600) + 24.0 * s).round();
                 lay.hits.push((R::new(wx, y + 9.0 * s, ww, ih - 18.0 * s), Hit::Workspace(i)));
@@ -396,8 +400,15 @@ pub fn layout_bar(cv: &Canvas, m: &Model, dock: &[DockItem], w: f32, h: f32, s: 
             lay.hits.push((R::new(wx, y + 9.0 * s, 32.0 * s, ih - 18.0 * s), Hit::DeskAdd));
         }
         wx += 32.0 * s + pad;
-        lay.ws_isl = R::new(EDGE * s, y, wx - EDGE * s, ih);
+        ws_open = R::new(EDGE * s, y, wx - EDGE * s, ih);
     }
+
+    // activities go left of the status island; the apps island keeps clear of where the status island and
+    // they are when out (so it never changes while an island slides)
+    let acts: Vec<f32> = m.activities.iter().take(3).map(|a| (cv.measure(&activity_label(a), 12.0 * s, 600) + 44.0 * s).min(220.0 * s).round()).collect();
+    let acts_w: f32 = acts.iter().map(|pw| pw + 8.0 * s).sum();
+    let right_limit = if m.cfg.status_top { w - EDGE * s } else { open.x - 8.0 * s } - acts_w;
+    let left_limit = if m.cfg.left < 2 { ws_open.r() } else { 0.0 };
 
     // ONE centre island (Sajjad): [Start][Search icon] | pinned apps | open apps, exactly centred;
     // tiles shrink (never fold) to fit
@@ -409,7 +420,7 @@ pub fn layout_bar(cv: &Canvas, m: &Model, dock: &[DockItem], w: f32, h: f32, s: 
     loop {
         let aw = pad * 2.0 + lead * (tile / (TILE * s)) + n * tile + if has_div { 13.0 * s } else { 0.0 };
         let ax0 = ((w - aw) / 2.0).round();
-        let fits = ax0 >= lay.ws_isl.r() + 8.0 * s && ax0 + aw <= right_limit;
+        let fits = ax0 >= left_limit + 8.0 * s && ax0 + aw <= right_limit;
         if fits || tile <= 30.0 * s {
             lay.apps_isl = R::new(ax0, y, aw, ih);
             break;
@@ -419,9 +430,9 @@ pub fn layout_bar(cv: &Canvas, m: &Model, dock: &[DockItem], w: f32, h: f32, s: 
     lay.tile = tile;
     lay.apps_rest = lay.apps_isl;
     // magnifier (macOS Dock): tiles near the pointer grow (a cosine falloff over MAG_SPAN tiles on each side);
-    // the island widens around its centre and the icons grow upward out of it
+    // the island widens around its centre and the icons grow upward out of it. Not while the island slides
     let mut scales = vec![1.0f32; dock.len()];
-    if let Some((px, k)) = mo.mag.filter(|(_, k)| *k > 0.001) {
+    if let Some((px, k)) = mo.mag.filter(|(_, k)| *k > 0.001 && fold[APPS] >= 0.999) {
         let mut cx = lay.apps_isl.x + pad + 2.0 * tile + if dock.is_empty() { 0.0 } else { 13.0 * s };
         for (i, sc) in scales.iter_mut().enumerate() {
             if has_div && i == pinned {
@@ -454,6 +465,74 @@ pub fn layout_bar(cv: &Canvas, m: &Model, dock: &[DockItem], w: f32, h: f32, s: 
         tx += tw;
     }
     lay.mag = scales;
+    lay.rest = [ws_open, lay.apps_rest, open];
+    lay.rest_hits = lay.hits.clone();
+
+    // each island slides into its own screen edge: the left one to the left, the apps island down, the status
+    // island to the right. Away, a thin handle at that edge stays; the pointer there brings the island back
+    let away = |k: usize| 1.0 - fold[k];
+    let shift = [(-(away(LEFT) * (ws_open.r() + 2.0 * s)).round(), 0.0), (0.0, (away(APPS) * (h - y + 2.0 * s)).round()), ((away(STATUS) * (w - open.x + 2.0 * s)).round(), 0.0)];
+    lay.handle = [m.cfg.left < 2 && fold[LEFT] < FOLDED, fold[APPS] < FOLDED, fold[STATUS] < FOLDED];
+    let mv = |r: R, k: usize| R::new(r.x + shift[k].0, r.y + shift[k].1, r.w, r.h);
+    // the left island (gone once it slid away after None was chosen)
+    lay.ws_isl = if left.is_none() || (m.cfg.left == 2 && fold[LEFT] < FOLDED) {
+        R::default()
+    } else if lay.handle[LEFT] {
+        R::new(0.0, y, hw, h - y)
+    } else {
+        mv(ws_open, LEFT)
+    };
+    // the apps island
+    if lay.handle[APPS] {
+        let hb = (HANDLE_B * s).round();
+        lay.apps_isl = R::new(lay.apps_rest.x, h - hb, lay.apps_rest.w, hb);
+        lay.apps_rest = lay.apps_isl;
+        lay.lead_divider_x = None;
+        lay.divider_x = None;
+        lay.mag_on = false;
+    } else {
+        lay.apps_isl = mv(lay.apps_isl, APPS);
+        lay.apps_rest = mv(lay.apps_rest, APPS);
+    }
+    // the status island; away, a new keyboard language shows in a small island for a moment: it grows from
+    // the corner, stays, and goes back into the handle (Sajjad 2026-11-28)
+    let handle = if m.cfg.status_top { R::new(w - hw, 0.0, hw, sy + ih) } else { R::new(w - hw, sy, hw, h - sy) };
+    let pk = lang_pop_k(m);
+    lay.status_isl = if lay.handle[STATUS] && pk > 0.0 {
+        lay.handle[STATUS] = false;
+        lay.lang_pop = true;
+        let pill = R::new(w - EDGE * s - LANG_POP_W * s, sy, LANG_POP_W * s, ih);
+        let l = |a: f32, b: f32| a + (b - a) * pk;
+        R::new(l(handle.x, pill.x).round(), l(handle.y, pill.y).round(), l(handle.w, pill.w).round(), l(handle.h, pill.h).round())
+    } else if lay.handle[STATUS] {
+        handle
+    } else {
+        mv(open, STATUS)
+    };
+    // the items go with their island; an island away has none (the language pop holds only the language)
+    let handles = lay.handle;
+    let (gone_left, pop) = (lay.ws_isl.w <= 0.0, lay.lang_pop);
+    lay.hits.retain_mut(|(r, hh)| match hit_island(hh) {
+        Some(k) if handles[k] || (k == LEFT && gone_left) || (k == STATUS && pop) => false,
+        Some(k) => {
+            *r = R::new(r.x + shift[k].0, r.y + shift[k].1, r.w, r.h);
+            true
+        }
+        None => true,
+    });
+    if lay.lang_pop {
+        let si = lay.status_isl;
+        lay.hits.push((R::new(si.x + 4.0 * s, si.y + 4.0 * s, (si.w - 8.0 * s).max(0.0), si.h - 8.0 * s), Hit::Lang));
+    }
+
+    // live activities: pills left of the status island where it is now (bar row)
+    let mut ax = if m.cfg.status_top { w - EDGE * s } else { lay.status_isl.x - 8.0 * s };
+    for (i, pw) in acts.iter().enumerate() {
+        let r = R::new(ax - pw, y + 6.0 * s, *pw, ih - 12.0 * s);
+        lay.acts.push(r);
+        lay.hits.push((r, Hit::Activity(i)));
+        ax = r.x - 8.0 * s;
+    }
     lay
 }
 
@@ -552,13 +631,31 @@ fn battery_shape(cv: &Canvas, t: &Theme, x: f32, cy: f32, s: f32, pct: u32, char
     cv.fill_round(R::new(x + 2.0 * s, cy - bh / 2.0 + 2.0 * s, fw.max(1.0), bh - 4.0 * s), 1.0 * s, col);
 }
 
+/// An island slid away: a short soft line in its handle at the screen edge says it is there.
+fn handle_line(cv: &Canvas, t: &Theme, lay: &BarLayout, k: usize, s: f32) {
+    let (r, rest) = (match k {
+        LEFT => lay.ws_isl,
+        APPS => lay.apps_isl,
+        _ => lay.status_isl,
+    }, lay.rest[k]);
+    let c = t.text2.a(0.55);
+    let (len, th) = (30.0 * s, 3.0 * s);
+    match k {
+        LEFT => cv.fill_round(R::new(r.x + 3.0 * s, rest.cy() - len / 2.0, th, len), th / 2.0, c),
+        APPS => cv.fill_round(R::new(rest.cx() - 24.0 * s, r.b() - th - 1.5 * s, 48.0 * s, th), th / 2.0, c),
+        _ => cv.fill_round(R::new(r.r() - 6.0 * s, rest.cy() - len / 2.0, th, len), th / 2.0, c),
+    }
+}
+
 /// Draw one monitor's bar. `hover`: the hit under the pointer.
 pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, dock: &[DockItem], lay: &BarLayout, s: f32, backdrop: Option<&ID2D1Image>, hover: Option<Hit>) {
     let blur = m.cfg.blur;
     let rad = RAD * s;
     let hov = |h: Hit| hover == Some(h);
     // the left island (workspaces or desktops)
-    if lay.ws_isl.w > 0.0 {
+    if lay.handle[LEFT] {
+        handle_line(cv, t, lay, LEFT, s);
+    } else if lay.ws_isl.w > 0.0 {
         glass(cv, t, lay.ws_isl, rad, s, backdrop, false, blur);
     }
     for (r, h) in &lay.hits {
@@ -600,10 +697,15 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
             _ => {}
         }
     }
-    // the centre island: Start, the search icon, then the apps
-    glass(cv, t, lay.apps_isl, rad, s, backdrop, false, blur);
+    // the centre island: Start, the search icon, then the apps (away: its handle at the bottom edge)
+    let apps_out = !lay.handle[APPS];
+    if apps_out {
+        glass(cv, t, lay.apps_isl, rad, s, backdrop, false, blur);
+    } else {
+        handle_line(cv, t, lay, APPS, s);
+    }
     // motion: the hover plate glides from tile to tile
-    if let Some(gr) = m.hover_glide {
+    if let Some(gr) = m.hover_glide.filter(|_| apps_out) {
         cv.fill_round(gr, 13.0 * s, t.hover);
     }
     for (r, h) in &lay.hits {
@@ -711,7 +813,7 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
         }
     }
     // a Start page app over the bar: a mark where it lands
-    if let Some(x) = m.dock_drop {
+    if let Some(x) = m.dock_drop.filter(|_| apps_out) {
         let mx = lay.apps_isl.x + m.fxb.get("dockdrop", x - lay.apps_isl.x, 0.12);
         let h = lay.tile * 0.62;
         cv.fill_round(R::new(mx - 1.5 * s, lay.apps_isl.cy() - h / 2.0, 3.0 * s, h), 1.5 * s, t.accent);
@@ -747,14 +849,13 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
     }
     // status island
     let si = lay.status_isl;
-    if lay.status_handle {
-        // folded away: a short soft line at the right edge says something is there
-        let lr = R::new(si.r() - 6.0 * s, si.y + (ISL_H * s - 30.0 * s) / 2.0, 3.0 * s, 30.0 * s);
-        cv.fill_round(lr, 1.5 * s, t.text2.a(0.55));
+    if lay.handle[STATUS] {
+        handle_line(cv, t, lay, STATUS, s);
         return;
     }
     glass(cv, t, si, rad.min(si.w / 2.0), s, backdrop, false, blur);
-    let status_clip = m.cfg.status_fold && cv.clip_round(si, rad.min(si.w / 2.0));
+    // the language pop grows out of the handle: what is outside it is not drawn yet
+    let status_clip = lay.lang_pop && cv.clip_round(si, rad.min(si.w / 2.0));
     let sep = |x: f32| {
         if x > si.x + 4.0 * s {
             cv.line(x, si.y + 15.0 * s, x, si.b() - 15.0 * s, t.line, 1.0)
@@ -2169,12 +2270,47 @@ mod tests {
         assert_eq!(l.plates(1.0)[0], Some((l.apps_isl, 18.0)));
         assert_eq!(l.plates(1.0)[2], Some((l.acts[0], 21.0)));
         // the folded handle draws no glass
-        l.status_handle = true;
+        l.handle[STATUS] = true;
         assert_eq!(l.plates(1.0)[1], None);
         // a narrow island never gets a radius wider than itself
-        l.status_handle = false;
+        l.handle[STATUS] = false;
         l.status_isl.w = 20.0;
         assert_eq!(l.plates(1.0)[1], Some((l.status_isl, 10.0)));
+    }
+    #[test]
+    fn sliding_islands_end_at_the_screen_edge() {
+        // a 1600 x 70 strip: the apps island halfway down, the status island halfway out to the right
+        let mut l = BarLayout { apps_isl: R::new(600.0, 40.0, 400.0, 54.0), status_isl: R::new(1400.0, 8.0, 500.0, 54.0), bounds: (1600.0, 70.0), ..Default::default() };
+        let w = l.islands();
+        assert_eq!(w[0], R::new(600.0, 40.0, 400.0, 30.0), "the window ends at the bottom");
+        assert_eq!(w[1], R::new(1400.0, 8.0, 200.0, 54.0), "and at the right edge");
+        // the glass plate is the whole island (it goes on past the edge, hidden there)
+        assert_eq!(l.plates(1.0)[0], Some((l.apps_isl, 18.0)));
+        assert_eq!(l.apps_index(), Some(0));
+        // the left island slid out of the screen entirely: its window keeps one pixel at the edge (the
+        // windows never change places while islands slide)
+        l.ws_isl = R::new(-300.0, 8.0, 200.0, 54.0);
+        assert_eq!(l.islands()[0], R::new(0.0, 8.0, 1.0, 1.0));
+        assert_eq!(l.apps_index(), Some(1));
+        // turned off and gone: no window
+        l.ws_isl = R::default();
+        assert_eq!(l.islands().len(), 2);
+        assert_eq!(l.apps_index(), Some(0));
+        // its handle at the left edge is a window again
+        l.ws_isl = R::new(0.0, 8.0, 12.0, 62.0);
+        l.handle[LEFT] = true;
+        assert_eq!(l.islands().len(), 3);
+        assert_eq!(l.plates(1.0)[0], None);
+        assert_eq!(l.apps_index(), Some(1));
+        assert_eq!(l.isl(LEFT), l.ws_isl);
+    }
+    #[test]
+    fn every_bar_item_has_its_island() {
+        assert_eq!(hit_island(&Hit::Desk(0)), Some(LEFT));
+        assert_eq!(hit_island(&Hit::Dock(3)), Some(APPS));
+        assert_eq!(hit_island(&Hit::Start), Some(APPS));
+        assert_eq!(hit_island(&Hit::QSettings), Some(STATUS));
+        assert_eq!(hit_island(&Hit::Activity(0)), None);
     }
     #[test]
     fn activity_labels() {

@@ -45,8 +45,13 @@ pub struct Config {
     pub strength: u8,
     /// the left island: 0 workspaces, 1 Windows' virtual desktops, 2 nothing
     pub left: u8,
-    /// the status island folds to the clock and opens when the pointer comes
-    pub status_fold: bool,
+    /// what the left island held before it was turned off (it comes back with that): 0 or 1
+    pub left_was: u8,
+    /// each island (LEFT, APPS, STATUS) shown all the time (false) or hidden at its screen edge until the
+    /// pointer comes there (true) (Sajjad 2026-11-28: «هر سه جزیره ... hide و unhide ... جدا جدا»)
+    pub autohide: [bool; 3],
+    /// a maximized app on a monitor hides all its islands (they come back at the screen edge, like auto-hide)
+    pub hide_on_max: bool,
     /// app icons grow under the pointer (like the macOS Dock)
     pub magnify: bool,
     /// workspace names, in order
@@ -64,7 +69,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { theme: ThemeMode::Auto, accent: None, meter: true, meter_cpu: false, meter_ram: false, meter_gpu: false, launcher_center: true, status_top: false, pins: vec![], pins_set: false, blur: true, transp: 70, strength: 50, left: 0, status_fold: false, magnify: true, workspaces: vec!["Main".into()], start_pins: None, start_folders: vec![], old_glass: false, quick_order: vec![] }
+        Config { theme: ThemeMode::Auto, accent: None, meter: true, meter_cpu: false, meter_ram: false, meter_gpu: false, launcher_center: true, status_top: false, pins: vec![], pins_set: false, blur: true, transp: 70, strength: 50, left: 0, left_was: 0, autohide: [false; 3], hide_on_max: true, magnify: true, workspaces: vec!["Main".into()], start_pins: None, start_folders: vec![], old_glass: false, quick_order: vec![] }
     }
 }
 
@@ -76,7 +81,18 @@ impl Config {
     pub fn load() -> (Config, bool) {
         let Ok(s) = std::fs::read_to_string(cfg_path()) else { return (Config::default(), false) };
         let Ok(v) = serde_json::from_str::<Value>(&s) else { return (Config::default(), false) };
+        (Config::from_json(&v), true)
+    }
+
+    /// The settings in a bar.json (older files too: what they lack keeps its default).
+    pub fn from_json(v: &Value) -> Config {
         let d = Config::default();
+        // before 0.4.6 only the status island could hide ("status_fold")
+        let vis = |key: &str, old: bool| match v[key].as_str() {
+            Some("auto") => true,
+            Some(_) => false,
+            None => old,
+        };
         let c = Config {
             theme: match v["theme"].as_str() {
                 Some("dark") => ThemeMode::Dark,
@@ -107,7 +123,12 @@ impl Config {
                 Some("none") => 2,
                 _ => 0,
             },
-            status_fold: v["status_fold"].as_bool().unwrap_or(d.status_fold),
+            left_was: match (v["left"].as_str(), v["left_last"].as_str()) {
+                (Some("desktops"), _) | (_, Some("desktops")) => 1,
+                _ => 0,
+            },
+            autohide: [vis("left_vis", false), vis("apps_vis", false), vis("status_vis", v["status_fold"].as_bool().unwrap_or(false))],
+            hide_on_max: v["hide_on_max"].as_bool().unwrap_or(d.hide_on_max),
             magnify: v["magnify"].as_bool().unwrap_or(d.magnify),
             workspaces: v["workspaces"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_else(|| vec!["Main".into()]),
             start_pins: v["start_pins"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()),
@@ -120,10 +141,16 @@ impl Config {
         };
         let mut c = c;
         c.blur = c.transp > 0;
-        (c, true)
+        c
     }
 
     pub fn save(&self) {
+        let _ = util::write_atomic(&cfg_path(), serde_json::to_string_pretty(&self.to_json()).unwrap_or_default().as_bytes());
+    }
+
+    /// The settings as bar.json holds them.
+    pub fn to_json(&self) -> Value {
+        let vis = |auto: bool| if auto { "auto" } else { "shown" };
         let v = json!({
             "theme": match self.theme { ThemeMode::Auto => "auto", ThemeMode::Dark => "dark", ThemeMode::Light => "light" },
             "accent": self.accent.map(|a| format!("#{a:06X}")).unwrap_or_else(|| "windows".into()),
@@ -133,7 +160,9 @@ impl Config {
             "pins": self.pins, "blur": self.transp > 0, "workspaces": self.workspaces,
             "transparency_pct": self.transp, "colour_strength_pct": self.strength,
             "left": (["workspaces", "desktops", "none"][self.left.min(2) as usize]),
-            "status_fold": self.status_fold, "magnify": self.magnify,
+            "left_last": (["workspaces", "desktops"][self.left_was.min(1) as usize]),
+            "left_vis": vis(self.autohide[LEFT]), "apps_vis": vis(self.autohide[APPS]), "status_vis": vis(self.autohide[STATUS]),
+            "hide_on_max": self.hide_on_max, "magnify": self.magnify,
             "start_pins": self.start_pins,
             "start_folders": self.start_folders.iter().map(|(n, a)| json!({"name": n, "apps": a})).collect::<Vec<_>>(),
         });
@@ -144,7 +173,7 @@ impl Config {
         if !self.quick_order.is_empty() {
             v["quick_tiles"] = json!(self.quick_order);
         }
-        let _ = util::write_atomic(&cfg_path(), serde_json::to_string_pretty(&v).unwrap_or_default().as_bytes());
+        v
     }
 }
 
@@ -163,6 +192,11 @@ impl Model {
 }
 
 pub const FOLDER: &str = "folder:";
+
+/// The three islands, in `Config::autohide` and the bar's fold states.
+pub const LEFT: usize = 0;
+pub const APPS: usize = 1;
+pub const STATUS: usize = 2;
 
 /// The Quick Settings tiles in their default order: the first page (six) holds the ones used most.
 pub const QUICK_DEFAULT: [&str; 12] = ["Wi-Fi", "Bluetooth", "Night light", "Dark mode", "Proxy", "Windscribe", "Airplane mode", "Energy saver", "Accessibility", "Mobile hotspot", "Project", "Cast"];
@@ -1497,5 +1531,26 @@ mod tests {
         assert!(l.status_top && l.launcher_center);
         assert_eq!(l.quick_order, ["Cast", "Wi-Fi"]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn island_settings_and_old_files() {
+        // a file from before 0.4.6: only the status island could fold
+        let old = Config::from_json(&json!({"status_fold": true, "left": "desktops"}));
+        assert_eq!(old.autohide, [false, false, true]);
+        assert_eq!(old.left, 1);
+        assert!(old.hide_on_max, "on by default");
+        let none = Config::from_json(&json!({}));
+        assert_eq!(none.autohide, [false; 3]);
+        assert!(none.hide_on_max);
+        // the new keys win over the old one
+        let new = Config::from_json(&json!({"status_fold": true, "left_vis": "auto", "apps_vis": "auto", "status_vis": "shown", "hide_on_max": false}));
+        assert_eq!(new.autohide, [true, true, false]);
+        assert!(!new.hide_on_max);
+        // round trip through the saved form
+        let c = Config { autohide: [true, false, true], hide_on_max: false, left: 2, left_was: 1, ..Default::default() };
+        let l = Config::from_json(&c.to_json());
+        assert_eq!(l.autohide, [true, false, true]);
+        assert!(!l.hide_on_max);
+        assert_eq!((l.left, l.left_was), (2, 1), "off, and it comes back with the desktops");
     }
 }
