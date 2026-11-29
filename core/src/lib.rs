@@ -20,6 +20,8 @@ pub mod search;
 pub mod setcat;
 pub mod answers;
 pub mod deepseek;
+pub mod aibrowser;
+pub mod mistral;
 pub mod aiweb;
 pub mod aisearch;
 pub mod ailogin;

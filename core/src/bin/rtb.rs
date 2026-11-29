@@ -31,10 +31,12 @@ Search
   settings-pages TEXT                           Windows settings pages, tools and switches for TEXT
 AI search (the user's own sign-in to DeepSeek or Le Chat; the Gemini key of AI wallpapers is the last fallback)
   ai-status                                     who is signed in, what is ready
-  ai-login deepseek|mistral [--map]             the sign-in window (WebView2); --map also records Le Chat's request
+  ai-login deepseek|mistral                     the sign-in window (WebView2, the site's own page)
   ai-login selftest                             the sign-in window's plumbing on a local page (use with --data DIR)
   ai-logout deepseek|mistral                    forget the kept session and the window's cookies
-  ai-test deepseek|gemini|any                   one tiny question to check the sign-in works
+  ai-test deepseek|mistral|gemini|any [TEXT]    one question (default: a tiny check) through the app's own code;
+                                                --profile DIR: Le Chat with another WebView2 profile folder (a copy)
+  ai-web mistral [--profile DIR] [--url URL]    the hidden page that runs Le Chat's calls (used by AI search itself)
   ai-ask TEXT                                   AI search: queries, Everything, then the AI's picks
 Settings (read; every change is a dry run unless --apply)
   settings                                      everything the status island and quick panel show
@@ -77,7 +79,7 @@ impl Args {
 }
 
 /// Options that take a value; their values are not positional arguments.
-const VALUED: &[&str] = &["--data", "--desktop", "--watch", "--file", "--fake", "--poll-ms", "--seconds", "--size", "--out", "--hwnd", "--app", "--max", "--pipe", "--detail", "--log", "--error", "--run-name"];
+const VALUED: &[&str] = &["--profile", "--url", "--data", "--desktop", "--watch", "--file", "--fake", "--poll-ms", "--seconds", "--size", "--out", "--hwnd", "--app", "--max", "--pipe", "--detail", "--log", "--error", "--run-name"];
 
 fn parse() -> Args {
     let all: Vec<String> = std::env::args().skip(1).collect();
@@ -246,14 +248,14 @@ fn main() {
         ["ai-login", "selftest"] => {
             let dir = util::data_dir().join("ai-login-selftest");
             let _ = std::fs::create_dir_all(&dir);
-            let r = ailogin::run(None, false, Some(dir.clone())).unwrap_or_else(|e| json!({"error": e}));
+            let r = ailogin::run(None, Some(dir.clone())).unwrap_or_else(|e| json!({"error": e}));
             // a hidden-desktop run has no console to read: the answer goes to a file too
             let _ = std::fs::write(util::data_dir().join("ai-login-selftest.json"), r.to_string());
             print(&r);
         }
         ["ai-login", who] => {
             let p = aiweb::Provider::parse(who).unwrap_or_else(|| fail("deepseek or mistral"));
-            match ailogin::run(Some(p), a.flag("--map"), None) {
+            match ailogin::run(Some(p), None) {
                 Ok(v) => print(&v),
                 Err(e) => fail(e),
             }
@@ -265,12 +267,26 @@ fn main() {
                 Err(e) => fail(e),
             }
         }
-        ["ai-test", who] => {
+        ["ai-web", who] => {
+            let p = aiweb::Provider::parse(who).unwrap_or_else(|| fail("mistral"));
+            let profile = a.val("--profile").map(std::path::PathBuf::from).unwrap_or_else(|| ailogin::profile_dir(p));
+            let url = a.val("--url").unwrap_or_else(|| p.home_url().to_string());
+            if let Err(e) = rtbcore::aibrowser::serve(&profile, &url, &[]) {
+                print(&json!({"error": e}));
+                std::process::exit(1);
+            }
+            std::process::exit(0);
+        }
+        ["ai-test", who, rest @ ..] => {
             let t0 = std::time::Instant::now();
-            let ask = "Reply only with JSON {\"ok\": true}.";
+            let text = rest.join(" ");
+            let ask = if text.trim().is_empty() { "Reply only with JSON {\"ok\": true}." } else { text.as_str() };
             let r = match *who {
                 "deepseek" => aiweb::session(aiweb::Provider::DeepSeek).ok_or("DeepSeek: not signed in".to_string()).and_then(|t| deepseek::complete(&t, ask)).map(|t| (t, "DeepSeek")),
-                "mistral" => Err("Mistral: not ready yet (Le Chat's chat call is not mapped)".to_string()),
+                "mistral" => {
+                    let profile = a.val("--profile").map(std::path::PathBuf::from);
+                    rtbcore::mistral::complete_in(profile.as_deref(), ask, rtbcore::mistral::TIMEOUT, &|| false).map(|t| (t, "Mistral"))
+                }
                 _ => aiweb::complete("You check a connection.", ask),
             };
             match r {

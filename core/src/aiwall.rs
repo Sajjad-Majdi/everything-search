@@ -7,8 +7,8 @@
 //! - Gemini: the USER's own paid key (Gemini image models give 429 "limit 0" to free keys, measured 2026-11-28).
 //! - OFF by default: the Settings switch turns it on; Gemini also needs a saved key.
 //! - The key is stored encrypted for the current Windows user (DPAPI) in the data folder (`gemini.key`), never in
-//!   a settings file or a log. An optional relay keeps Google's paths for places where Google is blocked (Iran):
-//!   `ai.json` {"relay_url", "relay_header"}, its secret encrypted in `gemini-relay.key`.
+//!   a settings file or a log. Google is called directly: no relay of any kind (Sajjad 2026-11-30; old relay
+//!   settings are simply ignored).
 //! - Model and sizes from Google's live docs (2026-11-28, ai.google.dev/gemini-api/docs/image-generation):
 //!   the Interactions API (POST /v1beta/interactions), model "gemini-nano-banana-2.1" (4K capable),
 //!   response_format {type: image, aspect_ratio "16:9", image_size "1K" | "2K" | "4K"}; 16:9 sizes 1376x768,
@@ -33,9 +33,6 @@ pub const FREE_MAX: u32 = 2048;
 
 fn key_path() -> PathBuf {
     data_dir().join("gemini.key")
-}
-fn relay_secret_path() -> PathBuf {
-    data_dir().join("gemini-relay.key")
 }
 fn settings_path() -> PathBuf {
     data_dir().join("ai.json")
@@ -125,46 +122,9 @@ fn load_key() -> Option<String> {
     String::from_utf8(dpapi(&blob, false).ok()?).ok().filter(|k| !k.is_empty())
 }
 
-/// The saved Gemini key with its route, for AI search's last fallback: (key, base url, extra header lines for the
-/// relay's secret).
-pub fn gemini_route() -> Option<(String, String, String)> {
-    let key = load_key()?;
-    let (relay_url, relay_header) = relay_saved();
-    let base = if relay_url.is_empty() { GOOGLE.to_string() } else { relay_url };
-    let mut extra = String::new();
-    if base != GOOGLE {
-        if let Some(sec) = std::fs::read(relay_secret_path()).ok().and_then(|b| dpapi(&b, false).ok()).and_then(|p| String::from_utf8(p).ok()) {
-            let name = if relay_header.is_empty() { "x-relay-secret".to_string() } else { relay_header };
-            extra.push_str(&format!("{name}: {sec}\r\n"));
-        }
-    }
-    Some((key, base, extra))
-}
-
-/// The relay as Settings shows it: (url, header).
-pub fn relay_saved() -> (String, String) {
-    let s = settings();
-    (s["relay_url"].as_str().unwrap_or("").to_string(), s["relay_header"].as_str().unwrap_or("").to_string())
-}
-
-/// Save the relay (empty url = straight to Google). `secret`: None keeps the saved one, Some("") removes it.
-pub fn set_relay(url: &str, header: &str, secret: Option<&str>) -> Res<()> {
-    let url = url.trim().trim_end_matches('/');
-    if !url.is_empty() && !url.starts_with("https://") {
-        return Err("the relay address must start with https://".into());
-    }
-    let mut s = settings();
-    s["relay_url"] = json!(url);
-    s["relay_header"] = json!(header.trim());
-    save_settings(&s)?;
-    match secret.map(str::trim) {
-        Some("") => {
-            let _ = std::fs::remove_file(relay_secret_path());
-        }
-        Some(sec) => std::fs::write(relay_secret_path(), dpapi(sec.as_bytes(), true)?).map_err(|e| e.to_string())?,
-        None => {}
-    }
-    Ok(())
+/// The saved Gemini key with its address, for AI search's last fallback: (key, base url).
+pub fn gemini_route() -> Option<(String, String)> {
+    Some((load_key()?, GOOGLE.to_string()))
 }
 
 /// CryptProtectData / CryptUnprotectData for the current user.
@@ -366,15 +326,8 @@ pub fn generate(prompt: &str, w: u32, h: u32, dry: bool) -> Res<String> {
     }
     let key = load_key().ok_or("Add your Gemini key in Settings")?;
     let size = image_size_for(w, h);
-    let (relay_url, relay_header) = relay_saved();
-    let base = if relay_url.is_empty() { GOOGLE.to_string() } else { relay_url };
-    let mut headers = format!("Content-Type: application/json\r\nx-goog-api-key: {key}\r\n");
-    if base != GOOGLE {
-        if let Some(sec) = std::fs::read(relay_secret_path()).ok().and_then(|b| dpapi(&b, false).ok()).and_then(|p| String::from_utf8(p).ok()) {
-            let name = if relay_header.is_empty() { "x-relay-secret".to_string() } else { relay_header };
-            headers.push_str(&format!("{name}: {sec}\r\n"));
-        }
-    }
+    let base = GOOGLE;
+    let headers = format!("Content-Type: application/json\r\nx-goog-api-key: {key}\r\n");
     // a desktop picture: wide, calm, no text or frames
     let full = format!("{prompt}\n\nA desktop wallpaper, 16:9 landscape, high detail, no text, no watermark, no borders.");
     if dry {

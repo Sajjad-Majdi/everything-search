@@ -207,7 +207,7 @@ pub enum Hit {
     QLink,
     QMixMute(usize),
     QLocation,
-    /// settings page: a text field (0 Gemini key, 1 relay address) / clear it
+    /// settings page: a text field (0 the Gemini key) / clear it
     SetField(u8),
     SetClear(u8),
     Workspace(usize),
