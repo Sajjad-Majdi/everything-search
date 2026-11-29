@@ -822,6 +822,10 @@ pub fn read_status() -> Status {
     }
 }
 
+/// Every motion's time is multiplied by this (Sajjad 2026-11-29: «سرعت همه انیمیشن ها رو بیشتر کنید ... حس سرعت هم
+/// بده»): about 40 % shorter than before, still eased out so it lands softly.
+pub const ANIM: f32 = 0.6;
+
 /// Eased values by key (hover, press, on/off, a sliding mark): the pages' small motions. `get` returns the value
 /// now; while any value still moves, `until` says how long the pages must keep painting.
 #[derive(Default)]
@@ -832,6 +836,7 @@ pub struct Fx {
 
 impl Fx {
     pub fn get(&mut self, key: &str, target: f32, dur: f32) -> f32 {
+        let dur = dur * ANIM;
         let now = std::time::Instant::now();
         let ease = |e: &(f32, f32, std::time::Instant, f32)| {
             let k = (now.duration_since(e.2).as_secs_f32() / e.3.max(0.001)).min(1.0);

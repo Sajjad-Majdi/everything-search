@@ -1013,7 +1013,7 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
                 // a change: the old mark slides up and fades, the new one rises in (180 ms)
                 match &m.kb_anim {
                     Some((old, t0)) if t0.elapsed().as_secs_f32() < 0.18 => {
-                        let k = t0.elapsed().as_secs_f32() / 0.18;
+                        let k = t0.elapsed().as_secs_f32() / (0.18 * crate::model::ANIM);
                         let e = 1.0 - (1.0 - k).powi(3);
                         let d = 10.0 * s;
                         cv.clip(r);
@@ -1761,7 +1761,7 @@ pub struct QuickLayout {
 }
 
 /// How long a Quick Settings page takes to slide in.
-pub const QPAGE_S: f32 = 0.26;
+pub const QPAGE_S: f32 = 0.26 * crate::model::ANIM;
 
 /// How deep a page sits: a deeper one comes in from the right, going back comes in from the left.
 fn page_depth(p: QPage) -> u8 {

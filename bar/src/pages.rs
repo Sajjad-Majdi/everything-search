@@ -318,14 +318,14 @@ fn detail_line(cv: &Canvas, t: &Theme, rc: &Recent, r: R, size: f32) {
 pub fn draw_ctx(cv: &Canvas, t: &Theme, m: &Model, page: R, s: f32) -> (Option<R>, Vec<(R, Hit)>) {
     // the one closing fades and sinks toward where it came from (120 ms), never clickable
     if let Some((c, t0)) = &m.ctx_out {
-        let k = 1.0 - (t0.elapsed().as_secs_f32() / 0.12).min(1.0);
+        let k = 1.0 - (t0.elapsed().as_secs_f32() / (0.12 * crate::model::ANIM)).min(1.0);
         if k > 0.0 {
             let _ = ctx_card(cv, t, m, c, page, s, k * k);
         }
     }
     let Some(c) = &m.ctx else { return (None, vec![]) };
     // opening: it fades in and rises 8 px from its anchor (160 ms)
-    let k = m.ctx_t0.map(|t0| 1.0 - (1.0 - (t0.elapsed().as_secs_f32() / 0.16).min(1.0)).powi(3)).unwrap_or(1.0);
+    let k = m.ctx_t0.map(|t0| 1.0 - (1.0 - (t0.elapsed().as_secs_f32() / (0.16 * crate::model::ANIM)).min(1.0)).powi(3)).unwrap_or(1.0);
     let (card, hits) = ctx_card(cv, t, m, c, page, s, k);
     (Some(card), hits)
 }
@@ -417,7 +417,7 @@ pub fn draw_start(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, 
     let top = field.b() + (18.0 * s).round();
     let content_h = content_h(m, s);
     let area = R::new(px, top, pw, content_h);
-    let k = m.view_t0.map(|t0| (t0.elapsed().as_secs_f32() / 0.22).min(1.0)).unwrap_or(1.0);
+    let k = m.view_t0.map(|t0| (t0.elapsed().as_secs_f32() / (0.22 * crate::model::ANIM)).min(1.0)).unwrap_or(1.0);
     let e = 1.0 - (1.0 - k).powi(3);
     let shift = (pw * 0.35).round();
     // going deeper (All apps, a folder) comes in from the right; going back comes in from the left
@@ -932,7 +932,7 @@ fn drop_marks(cv: &Canvas, t: &Theme, m: &mut Model, g: &SGrid, pre: &str, hole:
 /// A tile that was just let go: its lifted plate fades while the tile glides from the pointer to its place.
 fn landing_plate(cv: &Canvas, t: &Theme, m: &Model, id: &str, r: R, s: f32) {
     let Some((t0, _)) = m.sdrag_end.as_ref().filter(|e| e.1 == id) else { return };
-    let k = 1.0 - (t0.elapsed().as_secs_f32() / 0.18).min(1.0);
+    let k = 1.0 - (t0.elapsed().as_secs_f32() / (0.18 * crate::model::ANIM)).min(1.0);
     if k > 0.001 {
         let rr = r.inset(-3.0 * s * k, -3.0 * s * k);
         cv.shadow(rr, 14.0 * s, 6.0 * s * k, 16.0 * s, 0.28 * k);
