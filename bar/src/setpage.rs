@@ -6,7 +6,7 @@
 use crate::gfx::*;
 use crate::model::*;
 use crate::theme::Theme;
-use crate::ui::{ACCENTS, Hit, g, glass, quick_tiles, switch_fx};
+use crate::ui::{ACCENTS, Hit, g, glass, switch_fx};
 use windows::Win32::Graphics::Direct2D::ID2D1Image;
 
 /// The sections, top to bottom: icon, name.
@@ -34,7 +34,6 @@ const PAGE_DY: f32 = 12.0;
 /// motion of the list's plate and of a segmented choice's pill
 const GLIDE_S: f32 = 0.16;
 const ONOFF_H: f32 = 60.0;
-const PAGE_NAMES: [&str; 3] = ["Page 1", "Page 2", "Page 3"];
 
 /// One row of a page.
 enum Row {
@@ -61,41 +60,6 @@ impl Group {
     fn h(&self, s: f32) -> f32 {
         ((if self.name.is_some() { GROUP_H } else { 0.0 }) + self.rows.len() as f32 * ROW + 4.0) * s
     }
-}
-
-/// A VPN app found on this PC and its Quick Settings tile.
-pub struct VpnRow {
-    /// the tile's name in Quick Settings
-    pub tile: &'static str,
-    pub label: String,
-    /// 0: hidden; else the Quick Settings page the tile is on (1, 2, ...)
-    pub page: u8,
-    /// how many pages the choice offers
-    pub pages: u8,
-}
-
-/// The VPN apps found on this PC (Status > Quick Settings), each with its tile.
-/// Merge note: the VPN detection work maps each app it finds to its tile here.
-pub fn vpn_rows(m: &Model) -> Vec<VpnRow> {
-    let st = &m.status;
-    let mut v: Vec<(&'static str, String)> = vec![];
-    for x in &st.vpns {
-        match x.id {
-            // the Proxy tile is v2rayN's system proxy: only where v2rayN runs or a proxy is known
-            "v2rayn" if x.installed_running || !st.proxy_server.is_empty() => v.push(("Proxy", "Proxy (v2rayN)".into())),
-            "windscribe" => v.push(("Windscribe", "Windscribe".into())),
-            _ => {}
-        }
-    }
-    let shown: Vec<&str> = quick_tiles(m).iter().map(|t| t.name).collect();
-    v.into_iter()
-        .map(|(tile, label)| {
-            let at = shown.iter().position(|n| *n == tile);
-            let n = shown.len() + usize::from(at.is_none());
-            let pages = n.div_ceil(QUICK_PER_PAGE).clamp(2, 3) as u8;
-            VpnRow { tile, label, page: at.map(|i| (i / QUICK_PER_PAGE) as u8 + 1).unwrap_or(0), pages }
-        })
-        .collect()
 }
 
 /// The AI search account's provider as people know it.
@@ -150,41 +114,25 @@ fn page(m: &Model, sec: u8) -> Vec<Group> {
             }
             each.push(Row::Seg(g::APPS, "Apps island".into(), shown_auto(31), c.autohide[APPS] as usize, "vis1".into()));
             each.push(Row::Seg(0xE823, "Status island".into(), shown_auto(32), c.autohide[STATUS] as usize, "vis2".into()));
-            let mut max = vec![Row::Seg(0xE740, "Islands".into(), two((0xED1A, "Hide"), (0xE890, "Keep shown"), 33), (!c.hide_on_max) as usize, "max".into())];
-            // only once an island was dragged somewhere: everything back in its own place
-            if c.island_pos.iter().any(|p| p.is_some()) {
-                max.push(Row::Buttons(g::UNDO, "Island positions".into(), String::new(), vec![("Reset", Hit::SetBtn(0), false)]));
+            // an island dragged somewhere stays out there (it never hides); Default puts every island back in its
+            // usual place. Shown only once one was moved (islands are dragged on the bar itself)
+            if c.isl_pos.iter().any(Option::is_some) && !c.full {
+                each.push(Row::Seg(0xE7C2, "Island places".into(), two((0xE7C2, "Moved"), (0xE72C, "Default"), 37), 0, "places".into()));
             }
+            let max = vec![Row::Seg(0xE740, "Islands".into(), two((0xED1A, "Hide"), (0xE890, "Keep shown"), 33), (!c.hide_on_max) as usize, "max".into())];
             vec![Group { name: Some("Each island"), rows: each }, Group { name: Some("When an app is maximized"), rows: max }]
         }
-        3 => {
-            let mut v = vec![Group {
-                name: Some("Live meter"),
-                rows: vec![
-                    Row::Switch(0xE8CE, "Internet speed", c.meter, Hit::SetOpt(2, 0), "2"),
-                    Row::Switch(0xE950, "Processor (CPU)", c.meter_cpu, Hit::SetOpt(20, 0), "20"),
-                    Row::Switch(0xE964, "Memory (RAM)", c.meter_ram, Hit::SetOpt(21, 0), "21"),
-                    Row::Switch(0xE7F4, "Graphics card (GPU)", c.meter_gpu, Hit::SetOpt(3, 0), "3"),
-                ],
-            }];
-            let vpn: Vec<Row> = vpn_rows(m)
-                .into_iter()
-                .take(10)
-                .enumerate()
-                .map(|(i, r)| {
-                    let o = 50 + i as u8;
-                    let mut items = vec![(0, "Off", Hit::SetOpt(o, 0))];
-                    for p in 1..=r.pages {
-                        items.push((0, PAGE_NAMES[p as usize - 1], Hit::SetOpt(o, p)));
-                    }
-                    Row::Seg(g::VPN, r.label, items, r.page as usize, format!("vpn:{}", r.tile))
-                })
-                .collect();
-            if !vpn.is_empty() {
-                v.push(Group { name: Some("Quick Settings"), rows: vpn });
-            }
-            v
-        }
+        // the live meter; VPN tiles are not set here: each VPN app found shows its own tile in Quick Settings and
+        // is moved between its pages by dragging there (Sajjad 2026-11-29)
+        3 => vec![Group {
+            name: None,
+            rows: vec![
+                Row::Switch(0xE8CE, "Internet speed", c.meter, Hit::SetOpt(2, 0), "2"),
+                Row::Switch(0xE950, "Processor (CPU)", c.meter_cpu, Hit::SetOpt(20, 0), "20"),
+                Row::Switch(0xE964, "Memory (RAM)", c.meter_ram, Hit::SetOpt(21, 0), "21"),
+                Row::Switch(0xE7F4, "Graphics card (GPU)", c.meter_gpu, Hit::SetOpt(3, 0), "3"),
+            ],
+        }],
         _ => {
             let account = match &m.ai_account {
                 None => Row::Buttons(0xE77B, "Account".into(), String::new(), vec![("Sign in with DeepSeek", Hit::SetBtn(1), true), ("Sign in with Mistral", Hit::SetBtn(2), true)]),
@@ -556,10 +504,15 @@ mod tests {
         // the left island off: no auto-hide row for it
         m.cfg.left = 2;
         assert_eq!(page(&m, 2)[0].rows.len(), 2);
-        // Reset shows only once an island was dragged
+        // Island places shows only once an island was dragged (not on the full-width bar)
         assert_eq!(page(&m, 2)[1].rows.len(), 1);
-        m.cfg.island_pos[APPS] = Some((0.5, 0.1));
-        assert_eq!(page(&m, 2)[1].rows.len(), 2);
+        m.cfg.isl_pos[APPS] = Some((0.5, 0.1));
+        assert_eq!(page(&m, 2)[0].rows.len(), 3);
+        m.cfg.full = true;
+        assert_eq!(page(&m, 2)[0].rows.len(), 2);
+        m.cfg.full = false;
+        // no VPN rows: the Status page is the live meter only
+        assert_eq!(page(&m, 3).len(), 1);
         // signed in: the account and Sign out instead of the two sign-in buttons
         assert!(matches!(&page(&m, SEC_AI)[0].rows[0], Row::Buttons(_, _, _, b) if b.len() == 2));
         m.ai_account = Some(("mistral".into(), "x".into()));

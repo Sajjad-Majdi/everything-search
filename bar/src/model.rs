@@ -8,10 +8,16 @@ use crate::gfx::R;
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 
-/// Windscribe is connecting or disconnecting now (its CLI runs on a worker).
-pub static WS_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// The last Windscribe switch failed (shown on the tile until the next click).
-pub static WS_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// A VPN app connecting or disconnecting now (its own command line runs on a worker): (its tile name, connecting
+/// (true) or disconnecting, since when). One switch at a time.
+pub static VPN_BUSY: std::sync::Mutex<Option<(&'static str, bool, std::time::Instant)>> = std::sync::Mutex::new(None);
+/// The VPN tile whose last switch failed (shown on it until the next click, or until the app gets there anyway).
+pub static VPN_FAILED: std::sync::Mutex<Option<(&'static str, bool)>> = std::sync::Mutex::new(None);
+
+/// Is the VPN tile `name` switching now? Some(connecting) while it is, with the time it started.
+pub fn vpn_busy(name: &str) -> Option<(bool, std::time::Instant)> {
+    VPN_BUSY.lock().ok().and_then(|g| g.filter(|b| b.0 == name).map(|b| (b.1, b.2)))
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ThemeMode {
@@ -69,16 +75,14 @@ pub struct Config {
     pub old_glass: bool,
     /// the Quick Settings tiles in the user's order (tile names; empty = the default order), six to a page
     pub quick_order: Vec<String>,
-    /// Quick Settings tiles turned off in Settings > Status (VPN apps; tile names)
-    pub quick_hidden: Vec<String>,
-    /// where each island (LEFT, APPS, STATUS) was dragged to, as fractions of its screen (None: its own place).
-    /// Merge note: a placeholder for the island-drag work; Settings > Auto-hide shows Reset while one is set.
-    pub island_pos: [Option<(f32, f32)>; 3],
+    /// each island (LEFT, APPS, STATUS) where the user dragged it: its centre as a part of the screen's width and
+    /// height (None: its usual place). A moved island stays out, also over a maximized app (Sajjad 2026-11-29)
+    pub isl_pos: [Option<(f32, f32)>; 3],
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { theme: ThemeMode::Auto, accent: None, meter: true, meter_cpu: false, meter_ram: false, meter_gpu: false, launcher_center: true, status_top: false, pins: vec![], pins_set: false, blur: true, transp: 70, strength: 50, left: 0, left_was: 0, autohide: [false; 3], hide_on_max: true, magnify: true, full: false, apps_left: false, workspaces: vec!["Main".into()], start_pins: None, start_folders: vec![], old_glass: false, quick_order: vec![], quick_hidden: vec![], island_pos: [None; 3] }
+        Config { theme: ThemeMode::Auto, accent: None, meter: true, meter_cpu: false, meter_ram: false, meter_gpu: false, launcher_center: true, status_top: false, pins: vec![], pins_set: false, blur: true, transp: 70, strength: 50, left: 0, left_was: 0, autohide: [false; 3], hide_on_max: true, magnify: true, full: false, apps_left: false, workspaces: vec!["Main".into()], start_pins: None, start_folders: vec![], old_glass: false, quick_order: vec![], isl_pos: [None; 3] }
     }
 }
 
@@ -88,9 +92,23 @@ fn cfg_path() -> std::path::PathBuf {
 
 impl Config {
     pub fn load() -> (Config, bool) {
-        let Ok(s) = std::fs::read_to_string(cfg_path()) else { return (Config::default(), false) };
-        let Ok(v) = serde_json::from_str::<Value>(&s) else { return (Config::default(), false) };
-        (Config::from_json(&v), true)
+        let path = cfg_path();
+        // a file held open by another program for a moment (a virus scan at sign-in) is tried again; a broken one
+        // falls back to the copy of the last good save. Never the defaults over a file that exists: they would
+        // replace the user's pins at the next save (Sajjad 2026-11-29: pins gone after a restart)
+        for (i, p) in [path.clone(), path.clone(), path.clone(), path.with_extension("json.bak")].iter().enumerate() {
+            if let Some(v) = std::fs::read_to_string(p).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()).filter(|v| v.is_object()) {
+                if i > 0 {
+                    rtbcore::taskbar::log(&format!("settings read on try {} ({})", i + 1, p.display()));
+                }
+                return (Config::from_json(&v), true);
+            }
+            if !path.exists() && !path.with_extension("json.bak").exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        }
+        (Config::default(), false)
     }
 
     /// The settings in a bar.json (older files too: what they lack keeps its default).
@@ -149,10 +167,9 @@ impl Config {
                 .unwrap_or_default(),
             old_glass: v["old_glass"].as_bool().unwrap_or(false),
             quick_order: v["quick_tiles"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default(),
-            quick_hidden: v["quick_hidden"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default(),
-            island_pos: [0, 1, 2].map(|k| {
-                let p = &v["island_pos"][k];
-                Some((p[0].as_f64()? as f32, p[1].as_f64()? as f32))
+            isl_pos: [0, 1, 2].map(|k| {
+                let p = &v["island_places"][k];
+                Some((p[0].as_f64()? as f32, p[1].as_f64()? as f32)).filter(|(x, y)| (0.0..=1.0).contains(x) && (0.0..=1.0).contains(y))
             }),
         };
         let mut c = c;
@@ -161,7 +178,23 @@ impl Config {
     }
 
     pub fn save(&self) {
-        let _ = util::write_atomic(&cfg_path(), serde_json::to_string_pretty(&self.to_json()).unwrap_or_default().as_bytes());
+        let data = serde_json::to_string_pretty(&self.to_json()).unwrap_or_default();
+        let path = cfg_path();
+        // a failed save used to be dropped silently (the file held open by another program): tried again, logged
+        let mut last = Ok(());
+        for _ in 0..5 {
+            last = util::write_atomic(&path, data.as_bytes());
+            if last.is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(60));
+        }
+        match last {
+            Ok(()) => {
+                let _ = util::write_atomic(&path.with_extension("json.bak"), data.as_bytes());
+            }
+            Err(e) => rtbcore::taskbar::log(&format!("settings NOT saved: {e}")),
+        }
     }
 
     /// The settings as bar.json holds them.
@@ -189,11 +222,8 @@ impl Config {
         if !self.quick_order.is_empty() {
             v["quick_tiles"] = json!(self.quick_order);
         }
-        if !self.quick_hidden.is_empty() {
-            v["quick_hidden"] = json!(self.quick_hidden);
-        }
-        if self.island_pos.iter().any(|p| p.is_some()) {
-            v["island_pos"] = json!(self.island_pos.map(|p| p.map(|(x, y)| [x, y])));
+        if self.isl_pos.iter().any(Option::is_some) {
+            v["island_places"] = json!(self.isl_pos.map(|p| p.map(|(x, y)| json!([x, y])).unwrap_or(Value::Null)));
         }
         v
     }
@@ -221,7 +251,8 @@ pub const APPS: usize = 1;
 pub const STATUS: usize = 2;
 
 /// The Quick Settings tiles in their default order: the first page (six) holds the ones used most.
-pub const QUICK_DEFAULT: [&str; 12] = ["Wi-Fi", "Bluetooth", "Night light", "Dark mode", "Proxy", "Windscribe", "Airplane mode", "Energy saver", "Accessibility", "Mobile hotspot", "Project", "Cast"];
+/// The VPN apps (rtbcore::vpn) come after Windscribe; each one this PC has shows (Sajjad 2026-11-29).
+pub const QUICK_DEFAULT: [&str; 17] = ["Wi-Fi", "Bluetooth", "Night light", "Dark mode", "Proxy", "Windscribe", "OpenVPN", "WireGuard", "Cloudflare WARP", "Proton VPN", "NordVPN", "Airplane mode", "Energy saver", "Accessibility", "Mobile hotspot", "Project", "Cast"];
 /// Tiles on one Quick Settings page (two rows of three).
 pub const QUICK_PER_PAGE: usize = 6;
 
@@ -680,6 +711,22 @@ pub fn is_folder(path: &str) -> bool {
     })
 }
 
+/// The path pin of a running program ("path:C:\\...\\x.exe"), when it is a plain program of its own (not a host of
+/// other apps' windows, like the Store apps' frame host).
+pub fn exe_pin(exe: &str) -> Option<String> {
+    let l = exe.to_lowercase();
+    let name = l.rsplit(['\\', '/']).next().unwrap_or(&l);
+    let host = matches!(name, "applicationframehost.exe" | "explorer.exe" | "rundll32.exe" | "dllhost.exe" | "svchost.exe" | "conhost.exe" | "openconsole.exe" | "rusttaskbar.exe");
+    (l.ends_with(".exe") && l.contains(':') && !host).then(|| format!("{PATH_PIN}{exe}"))
+}
+
+/// A pin's name when its app is not in the list (yet): the last part of its id.
+pub fn lost_pin_name(id: &str) -> String {
+    let tail = id.rsplit(['\\', '!']).next().unwrap_or(id);
+    let tail = tail.strip_suffix(".exe").unwrap_or(tail);
+    tail.rsplit('.').next().filter(|t| !t.is_empty()).unwrap_or(tail).to_string()
+}
+
 /// Pinned apps in the user's order, then open apps that are not pinned, in opening order.
 /// `monitor`: only windows on that monitor count (each bar shows its own screen's windows).
 pub fn dock(pins: &[String], apps: &[App], wins: &[WinInfo], fg: isize, monitor: Option<isize>) -> Vec<DockItem> {
@@ -697,6 +744,19 @@ pub fn dock(pins: &[String], apps: &[App], wins: &[WinInfo], fg: isize, monitor:
                 let mut it = DockItem { key: path.to_lowercase(), name: path_pin_name(path), icon: format!("exe:{path}"), app_id: Some(p.clone()), pinned: true, folder: is_folder(path), ..Default::default() };
                 for (i, w) in wins.iter().enumerate() {
                     if !used[i] && w.exe.eq_ignore_ascii_case(path) {
+                        used[i] = true;
+                        it.windows.push(w.hwnd);
+                        it.active |= w.hwnd == fg;
+                        it.attention |= w.attention;
+                    }
+                }
+                out.push(it);
+            } else if !p.starts_with(FOLDER) {
+                // never dropped from sight (Sajjad 2026-11-29: pins seemed gone after a restart): the app list may
+                // not hold it yet at sign-in; it shows with the shell's icon for its id and starts the same way
+                let mut it = DockItem { key: p.clone(), name: lost_pin_name(p), icon: format!("app:{p}"), app_id: Some(p.clone()), pinned: true, ..Default::default() };
+                for (i, w) in wins.iter().enumerate() {
+                    if !used[i] && (w.group == *p || (!w.aumid.is_empty() && w.aumid == *p)) {
                         used[i] = true;
                         it.windows.push(w.hwnd);
                         it.active |= w.hwnd == fg;
@@ -739,7 +799,9 @@ pub fn dock(pins: &[String], apps: &[App], wins: &[WinInfo], fg: isize, monitor:
                     None if !w.exe.is_empty() => format!("exe:{}", w.exe),
                     None => format!("hwnd:{}", w.hwnd),
                 };
-                extra.push(DockItem { key: w.group.clone(), name, icon, app_id: app.map(|a| a.id.clone()), windows: vec![w.hwnd], active: w.hwnd == fg, attention: w.attention, pinned: false, folder: false });
+                // a program no app lists (a portable exe: Sajjad's self-contained v2rayN) can be pinned by its path
+                let app_id = app.map(|a| a.id.clone()).or_else(|| exe_pin(&w.exe));
+                extra.push(DockItem { key: w.group.clone(), name, icon, app_id, windows: vec![w.hwnd], active: w.hwnd == fg, attention: w.attention, pinned: false, folder: false });
             }
         }
     }
@@ -801,6 +863,7 @@ pub fn read_status_light(prev: &Status) -> Status {
         battery: settings::battery(),
         dark: apps_dark,
         accent: settings::windows_accent(),
+        vpns: settings::vpns(),
         light: true,
         ..prev.clone()
     }
@@ -838,6 +901,10 @@ pub fn read_status() -> Status {
     }
 }
 
+/// Every motion's time is multiplied by this (Sajjad 2026-11-29: «سرعت همه انیمیشن ها رو بیشتر کنید ... حس سرعت هم
+/// بده»): about 40 % shorter than before, still eased out so it lands softly.
+pub const ANIM: f32 = 0.6;
+
 /// Eased values by key (hover, press, on/off, a sliding mark): the pages' small motions. `get` returns the value
 /// now; while any value still moves, `until` says how long the pages must keep painting.
 #[derive(Default)]
@@ -848,6 +915,7 @@ pub struct Fx {
 
 impl Fx {
     pub fn get(&mut self, key: &str, target: f32, dur: f32) -> f32 {
+        let dur = dur * ANIM;
         let now = std::time::Instant::now();
         let ease = |e: &(f32, f32, std::time::Instant, f32)| {
             let k = (now.duration_since(e.2).as_secs_f32() / e.3.max(0.001)).min(1.0);
@@ -1096,6 +1164,8 @@ pub struct Model {
     pub tray: Vec<tray::TrayIcon>,
     pub icons: HashMap<String, Option<Image>>,
     pub recent: Vec<Recent>,
+    /// Start's "Recent": apps installed lately (id, seconds since), newest first; never files (Sajjad 2026-11-29)
+    pub new_apps: Vec<(String, u64)>,
     /// launcher: the search text (a real text box)
     pub query: crate::field::Field,
     /// the text as typed before a wrong-layout fix (the ↺ chip puts it back)
@@ -1164,8 +1234,6 @@ pub struct Model {
     pub qpage_t0: Option<std::time::Instant>,
     /// the page shown before it: it slides out while the new one slides in
     pub qpage_prev: QPage,
-    /// Windscribe asked to connect (true) or disconnect: shown on its tile while `WS_BUSY`
-    pub ws_target: bool,
     pub qdata: QData,
     pub qopen: Option<String>,
     pub qbusy: Option<String>,
@@ -1230,6 +1298,7 @@ impl Model {
             tray: vec![],
             icons: HashMap::new(),
             recent: vec![],
+            new_apps: vec![],
             query: crate::field::Field::default(),
             undo: None,
             results: search::Results::default(),
@@ -1293,7 +1362,6 @@ impl Model {
             qpage: QPage::None,
             qpage_t0: None,
             qpage_prev: QPage::None,
-            ws_target: false,
             qdata: QData::default(),
             qopen: None,
             qbusy: None,
@@ -1478,6 +1546,27 @@ mod tests {
         assert!(d[0].windows.is_empty());
     }
     #[test]
+    fn pins_never_vanish_and_portable_programs_pin_by_path() {
+        let w = |h: isize, group: &str, exe: &str| WinInfo { hwnd: h, group: group.into(), exe: exe.into(), monitor: 1, ..Default::default() };
+        let v2 = r"D:\Portable\v2rayN\v2rayN.exe";
+        let wins = vec![w(20, &v2.to_lowercase(), v2)];
+        // the app list is empty (not read yet at sign-in): the pin still shows, under its id's last part
+        let d = dock(&["Telegram.TelegramDesktop".into()], &[], &wins, 0, None);
+        assert_eq!(d[0].name, "TelegramDesktop");
+        assert!(d[0].pinned && d[0].icon == "app:Telegram.TelegramDesktop");
+        // a running program no app lists can be pinned by its path ...
+        assert_eq!(d[1].app_id.as_deref(), Some(r"path:D:\Portable\v2rayN\v2rayN.exe"));
+        // ... and pinned, it shows as running and opens by its path
+        let d = dock(&[format!("{PATH_PIN}{v2}")], &[], &wins, 20, None);
+        assert_eq!(d.len(), 1);
+        assert_eq!((d[0].name.as_str(), d[0].windows.as_slice(), d[0].active), ("v2rayN", &[20isize][..], true));
+        assert_eq!(d[0].icon, format!("exe:{v2}"));
+        // hosts of other apps' windows are never pinned by their path
+        assert_eq!(exe_pin(r"C:\Windows\System32\ApplicationFrameHost.exe"), None);
+        assert_eq!(exe_pin(r"C:\Windows\explorer.exe"), None);
+        assert_eq!(lost_pin_name("Claude_pzs8sxrjxfjjc!Claude"), "Claude");
+    }
+    #[test]
     fn start_folders() {
         let mut c = Config { start_pins: Some(vec!["a".into(), "b".into(), "c".into()]), ..Default::default() };
         let f = c.new_folder("b");
@@ -1632,7 +1721,7 @@ mod tests {
     fn config_round_trip() {
         let dir = std::env::temp_dir().join(format!("rtb-bar-cfg-{}", std::process::id()));
         unsafe { std::env::set_var("RTB_DATA_DIR", &dir) };
-        let c = Config { theme: ThemeMode::Light, accent: Some(0x123456), pins: vec!["a".into()], status_top: true, quick_order: vec!["Cast".into(), "Wi-Fi".into()], quick_hidden: vec!["Windscribe".into()], island_pos: [None, Some((0.25, 0.5)), None], ..Default::default() };
+        let c = Config { theme: ThemeMode::Light, accent: Some(0x123456), pins: vec!["a".into()], status_top: true, quick_order: vec!["Cast".into(), "Wi-Fi".into()], isl_pos: [None, Some((0.25, 0.5)), None], ..Default::default() };
         c.save();
         let (l, found) = Config::load();
         assert!(found);
@@ -1666,5 +1755,10 @@ mod tests {
         assert_eq!(l.autohide, [true, false, true]);
         assert!(!l.hide_on_max);
         assert_eq!((l.left, l.left_was), (2, 1), "off, and it comes back with the desktops");
+        // island places: saved, read back; none saved = the usual places; nonsense is ignored
+        let c = Config { isl_pos: [None, Some((0.5, 0.05)), Some((0.9, 0.5))], ..Default::default() };
+        assert_eq!(Config::from_json(&c.to_json()).isl_pos, [None, Some((0.5, 0.05)), Some((0.9, 0.5))]);
+        assert!(Config::default().to_json().get("island_places").is_none());
+        assert_eq!(Config::from_json(&json!({"island_places": [[2.0, 0.5], "x", null]})).isl_pos, [None; 3]);
     }
 }

@@ -356,7 +356,17 @@ pub fn layout_bar(cv: &Canvas, m: &Model, dock: &[DockItem], w: f32, h: f32, s: 
     let y = if full { h - ih } else { h - EDGE * s - ih };
     let pad = 5.0 * s;
     let hw = (HANDLE_W * s).round();
-    let fold = mo.fold.map(|k| k.clamp(0.0, 1.0));
+    // a moved island is always out (it never slides to an edge)
+    let moved = |k: usize| if full { None } else { m.cfg.isl_pos[k] };
+    let fold = [0, 1, 2].map(|k| if moved(k).is_some() { 1.0 } else { mo.fold[k].clamp(0.0, 1.0) });
+    // where a moved island of this size goes: its centre at the saved part of the screen, whole on the screen
+    let place = |r: R, k: usize| -> R {
+        let Some((fx, fy)) = moved(k) else { return r };
+        let e = EDGE * s;
+        let x = (fx * w - r.w / 2.0).clamp(e, (w - e - r.w).max(e)).round();
+        let y = (fy * h - r.h / 2.0).clamp(e, (h - e - r.h).max(e)).round();
+        R::new(x, y, r.w, r.h)
+    };
     // status island width from its parts
     let (l1, l2) = clock_lines(m);
     let clock_w = cv.measure(&l1, 12.5 * s, 600).max(cv.measure(&l2, 11.0 * s, 400)) + 22.0 * s;
@@ -372,7 +382,8 @@ pub fn layout_bar(cv: &Canvas, m: &Model, dock: &[DockItem], w: f32, h: f32, s: 
     let status_full = (pad * 2.0 + tray_w + meter_w + lang_w + cluster_w + clock_w + gear_w + seps).round();
     let status_top = m.cfg.status_top && !full;
     let sy = if status_top { EDGE * s } else { y };
-    let open = R::new(w - EDGE * s - status_full, sy, status_full, ih);
+    let open = place(R::new(w - EDGE * s - status_full, sy, status_full, ih), STATUS);
+    let sy = open.y;
     // the status items, with the island out
     let mut x = open.x + pad;
     let cell = |x: f32, cw: f32| R::new(x, sy + 4.0 * s, cw, ih - 8.0 * s);
@@ -413,14 +424,26 @@ pub fn layout_bar(cv: &Canvas, m: &Model, dock: &[DockItem], w: f32, h: f32, s: 
         }
         wx += 32.0 * s + pad;
         ws_open = R::new(EDGE * s, y, wx - EDGE * s, ih);
+        // moved: the island and its items go to the saved place
+        let to = place(ws_open, LEFT);
+        let (dx, dy) = (to.x - ws_open.x, to.y - ws_open.y);
+        if dx != 0.0 || dy != 0.0 {
+            for (r, hh) in lay.hits.iter_mut() {
+                if hit_island(hh) == Some(LEFT) {
+                    *r = R::new(r.x + dx, r.y + dy, r.w, r.h);
+                }
+            }
+            ws_open = to;
+        }
     }
 
     // activities go left of the status island; the apps island keeps clear of where the status island and
     // they are when out (so it never changes while an island slides)
     let acts: Vec<f32> = m.activities.iter().take(3).map(|a| (cv.measure(&activity_label(a), 12.0 * s, 600) + 44.0 * s).min(220.0 * s).round()).collect();
     let acts_w: f32 = acts.iter().map(|pw| pw + 8.0 * s).sum();
-    let right_limit = if status_top { w - EDGE * s } else { open.x - 8.0 * s } - acts_w;
-    let left_limit = if m.cfg.left < 2 { ws_open.r() } else { 0.0 };
+    // a moved island leaves the row: it limits the apps island no more
+    let right_limit = if status_top || moved(STATUS).is_some() { w - EDGE * s } else { open.x - 8.0 * s } - acts_w;
+    let left_limit = if m.cfg.left < 2 && moved(LEFT).is_none() { ws_open.r() } else { 0.0 };
 
     // ONE centre island (Sajjad): [Start][Search icon] | pinned apps | open apps, exactly centred;
     // tiles shrink (never fold) to fit
@@ -435,6 +458,10 @@ pub fn layout_bar(cv: &Canvas, m: &Model, dock: &[DockItem], w: f32, h: f32, s: 
         // centred on the screen, or at the left right after the left island (Sajjad 2026-11-29)
         let ax0 = if m.cfg.apps_left { if left_limit > 0.0 { (left_limit + 8.0 * s).round() } else { (EDGE * s).round() } } else { ((w - aw) / 2.0).round() };
         let fits = ax0 >= left_limit + 8.0 * s && ax0 + aw <= right_limit;
+        if moved(APPS).is_some() && (aw <= w - 2.0 * EDGE * s || tile <= 30.0 * s) {
+            lay.apps_isl = place(R::new(ax0, y, aw, ih), APPS);
+            break;
+        }
         if fits || tile <= 30.0 * s {
             lay.apps_isl = R::new(ax0, y, aw, ih);
             break;
@@ -458,10 +485,10 @@ pub fn layout_bar(cv: &Canvas, m: &Model, dock: &[DockItem], w: f32, h: f32, s: 
         let extra: f32 = scales.iter().map(|v| (v - 1.0) * tile).sum();
         // centred apps grow both ways; apps at the left grow to the right (never over the left island)
         let grow_left = if m.cfg.apps_left { 0.0 } else { extra / 2.0 };
-        lay.apps_isl = R::new((lay.apps_isl.x - grow_left).round(), y, (lay.apps_isl.w + extra).round(), ih);
+        lay.apps_isl = R::new((lay.apps_isl.x - grow_left).round(), lay.apps_isl.y, (lay.apps_isl.w + extra).round(), ih);
         lay.mag_on = extra > 0.0;
     }
-    let ty = y + (ih - tile) / 2.0;
+    let ty = lay.apps_isl.y + (ih - tile) / 2.0;
     let mut tx = lay.apps_isl.x + pad;
     lay.hits.push((R::new(tx, ty, tile, tile), Hit::Start));
     tx += tile;
@@ -566,7 +593,7 @@ pub fn layout_bar(cv: &Canvas, m: &Model, dock: &[DockItem], w: f32, h: f32, s: 
     // live activities: pills left of the status island where it is now (bar row)
     let mut ax = if status_top { w - EDGE * s } else { lay.status_isl.x - 8.0 * s };
     for (i, pw) in acts.iter().enumerate() {
-        let r = R::new(ax - pw, y + 6.0 * s, *pw, ih - 12.0 * s);
+        let r = R::new(ax - pw, if moved(STATUS).is_some() { lay.status_isl.y } else { y } + 6.0 * s, *pw, ih - 12.0 * s);
         lay.acts.push(r);
         lay.hits.push((r, Hit::Activity(i)));
         ax = r.x - 8.0 * s;
@@ -1016,8 +1043,8 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
                 let mark = if m.status.kb_mark.is_empty() { "ENG".to_string() } else { m.status.kb_mark.clone() };
                 // a change: the old mark slides up and fades, the new one rises in (180 ms)
                 match &m.kb_anim {
-                    Some((old, t0)) if t0.elapsed().as_secs_f32() < 0.18 => {
-                        let k = t0.elapsed().as_secs_f32() / 0.18;
+                    Some((old, t0)) if t0.elapsed().as_secs_f32() < 0.18 * crate::model::ANIM => {
+                        let k = t0.elapsed().as_secs_f32() / (0.18 * crate::model::ANIM);
                         let e = 1.0 - (1.0 - k).powi(3);
                         let d = 10.0 * s;
                         cv.clip(r);
@@ -1035,16 +1062,26 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
                 let cy = r.cy();
                 let gbox = |x: f32| R::new(x, cy - 10.0 * s, 16.0 * s, 20.0 * s);
                 let net = if !st.wifi_ssid.is_empty() { g::WIFI[((st.wifi_signal as usize) * 4 / 101).min(3)] } else if st.online { g::ETHERNET } else { g::GLOBE };
-                cv.glyph(net, gbox(x), 14.0 * s, if st.online || !st.wifi_ssid.is_empty() { t.text } else { t.text3 });
-                // a VPN or the proxy is on: a small shield on the network icon; nothing when there is none (Sajjad
-                // 2026-11-28: no icon of its own)
+                let net_c = if st.online || !st.wifi_ssid.is_empty() { t.text } else { t.text3 };
+                // a VPN or the proxy is on: a small shield in the icon's own colour at its lower right corner, the
+                // icon cut away under it, like Windows (Sajjad 2026-11-29: not a big green circle)
                 let vpn = st.proxy_on || st.vpns.iter().any(|v| v.connected);
                 let vk = m.fxb.get(&format!("vpnmark:{}", m.bar_i), if vpn { 1.0 } else { 0.0 }, 0.2);
+                let gb = gbox(x);
                 if vk > 0.01 {
-                    let (bx, by, br) = (x + 14.5 * s, cy + 5.0 * s, 5.6 * s * (0.6 + 0.4 * vk));
-                    cv.circle(bx, by, br + 1.2 * s, t.solid.a(vk), true, 0.0);
-                    cv.circle(bx, by, br, t.ok.a(vk), true, 0.0);
-                    cv.glyph(g::SHIELD, R::new(bx - br, by - br, br * 2.0, br * 2.0), 6.5 * s * (0.6 + 0.4 * vk), C::hex(0xFFFFFF).a(vk));
+                    let sh = (9.0 * s * (0.7 + 0.3 * vk)).round();
+                    let (sx, sy) = ((gb.r() + 2.0 * s - sh).round(), (gb.b() - 2.0 * s - sh).round());
+                    // the icon everywhere but the shield's corner (a gap of 1 px round it)
+                    let cut = (sx - 1.0 * s, sy - 1.0 * s);
+                    cv.clip(R::new(gb.x - 4.0 * s, gb.y - 4.0 * s, cut.0 - (gb.x - 4.0 * s), gb.h + 8.0 * s));
+                    cv.glyph(net, gb, 14.0 * s, net_c);
+                    cv.unclip();
+                    cv.clip(R::new(cut.0, gb.y - 4.0 * s, gb.r() + 8.0 * s - cut.0, cut.1 - (gb.y - 4.0 * s)));
+                    cv.glyph(net, gb, 14.0 * s, net_c);
+                    cv.unclip();
+                    cv.glyph(g::SHIELD, R::new(sx, sy, sh, sh), sh * 0.95, net_c.a(vk));
+                } else {
+                    cv.glyph(net, gb, 14.0 * s, net_c);
                 }
                 x += 28.0 * s;
                 let vg = if st.muted { g::MUTE } else { g::VOL[((st.volume as usize) * 4 / 101).min(3)] };
@@ -1275,7 +1312,6 @@ pub fn quick_tiles(m: &Model) -> Vec<Tile> {
     let st = &m.status;
     let q = &st.quick;
     let v2 = st.vpns.iter().find(|v| v.id == "v2rayn");
-    let ws = st.vpns.iter().find(|v| v.id == "windscribe");
     let onoff = |b: bool| if b { "On".to_string() } else { "Off".to_string() };
     let mut v = vec![
         Tile { page: Some(QPage::Wifi), name: "Wi-Fi", glyph: g::WIFI[3], on: st.wifi_radio == Some(true), detail: if st.wifi_radio == Some(true) { if st.wifi_ssid.is_empty() { "Not connected".into() } else { st.wifi_ssid.clone() } } else { "Off".into() }, link: false, enabled: st.wifi_radio.is_some() },
@@ -1297,28 +1333,29 @@ pub fn quick_tiles(m: &Model) -> Vec<Tile> {
     v.push(Tile { page: None, name: "Cast", glyph: 0xEC15, on: false, detail: "Wireless display".into(), link: true, enabled: true });
     v.push(Tile { page: None, name: "Dark mode", glyph: g::COLOR, on: st.dark, detail: onoff(st.dark), link: false, enabled: true });
     v.push(Tile { page: None, name: "Proxy", glyph: g::SHIELD, on: st.proxy_on, detail: if st.proxy_on { format!("v2rayN · {}", st.proxy_server) } else { "Off".into() }, link: false, enabled: v2.is_some_and(|v| v.installed_running) || !st.proxy_server.is_empty() });
-    if let Some(w) = ws {
-        // a real switch: Windscribe connects or disconnects in the background (Sajjad 2026-11-28)
-        use std::sync::atomic::Ordering::SeqCst;
-        let busy = crate::model::WS_BUSY.load(SeqCst);
+    // one tile for each VPN app on this PC (Windscribe, OpenVPN, WireGuard, WARP, Proton VPN, NordVPN), on or off
+    // as the app itself is (read every few seconds); while one switches it shows it moving (draw_qtile)
+    for w in st.vpns.iter().filter(|v| v.id != "v2rayn") {
+        let busy = crate::model::vpn_busy(w.name);
+        let failed = crate::model::VPN_FAILED.lock().ok().and_then(|f| *f).filter(|f| f.0 == w.name);
         // a failed switch that later went through anyway: the mark goes
-        if !busy && w.connected == m.ws_target {
-            crate::model::WS_FAILED.store(false, SeqCst);
+        if let Some((_, want)) = failed.filter(|f| busy.is_none() && w.connected == f.1) {
+            let _ = want;
+            if let Ok(mut f) = crate::model::VPN_FAILED.lock() {
+                *f = None;
+            }
         }
-        let on = if busy { m.ws_target } else { w.connected };
-        let detail = if busy {
-            if m.ws_target { "Connecting…".into() } else { "Disconnecting…".into() }
-        } else if crate::model::WS_FAILED.load(SeqCst) {
-            "Couldn't switch".into()
-        } else if w.connected {
-            "Connected".into()
-        } else {
-            "Off".into()
+        let on = busy.map(|b| b.0).unwrap_or(w.connected);
+        let detail = match busy {
+            Some((true, _)) => "Connecting…".into(),
+            Some((false, _)) => "Disconnecting…".into(),
+            None if failed.is_some_and(|f| w.connected != f.1) => "Couldn't switch".into(),
+            None if w.connected => if w.detail.is_empty() || w.id == "windscribe" { "Connected".into() } else { w.detail.clone() },
+            None if !w.can_switch => "Open app".into(),
+            None => "Off".into(),
         };
-        v.push(Tile { page: None, name: "Windscribe", glyph: g::VPN, on, detail, link: false, enabled: true });
+        v.push(Tile { page: None, name: w.name, glyph: g::VPN, on, detail, link: !w.can_switch, enabled: true });
     }
-    // tiles turned off in Settings > Status
-    v.retain(|t| !m.cfg.quick_hidden.iter().any(|h| h == t.name));
     // the user's order (Sajjad 2026-11-28: tiles moved by dragging, the ones used most on the first page)
     let ord = quick_order(&m.cfg.quick_order);
     v.sort_by_key(|t| ord.iter().position(|n| n == t.name).unwrap_or(usize::MAX));
@@ -1767,7 +1804,7 @@ pub struct QuickLayout {
 }
 
 /// How long a Quick Settings page takes to slide in.
-pub const QPAGE_S: f32 = 0.26;
+pub const QPAGE_S: f32 = 0.26 * crate::model::ANIM;
 
 /// How deep a page sits: a deeper one comes in from the right, going back comes in from the left.
 fn page_depth(p: QPage) -> u8 {
@@ -1851,7 +1888,26 @@ fn draw_qtile(cv: &Canvas, t: &Theme, m: &mut Model, tl: &Tile, r0: R, hk: f32, 
     if onk < 0.999 {
         cv.stroke_round(r, rad, t.tile_border.a(t.tile_border.3 * (1.0 - onk)), 1.0);
     }
-    cv.glyph(tl.glyph, R::new(r.x + 9.0 * s, r.y + 7.0 * s, 20.0 * s, 20.0 * s), 14.0 * s, fg);
+    let gr = R::new(r.x + 9.0 * s, r.y + 7.0 * s, 20.0 * s, 20.0 * s);
+    if let Some((connecting, t0)) = crate::model::vpn_busy(tl.name) {
+        // switching (Sajjad 2026-11-29: a real motion, not only "Connecting" written under it): the tile breathes
+        // toward its new state and a short arc runs round the icon, faster at first
+        let el = t0.elapsed().as_secs_f32();
+        let breathe = 0.5 - 0.5 * (el * std::f32::consts::TAU / 1.4).cos();
+        cv.fill_round(r, rad, (if connecting { t.on_accent } else { t.accent }).a(0.10 * breathe));
+        let (cx, cy, rr) = (gr.cx(), gr.cy(), 12.5 * s);
+        cv.circle(cx, cy, rr, fg.a(0.16), false, 2.0 * s);
+        let a0 = el * std::f32::consts::TAU * 1.15;
+        let len = 1.2 + 0.9 * (el * 2.2).sin().abs();
+        let pts: Vec<(f32, f32)> = (0..=24).map(|i| {
+            let a = a0 + len * i as f32 / 24.0;
+            (cx + rr * a.sin(), cy - rr * a.cos())
+        }).collect();
+        cv.polyline(&pts, fg, 2.0 * s);
+        // the pages keep painting while it moves
+        m.fx.keep(0.05);
+    }
+    cv.glyph(tl.glyph, gr, 14.0 * s, fg);
     if tl.link {
         cv.glyph(g::OPEN_EXT, R::new(r.r() - 25.0 * s, r.y + 7.0 * s, 18.0 * s, 18.0 * s), 10.0 * s, fg2);
     }
@@ -2133,6 +2189,8 @@ pub enum MenuAct {
     CloseWins,
     /// a Store app's own settings page
     AppSettings,
+    /// pin any program (a portable .exe) picked in Windows' file picker
+    PinProgram,
 }
 
 /// Menus of the bar itself: the language list, the empty bar, the clock.
@@ -2165,6 +2223,7 @@ pub fn bar_menu(kind: BarMenu, m: &Model) -> Vec<(String, u32, MenuAct)> {
         BarMenu::Bar => vec![
             ("Task Manager".into(), 0xE9D9, MenuAct::TaskManager),
             ("Show desktop".into(), 0xE7F4, MenuAct::ShowDesktop),
+            ("Pin a program…".into(), g::PIN, MenuAct::PinProgram),
             ("Rust Taskbar settings".into(), g::SETTINGS, MenuAct::BarSettings),
         ],
         // only what people really use from Windows' Win+X list

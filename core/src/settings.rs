@@ -487,13 +487,19 @@ pub struct Vpn {
     pub installed_running: bool,
     pub connected: bool,
     pub detail: String,
-    /// false: the switch is shown read-only / dry-run (Windscribe, by rule)
+    /// false: the app has no switch of its own without administrator rights; its tile opens the app
     pub can_switch: bool,
+    /// its program (opened when it cannot be switched from here); empty for v2rayN and Windscribe
+    pub app: String,
 }
 
-/// Known VPN / proxy tools: v2rayN (its switch = the system proxy it set) and Windscribe (read-only).
+/// Known VPN / proxy tools: v2rayN (its switch = the system proxy it set), Windscribe, and the others in vpn.rs
+/// (OpenVPN, WireGuard, WARP, Proton VPN, NordVPN) when installed. Cheap (one process walk, one adapter list): the
+/// bar reads it every few seconds, so each tile follows its app.
 pub fn vpns() -> Vec<Vpn> {
-    let run = running(&["v2rayn.exe", "windscribe.exe", "windscribeservice.exe"]);
+    let mut names = vec!["v2rayn.exe", "windscribe.exe", "windscribeservice.exe"];
+    names.extend(crate::vpn::proc_names());
+    let run = running(&names);
     let px = proxy();
     let ups = adapters_up();
     let ws_adapter = ups.iter().find(|(n, d)| n.to_lowercase().contains("windscribe") || d.to_lowercase().contains("windscribe"));
@@ -505,6 +511,7 @@ pub fn vpns() -> Vec<Vpn> {
             connected: px.enabled && px.local(),
             detail: if px.enabled { px.server.clone() } else { "system proxy off".into() },
             can_switch: true,
+            app: String::new(),
         },
     ]
     .into_iter()
@@ -515,7 +522,9 @@ pub fn vpns() -> Vec<Vpn> {
             connected: ws_adapter.is_some(),
             detail: ws_adapter.map(|(n, _)| n.clone()).unwrap_or_default(),
             can_switch: true,
+            app: String::new(),
         }))
+    .chain(crate::vpn::detect(&|p| std::path::Path::new(p).is_file(), &run, &ups))
     .collect()
 }
 
@@ -598,7 +607,7 @@ pub fn set_vpn(id: &str, on: bool, mode: Mode) -> Res<Value> {
     match id {
         "v2rayn" => set_proxy(on, None, mode),
         "windscribe" => set_windscribe(on, mode),
-        _ => Err("unknown VPN".into()),
+        other => crate::vpn::set(other, on, mode),
     }
 }
 
@@ -1010,6 +1019,26 @@ pub fn next_wallpaper(mode: Mode) -> Res<Value> {
         dw.AdvanceSlideshow(PCWSTR::null(), DSD_FORWARD).map_err(|e| e.message())?;
     }
     Ok(json!({"next": true}))
+}
+
+/// Windows' own picker for one file of the given kinds (`spec` like "*.exe;*.lnk"); blocking, run it on a worker
+/// thread with COM.
+pub fn pick_file(name: &str, spec: &str) -> Option<String> {
+    use windows::Win32::System::Com::*;
+    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+    use windows::Win32::UI::Shell::*;
+    unsafe {
+        let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let opts = d.GetOptions().ok()?;
+        // FOS_NODEREFERENCELINKS: a picked shortcut stays a shortcut (its own icon and arguments)
+        d.SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_NODEREFERENCELINKS).ok()?;
+        let (n, sp) = (wide(name), wide(spec));
+        let f = [COMDLG_FILTERSPEC { pszName: PCWSTR(n.as_ptr()), pszSpec: PCWSTR(sp.as_ptr()) }];
+        let _ = d.SetFileTypes(&f);
+        d.Show(None).ok()?;
+        let item = d.GetResult().ok()?;
+        item.GetDisplayName(SIGDN_FILESYSPATH).ok().map(take_pwstr)
+    }
 }
 
 /// Windows' own picker for one picture or one folder (blocking: run it on a worker thread with COM).

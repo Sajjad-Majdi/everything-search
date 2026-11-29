@@ -46,6 +46,11 @@ const WM_VDESK: u32 = WM_APP + 22;
 const WM_CALDATA: u32 = WM_APP + 23;
 /// one motion frame, posted by the frame clock thread once per compositor frame
 const WM_FRAME: u32 = WM_APP + 24;
+/// a program picked by "Pin a program…" waits in PIN_PICK
+const WM_PINPICK: u32 = WM_APP + 25;
+static PIN_PICK: Mutex<Option<String>> = Mutex::new(None);
+/// Start's Recently added, read on the recent worker
+static NEW_APPS: Mutex<Option<Vec<(String, u64)>>> = Mutex::new(None);
 
 /// Work for the quick worker: read a page's data (bool: Bluetooth also looks for nearby devices), or run a change
 /// for row `key` and read the page again.
@@ -225,8 +230,8 @@ fn ease_val(a: &(f32, f32, std::time::Instant), dur: f32) -> (f32, bool) {
     let e = 1.0 - (1.0 - k).powi(3);
     (a.0 + (a.1 - a.0) * e, k < 1.0)
 }
-const MAG_S: f32 = 0.16;
-const FOLD_S: f32 = 0.22;
+const MAG_S: f32 = 0.16 * ANIM;
+const FOLD_S: f32 = 0.22 * ANIM;
 
 /// Run the 60 fps animation timer (stops itself when nothing moves).
 /// Motion is wanted (the frame clock runs while this is on), and a frame message waits in the queue.
@@ -332,6 +337,16 @@ fn switch_bar(on: bool) {
     } else {
         let r = rtbcore::onoff::set_autostart(&name, None);
         taskbar::log(&format!("switch off: autostart {name} removed {r:?}"));
+        // a taskbar an earlier session left hidden (for a sign-in without a flash) while no bar runs now comes back
+        // here; a running bar of this process restores its own on quit
+        let target = if args.iter().any(|a| a == "--real-taskbar") {
+            Some(taskbar::Target::Real)
+        } else {
+            args.iter().position(|a| a == "--fake-taskbar").and_then(|i| args.get(i + 1)).and_then(|c| taskbar::Target::fake(c).ok())
+        };
+        if let Some(t) = target {
+            taskbar::restore_if_orphaned(&t);
+        }
     }
     unsafe { PostQuitMessage(0) };
 }
@@ -436,8 +451,8 @@ struct Panel {
 
 /// How long a page takes to come out of its button, and to go back into it (Sajjad 2026-11-28: everything that comes
 /// out of an island comes out of it with a motion, and goes back the same way).
-const OPEN_S: f32 = 0.24;
-const CLOSE_S: f32 = 0.17;
+const OPEN_S: f32 = 0.24 * ANIM;
+const CLOSE_S: f32 = 0.17 * ANIM;
 /// how big a page starts when it comes out of its button
 const FLY_FROM: f32 = 0.42;
 
@@ -506,6 +521,8 @@ struct App {
     closing: Option<Panel>,
     /// a pinned app being dragged to a new place on the bar: (bar, app id, start x, moved yet)
     drag_pin: Option<(usize, String, f32, bool)>,
+    /// an island carried by the pointer: (bar, island, where the press was, the press inside the island, moved)
+    drag_isl: Option<(usize, usize, (f32, f32), (f32, f32), bool)>,
     /// the bar item whose tooltip waits for T_TIP
     tip_wait: Option<(usize, Hit)>,
     /// the settings sliders moved: repaint everything on the next motion frame
@@ -770,8 +787,10 @@ impl App {
             let s = mon.scale();
             let strip = ((ISL_H + EDGE * 2.0) * s).ceil() as i32;
             let (x, w) = (mon.rect.left, mon.rect.right - mon.rect.left);
-            // the status island at the top (option) needs the whole height
-            let (y, h) = if self.m.cfg.status_top { (mon.rect.top, mon.rect.bottom - mon.rect.top) } else { (mon.rect.bottom - strip, strip) };
+            // the islands lie on a strip of the whole screen: the status island at the top (option), and any
+            // island can be dragged anywhere (Sajjad 2026-11-29); the full bar keeps its bottom band
+            let whole = self.m.cfg.status_top || !self.m.cfg.full;
+            let (y, h) = if whole { (mon.rect.top, mon.rect.bottom - mon.rect.top) } else { (mon.rect.bottom - strip, strip) };
             self.bars.push(Bar { isl: vec![], mon, origin: (x, y), size: (w, h), lay: BarLayout::default(), dock: vec![], hover: None, hidden_for_fullscreen: false, glide: None, preview_wait: None, mag_x: 0.0, mag: (0.0, 0.0, std::time::Instant::now()), magwin: None, shade: None, shade_key: None, fold, maxed, moving: false });
         }
     }
@@ -816,7 +835,7 @@ impl App {
         // motion: the hover plate glides between tiles in 120 ms
         self.m.hover_glide = match b.glide {
             Some((from, to, t0)) => {
-                let k = (t0.elapsed().as_secs_f32() / 0.12).min(1.0);
+                let k = (t0.elapsed().as_secs_f32() / (0.12 * ANIM)).min(1.0);
                 let e = 1.0 - (1.0 - k).powi(3);
                 if k >= 1.0 {
                     b.glide = None;
@@ -1556,8 +1575,14 @@ impl App {
     /// Read the recent files on a worker (Everything can take a moment); the page repaints when they arrive.
     fn load_recent(&self) {
         let slot = self.recent_slot.clone();
+        let apps = self.m.apps.clone();
         std::thread::spawn(move || {
             let _c = util::Com::init();
+            // Start's Recently added (apps), then the search page's recent files
+            let fresh = rtbcore::apps::recently_installed(&apps, RECENT_N);
+            if let Ok(mut g) = NEW_APPS.lock() {
+                *g = Some(fresh);
+            }
             let v = recent_files(RECENT_N);
             if let Ok(mut s) = slot.lock() {
                 *s = Some(v);
@@ -1698,7 +1723,7 @@ impl App {
         // the selection plate glides 90 ms to a new item
         self.m.plate = match p.glide {
             Some((from, to, t0)) => {
-                let k = (t0.elapsed().as_secs_f32() / 0.09).min(1.0);
+                let k = (t0.elapsed().as_secs_f32() / (0.09 * ANIM)).min(1.0);
                 let e = 1.0 - (1.0 - k).powi(3);
                 if k >= 1.0 {
                     p.glide = None;
@@ -1983,7 +2008,7 @@ impl App {
     fn hiding(&self, i: usize, k: usize) -> bool {
         let c = &self.m.cfg;
         let Some(b) = self.bars.get(i) else { return false };
-        (k == LEFT && c.left >= 2) || c.autohide[k] || (c.hide_on_max && b.maxed)
+        (k == LEFT && c.left >= 2) || (c.isl_pos[k].is_none() || c.full) && (c.autohide[k] || (c.hide_on_max && b.maxed))
     }
 
     /// The pointer reached island `k` (its handle, or the island on its way out): it slides in.
@@ -2203,12 +2228,8 @@ impl App {
                         }
                         launch_bg(id);
                         self.close_panel();
-                    } else if let Some(rc) = self.m.recent.get(self.m.sel.saturating_sub(pins.len())).cloned() {
-                        if second && !rc.target.is_empty() {
-                            reveal(&rc.target);
-                        } else {
-                            shell_open(&rc.lnk);
-                        }
+                    } else if let Some((id, _)) = self.m.new_apps.get(self.m.sel.saturating_sub(pins.len())).cloned() {
+                        launch_bg(&id);
                         self.close_panel();
                     }
                 }
@@ -2312,6 +2333,7 @@ impl App {
             CtxAct::PinBar(id) => {
                 if !self.m.cfg.pins.contains(&id) {
                     self.m.cfg.pins.push(id);
+                    self.m.cfg.pins_set = true;
                     self.m.cfg.save();
                 }
                 for i in 0..self.bars.len() {
@@ -2321,6 +2343,7 @@ impl App {
             }
             CtxAct::UnpinBar(id) => {
                 self.m.cfg.pins.retain(|p| *p != id);
+                self.m.cfg.pins_set = true;
                 self.m.cfg.save();
                 for i in 0..self.bars.len() {
                     self.paint_bar(i);
@@ -2506,7 +2529,11 @@ impl App {
                 let id = m.apps.get(ai)?.id.clone();
                 app_rows(&id, m.cfg.on_start(&id), None)
             }
-            Hit::StartRecent(j) | Hit::Recent(j) => file_rows(m.recent.get(j)?),
+            Hit::StartRecent(j) => {
+                let id = m.new_apps.get(j)?.0.clone();
+                app_rows(&id, m.cfg.on_start(&id), None)
+            }
+            Hit::Recent(j) => file_rows(m.recent.get(j)?),
             // a search result: what Windows offers for its kind
             Hit::Result(i) => {
                 let h = flat_hits(m).get(i).cloned()?;
@@ -2843,7 +2870,14 @@ impl App {
                     }
                 }
             }
-            Hit::StartRecent(i) | Hit::Recent(i) => {
+            Hit::StartRecent(i) => {
+                if let Some((id, _)) = self.m.new_apps.get(i).cloned() {
+                    launch_bg(&id);
+                }
+                self.close_panel();
+                return;
+            }
+            Hit::Recent(i) => {
                 if let Some(rc) = self.m.recent.get(i).cloned() {
                     shell_open(&rc.lnk);
                 }
@@ -3026,33 +3060,51 @@ impl App {
                             self.open_qpage(QPage::Project);
                             return;
                         }
-                        // Windscribe connects or disconnects in the background; its window stays closed (Sajjad
-                        // 2026-11-28). One switch at a time.
-                        "Windscribe" => {
-                            use std::sync::atomic::Ordering::SeqCst;
-                            if crate::model::WS_BUSY.swap(true, SeqCst) {
+                        // a VPN app (Windscribe, OpenVPN, WARP, NordVPN ...) connects or disconnects in the
+                        // background through its own command line; its window stays closed (Sajjad 2026-11-28/29).
+                        // One switch at a time. An app with no switch of its own opens instead
+                        vname if st.vpns.iter().any(|v| v.name == vname && v.id != "v2rayn") => {
+                            let Some(v) = st.vpns.iter().find(|v| v.name == vname).cloned() else { return };
+                            // a test copy never changes the PC
+                            let mode = if std::env::var_os("RTB_SELFTEST").is_some() { Mode::DryRun } else { Mode::Apply };
+                            if !v.can_switch {
+                                std::thread::spawn(move || {
+                                    let _c = util::Com::init();
+                                    let _ = settings::set_vpn(v.id, true, mode);
+                                });
+                                self.close_panel();
                                 return;
                             }
-                            crate::model::WS_FAILED.store(false, SeqCst);
-                            let on = !st.vpns.iter().any(|v| v.id == "windscribe" && v.connected);
-                            self.m.ws_target = on;
+                            {
+                                let Ok(mut b) = crate::model::VPN_BUSY.lock() else { return };
+                                if b.is_some() {
+                                    return;
+                                }
+                                *b = Some((v.name, !v.connected, std::time::Instant::now()));
+                            }
+                            if let Ok(mut f) = crate::model::VPN_FAILED.lock() {
+                                *f = None;
+                            }
+                            let on = !v.connected;
                             on_worker(self.status_slot.clone(), move || {
                                 // the busy mark ends however the switch ends (an error, a panic)
                                 struct Done;
                                 impl Drop for Done {
                                     fn drop(&mut self) {
-                                        crate::model::WS_BUSY.store(false, std::sync::atomic::Ordering::SeqCst);
+                                        if let Ok(mut b) = crate::model::VPN_BUSY.lock() {
+                                            *b = None;
+                                        }
                                     }
                                 }
                                 let _done = Done;
-                                // a test copy never changes the PC
-                                let mode = if std::env::var_os("RTB_SELFTEST").is_some() { Mode::DryRun } else { Mode::Apply };
-                                if let Err(e) = settings::set_vpn("windscribe", on, mode) {
-                                    taskbar::log(&format!("quick tile Windscribe: {e}"));
-                                    crate::model::WS_FAILED.store(true, SeqCst);
+                                if let Err(e) = settings::set_vpn(v.id, on, mode) {
+                                    taskbar::log(&format!("quick tile {}: {e}", v.name));
+                                    if let Ok(mut f) = crate::model::VPN_FAILED.lock() {
+                                        *f = Some((v.name, on));
+                                    }
                                 }
-                                crate::model::WS_BUSY.store(false, SeqCst);
                             });
+                            start_anim();
                             self.paint_panel();
                             return;
                         }
@@ -3183,7 +3235,6 @@ impl App {
             }
             Hit::SetBtn(b) => {
                 match b {
-                    0 => self.reset_island_pos(),
                     1 => self.ai_sign_in("deepseek"),
                     2 => self.ai_sign_in("mistral"),
                     _ => self.ai_sign_out(),
@@ -3496,6 +3547,7 @@ impl App {
                 if let Some(id) = item.as_ref().and_then(|d| d.app_id.clone()) {
                     if !self.m.cfg.pins.contains(&id) {
                         self.m.cfg.pins.push(id);
+                        self.m.cfg.pins_set = true;
                         self.m.cfg.save();
                     }
                 }
@@ -3503,8 +3555,24 @@ impl App {
             MenuAct::Unpin => {
                 if let Some(id) = item.as_ref().and_then(|d| d.app_id.clone()) {
                     self.m.cfg.pins.retain(|p| *p != id);
+                    self.m.cfg.pins_set = true;
                     self.m.cfg.save();
                 }
+            }
+            MenuAct::PinProgram => {
+                // Windows' picker on a worker (it blocks); the pick comes back as WM_PINPICK
+                std::thread::spawn(|| {
+                    let _c = util::Com::init();
+                    if let Some(p) = settings::pick_file("Programs", "*.exe;*.lnk;*.bat;*.cmd") {
+                        if let Ok(mut g) = PIN_PICK.lock() {
+                            *g = Some(p);
+                        }
+                        let h = HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _);
+                        unsafe {
+                            let _ = PostMessageW(Some(h), WM_PINPICK, WPARAM(0), LPARAM(0));
+                        }
+                    }
+                });
             }
             MenuAct::RunAdmin => {
                 if let Some(d) = &item {
@@ -3800,37 +3868,6 @@ impl App {
         self.paint_panel();
     }
 
-    /// Settings > Status: VPN row `i` hidden (`v` 0) or its tile on Quick Settings page `v` (at that page's end,
-    /// unless it is on that page already).
-    fn set_vpn_tile(&mut self, i: usize, v: u8) {
-        let Some(r) = crate::setpage::vpn_rows(&self.m).into_iter().nth(i) else { return };
-        self.m.cfg.quick_hidden.retain(|n| n != r.tile);
-        if v == 0 {
-            self.m.cfg.quick_hidden.push(r.tile.to_string());
-        } else {
-            let shown: Vec<&'static str> = quick_tiles(&self.m).iter().map(|t| t.name).collect();
-            if let Some(from) = shown.iter().position(|n| *n == r.tile) {
-                let page = (v - 1) as usize;
-                if from / QUICK_PER_PAGE != page {
-                    let to = ((page + 1) * QUICK_PER_PAGE - 1).min(shown.len() - 1);
-                    self.m.cfg.quick_order = quick_move(&self.m.cfg.quick_order, &shown, from, to);
-                }
-            }
-        }
-        self.m.cfg.save();
-        self.paint_panel();
-    }
-
-    /// Settings > Auto-hide > Reset: every dragged island back in its own place.
-    fn reset_island_pos(&mut self) {
-        self.m.cfg.island_pos = [None; 3];
-        self.m.cfg.save();
-        self.build_bars();
-        self.fold_check();
-        self.paint_all();
-        self.raise_panel();
-    }
-
     /// Settings > AI > Sign in with DeepSeek / Mistral.
     /// Merge note: the AI search work opens its in-app sign-in window here and fills `m.ai_account` when done.
     fn ai_sign_in(&mut self, provider: &str) {
@@ -3844,11 +3881,6 @@ impl App {
 
     /// The settings page: option `o` set to `v`.
     fn set_option(&mut self, o: u8, v: u8) {
-        // Status > Quick Settings: a VPN app's tile
-        if (50..60).contains(&o) {
-            self.set_vpn_tile((o - 50) as usize, v);
-            return;
-        }
         let c = &mut self.m.cfg;
         let mut rebuild = false;
         // leaving workspaces: every window they hid comes back first
@@ -3929,6 +3961,14 @@ impl App {
                 c.apps_left = v == 1;
                 rebuild = true;
             }
+            // island places: back to the usual ones
+            37 => {
+                if v == 1 {
+                    c.isl_pos = [None; 3];
+                    rebuild = true;
+                    refold = true;
+                }
+            }
             7 => {
                 let on = !rtbcore::aiwall::enabled();
                 if let Err(e) = rtbcore::aiwall::set_enabled(on) {
@@ -4004,7 +4044,7 @@ impl App {
         // each bar is drawn at most once per frame (it used to be drawn up to four times: once per reason)
         let mut dirty = vec![false; self.bars.len()];
         if let Some((_, t0)) = &self.m.kb_anim {
-            let running = t0.elapsed().as_secs_f32() < 0.2;
+            let running = t0.elapsed().as_secs_f32() < 0.2 * ANIM;
             if !running {
                 self.m.kb_anim = None;
             }
@@ -4772,8 +4812,11 @@ fn shell_bg(verb: &'static str, target: Vec<u16>) {
     std::thread::spawn(move || {
         let _c = util::Com::init();
         let v = util::wide(verb);
+        // a program by its path (a portable app pinned by its exe) starts in its own folder, like from Explorer
+        let t = String::from_utf16_lossy(&target[..target.iter().position(|&c| c == 0).unwrap_or(target.len())]);
+        let dir = if t.to_lowercase().ends_with(".exe") { std::path::Path::new(&t).parent().map(|d| util::wide(&d.to_string_lossy())) } else { None };
         unsafe {
-            windows::Win32::UI::Shell::ShellExecuteW(None, PCWSTR(v.as_ptr()), PCWSTR(target.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+            windows::Win32::UI::Shell::ShellExecuteW(None, PCWSTR(v.as_ptr()), PCWSTR(target.as_ptr()), PCWSTR::null(), dir.as_ref().map(|d| PCWSTR(d.as_ptr())).unwrap_or(PCWSTR::null()), SW_SHOWNORMAL);
         }
     });
 }
@@ -4847,11 +4890,30 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                     unsafe {
                         SetCapture(h);
                     }
+                    return;
+                }
+            }
+            // an island can be carried anywhere on the screen (Sajjad 2026-11-29); it starts after a few pixels,
+            // a plain click stays a click
+            if !a.m.cfg.full {
+                let (px, py) = (x + ox, y + oy);
+                if let Some(k) = [LEFT, APPS, STATUS].into_iter().find(|&k| !a.bars[i].lay.handle[k] && a.bars[i].lay.rest[k].has(px, py)) {
+                    let r = a.bars[i].lay.rest[k];
+                    a.drag_isl = Some((i, k, (px, py), (px - r.x, py - r.y), false));
+                    unsafe {
+                        SetCapture(h);
+                    }
                 }
             }
         })
         .is_some(),
         WM_CAPTURECHANGED => with_app(|a| {
+            if let Some((_, _, _, _, moved)) = a.drag_isl.take() {
+                if moved {
+                    a.m.cfg.save();
+                    a.paint_all();
+                }
+            }
             if let Some((_, _, _, moved)) = a.drag_pin.take() {
                 a.m.ddrag = None;
                 if moved {
@@ -4859,6 +4921,35 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                     a.paint_all();
                 }
             }
+        })
+        .is_some(),
+        WM_MOUSEMOVE if with_app(|a| a.drag_isl.is_some()).unwrap_or(false) => with_app(|a| {
+            let (x, y) = lparam_xy(lp);
+            let Some((i, k, p0, grab, moved)) = a.drag_isl else { return };
+            let Some((bi, ox, oy)) = a.bar_of(h) else { return };
+            if bi != i {
+                return;
+            }
+            let (px, py) = (x + ox, y + oy);
+            let s = a.bars[i].mon.scale();
+            if !moved && (px - p0.0).abs().max((py - p0.1).abs()) < 10.0 * s {
+                return;
+            }
+            if !moved {
+                a.close_panel();
+                a.bars[i].preview_wait = None;
+            }
+            a.drag_isl = Some((i, k, p0, grab, true));
+            let (w, hh) = (a.bars[i].size.0 as f32, a.bars[i].size.1 as f32);
+            let r = a.bars[i].lay.rest[k];
+            let (mut cx, cy) = (px - grab.0 + r.w / 2.0, py - grab.1 + r.h / 2.0);
+            // the middle of the screen holds it a little (easy to centre again)
+            if (cx - w / 2.0).abs() < 12.0 * s {
+                cx = w / 2.0;
+            }
+            // the islands' strip is the whole screen (see build_bars)
+            a.m.cfg.isl_pos[k] = Some(((cx / w).clamp(0.0, 1.0), (cy / hh).clamp(0.0, 1.0)));
+            a.paint_bar(i);
         })
         .is_some(),
         WM_MOUSEMOVE if with_app(|a| a.drag_pin.is_some()).unwrap_or(false) => {
@@ -5047,6 +5138,17 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                 a.close_panel();
             }
             if m == WM_LBUTTONUP {
+                if let Some((_, _, _, _, moved)) = a.drag_isl.take() {
+                    unsafe {
+                        let _ = ReleaseCapture();
+                    }
+                    if moved {
+                        // let go: it stays there from now on (saved), no click
+                        a.m.cfg.save();
+                        a.paint_all();
+                        return;
+                    }
+                }
                 if let Some((_, _, _, moved)) = a.drag_pin.take() {
                     let carried = a.m.ddrag.take();
                     unsafe {
@@ -5447,7 +5549,6 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                     st.wifi_radio = cur.wifi_radio;
                     st.bt_radio = cur.bt_radio;
                     st.brightness = cur.brightness;
-                    st.vpns = cur.vpns.clone();
                     st.media = cur.media.clone();
                     st.background = cur.background.clone();
                     st.light = false;
@@ -5520,6 +5621,14 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
         })
         .is_some(),
         WM_RECENT => with_app(|a| {
+            if let Some(v) = NEW_APPS.lock().ok().and_then(|mut g| g.take()) {
+                if v != a.m.new_apps {
+                    a.m.new_apps = v;
+                    if a.kind() == Some(PanelKind::Start) {
+                        a.paint_panel();
+                    }
+                }
+            }
             if let Some(v) = a.recent_slot.lock().ok().and_then(|mut s| s.take()) {
                 if v.iter().map(|r| &r.lnk).ne(a.m.recent.iter().map(|r| &r.lnk)) || v.iter().map(|r| &r.age).ne(a.m.recent.iter().map(|r| &r.age)) {
                     a.m.recent = v;
@@ -5576,6 +5685,18 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             } else {
                 a.open_panel(PanelKind::Start, bar);
             }
+        })
+        .is_some(),
+        WM_PINPICK => with_app(|a| {
+            let Some(p) = PIN_PICK.lock().ok().and_then(|mut g| g.take()) else { return };
+            // a program that is a listed app pins that app (its shortcut, its icon); anything else by its path
+            let id = dnd::pin_for(&p, &a.m.apps);
+            if !a.m.cfg.pins.contains(&id) {
+                a.m.cfg.pins.push(id);
+                a.m.cfg.pins_set = true;
+                a.m.cfg.save();
+            }
+            a.paint_all();
         })
         .is_some(),
         WM_CALDATA => with_app(|a| {
@@ -6101,7 +6222,7 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                     let n = a.folder_name(pin).map(|f| a.m.cfg.folder_apps(&f).len()).unwrap_or(0);
                     a.m.sel = home_nav(n, 0, a.m.sel, dir);
                 } else if start && !searching {
-                    a.m.sel = home_nav(start_pins(&a.m).len(), a.m.recent.len().min(RECENT_N), a.m.sel, dir);
+                    a.m.sel = home_nav(start_pins(&a.m).len(), a.m.new_apps.len().min(RECENT_N), a.m.sel, dir);
                 } else if searching && matches!(dir, Nav::Up | Nav::Down) {
                     let n = if !a.m.query.text.trim().is_empty() { flat_hits(&a.m).len().max(1) } else if kind == Some(PanelKind::Launcher) { 1 } else { a.m.recent.len().min(RECENT_N) };
                     a.m.sel = if dir == Nav::Down { (a.m.sel + 1).min(n.saturating_sub(1)) } else { a.m.sel.saturating_sub(1) };
@@ -6204,6 +6325,13 @@ pub fn run(target: Option<taskbar::Target>, quit_after: Option<u64>, win_key: bo
         }
         taskbar::log("another copy holds the lock but has no window (stuck while exiting): starting anyway");
     }
+    // the Windows taskbar: hidden (with its guard) on its own thread, before anything else is made, so at sign-in
+    // it is gone as early as possible (Sajjad 2026-11-29: it showed for a few seconds before ours)
+    let holder = target.clone().map(|t| {
+        std::thread::spawn(move || {
+            let _ = taskbar::hold(taskbar::HoldOpts { target: t, guard: true, poll_ms: 1500 });
+        })
+    });
     unsafe {
         let inst = GetModuleHandleW(None).map_err(|e| e.message())?;
         for (name, proc_) in [(BAR_CLASS, bar_proc as unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT), (PANEL_CLASS, panel_proc), (MAIN_CLASS, bar_proc), (MAG_CLASS, mag_proc), (SHADE_CLASS, mag_proc)] {
@@ -6254,7 +6382,7 @@ pub fn run(target: Option<taskbar::Target>, quit_after: Option<u64>, win_key: bo
         let slot = q_slot.clone();
         std::thread::spawn(move || q_worker(q_rx, slot));
     }
-    let app = App { dev, meas, m, bars: vec![], panel: None, acts: acts.clone(), status_slot: status_slot.clone(), apps_slot: apps_slot.clone(), recent_slot, files_tx, files_slot, ai_slot: Arc::new(Mutex::new(None)), device_lost: false, apps_at: Some(std::time::Instant::now()), setting_due: false, high_surrogate: None, icon_slot: Arc::new(Mutex::new(vec![])), selftest_i: 0, menu_at: R::default(), lang_target: 0, q_tx, q_slot, q_age: 0, closing: None, drag_pin: None, tip_wait: None, look_dirty: false, cal_fail: None, test_win: 0, meter: meter::Meter::new(), last_minute: String::new(), no_layout_fix: false, tray_on: target.is_some() };
+    let app = App { dev, meas, m, bars: vec![], panel: None, acts: acts.clone(), status_slot: status_slot.clone(), apps_slot: apps_slot.clone(), recent_slot, files_tx, files_slot, ai_slot: Arc::new(Mutex::new(None)), device_lost: false, apps_at: Some(std::time::Instant::now()), setting_due: false, high_surrogate: None, icon_slot: Arc::new(Mutex::new(vec![])), selftest_i: 0, menu_at: R::default(), lang_target: 0, q_tx, q_slot, q_age: 0, closing: None, drag_pin: None, drag_isl: None, tip_wait: None, look_dirty: false, cal_fail: None, test_win: 0, meter: meter::Meter::new(), last_minute: String::new(), no_layout_fix: false, tray_on: target.is_some() };
     APP.with(|a| *a.borrow_mut() = Some(app));
     with_app(|a| {
         a.build_bars();
@@ -6278,12 +6406,6 @@ pub fn run(target: Option<taskbar::Target>, quit_after: Option<u64>, win_key: bo
         }
     };
 
-    // the Windows taskbar: hidden (with its guard) on its own thread
-    let holder = target.clone().map(|t| {
-        std::thread::spawn(move || {
-            let _ = taskbar::hold(taskbar::HoldOpts { target: t, guard: true, poll_ms: 1500 });
-        })
-    });
     // tray icons of other apps: only while we replace Explorer's taskbar
     if let Some(t) = &target {
         let real = t.is_real();

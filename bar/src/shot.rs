@@ -99,6 +99,11 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
     }
     m.clock = datetime::now();
     m.recent = recent_files(crate::pages::RECENT_N);
+    m.new_apps = rtbcore::apps::recently_installed(&m.apps, crate::pages::RECENT_N);
+    // a PC with nothing new: the newest of the pins stand in, so the shot shows the rows
+    if m.new_apps.is_empty() {
+        m.new_apps = m.apps.iter().take(3).enumerate().map(|(i, a)| (a.id.clone(), [3600u64, 2 * 86400, 9 * 86400][i])).collect();
+    }
     m.searches = load_searches();
     if let Some((name, v)) = &o.activity {
         let now = std::time::Instant::now();
@@ -122,6 +127,11 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
             "strength" => m.cfg.strength = n as u8,
             "left" => m.cfg.left = n as u8,
             "top" => m.cfg.status_top = n > 0.0,
+            // an island dragged to a place: "isl0" / "isl1" / "isl2" = "x:y" (its centre, parts of the screen)
+            "isl0" | "isl1" | "isl2" => {
+                let k = (k.as_bytes()[3] - b'0') as usize;
+                m.cfg.isl_pos[k] = v.split_once(':').and_then(|(x, y)| Some((x.parse().ok()?, y.parse().ok()?)));
+            }
             // islands hidden at their edge: fold (old name) / svis = status, lvis = left, avis = apps; max = a
             // maximized app (all away); foldk = how far out every hidden one is (0 away .. 1 out)
             "fold" | "svis" => m.cfg.autohide[STATUS] = n > 0.0,
@@ -143,8 +153,21 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
             // dragged away (the Reset row); islands kept over a maximized app
             "sec" => m.set_sec = n as u8,
             "account" => m.ai_account = (n > 0.0).then(|| ("deepseek".to_string(), "حساب آزمایشی".to_string())),
-            "moved" => m.cfg.island_pos[APPS] = (n > 0.0).then_some((0.5, 0.2)),
+            "moved" => m.cfg.isl_pos[APPS] = (n > 0.0).then_some((0.5, 0.2)),
             "keep" => m.cfg.hide_on_max = n <= 0.0,
+            // VPN tiles as if these apps were here (nothing is read or switched): Windscribe on, OpenVPN
+            // connecting, WireGuard (opens its app), NordVPN off; "vpn=2" puts the VPN tiles on the first page
+            "vpn" => {
+                let mk = |id: &'static str, name: &'static str, on: bool, can: bool, detail: &str| rtbcore::settings::Vpn { id, name, installed_running: true, connected: on, detail: detail.into(), can_switch: can, app: String::new() };
+                m.status.vpns.retain(|v| v.id == "v2rayn");
+                m.status.vpns.extend([mk("windscribe", "Windscribe", true, true, ""), mk("openvpn", "OpenVPN", false, true, ""), mk("wireguard", "WireGuard", false, false, ""), mk("nordvpn", "NordVPN", false, true, "")]);
+                if let Ok(mut b) = crate::model::VPN_BUSY.lock() {
+                    *b = Some(("OpenVPN", true, std::time::Instant::now() - std::time::Duration::from_millis(700)));
+                }
+                if n >= 2.0 {
+                    m.cfg.quick_order = ["Wi-Fi", "Windscribe", "OpenVPN", "WireGuard", "NordVPN", "Proxy"].map(String::from).to_vec();
+                }
+            }
             _ => {}
         }
     }
