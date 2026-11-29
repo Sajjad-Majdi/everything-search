@@ -3,9 +3,16 @@
 //! Rules (Sajjad):
 //! - Maximized windows run under our floating bar: when the Windows taskbar is hidden, every monitor's work area is
 //!   the whole monitor (SPI_SETWORKAREA). No app bar space is reserved. A restore puts the saved work areas back.
-//! - The taskbar's auto-hide setting is never touched (it is saved by Windows; a crash would leave it changed).
+//! - While hidden, the taskbar auto-hides (Explorer frees its strip only then); the state before is saved and put
+//!   back by every restore.
+//! - No flash at sign-in (Sajjad 2026-11-29: Windows' taskbar showed for a few seconds before ours): when the
+//!   session ends (sign-out, restart, shutdown) the taskbar is NOT restored. It stays auto-hidden, so at the next
+//!   sign-in Explorer starts it hidden, and the bar takes it over without it ever being painted. The state file keeps
+//!   `hidden` + the true originals (`kept`), so the next hide, the guard, the off switch and `rtb restore-taskbar`
+//!   still put the original state back. Should the bar never start again, the taskbar only stays auto-hidden (it
+//!   still slides up at the screen edge) until `rtb restore-taskbar`.
 //! - If the bar crashes, is killed or quits, the Windows taskbar MUST come back. Layers:
-//!   1. clean quit / WM_ENDSESSION / Ctrl+C / panic hook restore in process;
+//!   1. clean quit / Ctrl+C / panic hook restore in process (a session end keeps it hidden, see above);
 //!   2. `rtb-guard.exe`, a separate tiny process that waits on the bar process and restores when it ends in any way
 //!      (spawned through a short-lived middle process, so killing the bar's process tree does not kill it);
 //!      the bar starts a new guard when the guard dies;
@@ -24,6 +31,7 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::*;
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::PCWSTR;
 
@@ -96,6 +104,8 @@ pub struct State {
     pub simulated: Vec<RECT>,
     /// the taskbar's auto-hide state (ABM_GETSTATE) before the first hide; put back on restore
     pub orig_abstate: Option<u32>,
+    /// the session ended with the taskbar hidden: it was left auto-hidden for the next sign-in (no flash)
+    pub kept: bool,
 }
 
 impl State {
@@ -114,6 +124,7 @@ impl State {
             saved,
             simulated: rects("simulated"),
             orig_abstate: v["orig_abstate"].as_u64().map(|x| x as u32),
+            kept: v["kept"].as_bool().unwrap_or(false),
         }
     }
     pub fn json(&self) -> Value {
@@ -121,7 +132,7 @@ impl State {
             "hidden": self.hidden, "owner_pid": self.owner_pid, "guard_pid": self.guard_pid,
             "saved": self.saved.iter().map(|(m, w)| json!({"monitor": rect_json(m), "work": rect_json(w)})).collect::<Vec<_>>(),
             "simulated": self.simulated.iter().map(rect_json).collect::<Vec<_>>(),
-            "orig_abstate": self.orig_abstate,
+            "orig_abstate": self.orig_abstate, "kept": self.kept,
         })
     }
     pub fn save(&self, t: &Target) -> Res<()> {
@@ -340,6 +351,10 @@ pub fn hide(t: &Target, owner_pid: u32) -> Res<Value> {
         }
         st.simulated.clear();
     }
+    if st.kept {
+        log("hide: the taskbar was kept auto-hidden since the last session (no flash at sign-in)");
+    }
+    st.kept = false;
     st.hidden = true;
     st.owner_pid = owner_pid;
     st.save(t)?; // write-ahead: the guard can always undo what follows
@@ -389,6 +404,7 @@ pub fn restore(t: &Target, dry: bool) -> Res<Value> {
         }
     }
     st.hidden = false;
+    st.kept = false;
     if abstate_back {
         st.orig_abstate = None;
     }
@@ -399,6 +415,44 @@ pub fn restore(t: &Target, dry: bool) -> Res<Value> {
     r["workspace_windows_shown"] = json!(shown_hidden);
     r["errors"] = json!(errs);
     Ok(r)
+}
+
+/// The session ends (sign-out, restart, shutdown) with the taskbar hidden: leave it hidden and auto-hiding, so the
+/// next sign-in never shows it (see the rules at the top). Windows hidden by workspaces still come back. Returns
+/// whether it was kept.
+pub fn keep_for_next_session(t: &Target) -> bool {
+    let _g = STATE_LOCK.lock();
+    let mut st = State::load(t);
+    let _ = show_hidden_windows();
+    if !st.hidden {
+        return false;
+    }
+    st.kept = true;
+    st.save(t).is_ok()
+}
+
+/// Is the session ending right now (sign-out, restart, shutdown)?
+pub fn session_ending() -> bool {
+    unsafe { GetSystemMetrics(SM_SHUTTINGDOWN) != 0 }
+}
+
+/// Undo a hide whose bar is not running (the off switch in the Settings-only window, after a session that kept the
+/// taskbar hidden but whose next bar never started). A running bar's hide is left alone. Returns whether it restored.
+pub fn restore_if_orphaned(t: &Target) -> bool {
+    let st = State::load(t);
+    if !st.hidden || (st.owner_pid != 0 && process_alive(st.owner_pid) && (st.owner_pid == std::process::id() || is_bar_process(st.owner_pid))) {
+        return false;
+    }
+    match restore(t, false) {
+        Ok(_) => {
+            log("restored a taskbar left hidden by an earlier session (no bar running)");
+            true
+        }
+        Err(e) => {
+            log(&format!("restore of an orphaned hide failed: {e}"));
+            false
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -522,7 +576,11 @@ pub fn guard_main(t: &Target, owner_pid: u32) {
     if shown > 0 {
         log(&format!("owner {owner_pid} ended: showed {shown} windows hidden by workspaces"));
     }
-    if st.hidden && (st.owner_pid == owner_pid || !process_alive(st.owner_pid)) {
+    if st.hidden && (st.kept || session_ending()) {
+        // the session ends: the taskbar stays hidden for the next sign-in (no flash); the next bar takes it over
+        let _ = keep_for_next_session(t);
+        log(&format!("owner {owner_pid} ended with the session: taskbar kept hidden for the next sign-in"));
+    } else if st.hidden && (st.owner_pid == owner_pid || !process_alive(st.owner_pid)) {
         match restore(t, false) {
             Ok(r) => log(&format!("owner {owner_pid} ended: restored {r}")),
             Err(e) => log(&format!("owner {owner_pid} ended: restore FAILED {e}")),
@@ -543,6 +601,8 @@ const T_WORKAREA: usize = 3;
 static OWNER_TARGET: Mutex<Option<Target>> = Mutex::new(None);
 static MSG_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 static QUITTING: AtomicBool = AtomicBool::new(false);
+/// the session ended: the taskbar was left hidden on purpose, a later WM_CLOSE must not show it
+static SESSION_KEPT: AtomicBool = AtomicBool::new(false);
 static GUARD_ON: AtomicBool = AtomicBool::new(true);
 static OWNER_HWND: AtomicIsize = AtomicIsize::new(0);
 static REHIDES: AtomicU32 = AtomicU32::new(0);
@@ -666,13 +726,20 @@ unsafe extern "system" fn owner_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             WM_ENDSESSION => {
                 if wp.0 != 0 {
                     QUITTING.store(true, Ordering::SeqCst);
-                    restore_now("session end");
+                    // no restore: the taskbar stays hidden for the next sign-in (no flash of Windows' own)
+                    SESSION_KEPT.store(true, Ordering::SeqCst);
+                    if let Some(t) = owner_target() {
+                        let kept = keep_for_next_session(&t);
+                        log(&format!("owner: session end, taskbar kept hidden for the next sign-in: {kept}"));
+                    }
                 }
                 LRESULT(0)
             }
             WM_CLOSE => {
                 QUITTING.store(true, Ordering::SeqCst);
-                restore_now("quit");
+                if !SESSION_KEPT.load(Ordering::SeqCst) {
+                    restore_now("quit");
+                }
                 let _ = DestroyWindow(h);
                 LRESULT(0)
             }
@@ -685,9 +752,17 @@ unsafe extern "system" fn owner_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
     }
 }
 
-unsafe extern "system" fn ctrl_handler(_ev: u32) -> windows::core::BOOL {
+unsafe extern "system" fn ctrl_handler(ev: u32) -> windows::core::BOOL {
     QUITTING.store(true, Ordering::SeqCst);
-    restore_now("console close");
+    // CTRL_LOGOFF_EVENT (5) / CTRL_SHUTDOWN_EVENT (6): the session ends, the taskbar stays hidden for the next one
+    if ev == 5 || ev == 6 {
+        SESSION_KEPT.store(true, Ordering::SeqCst);
+        if let Some(t) = owner_target() {
+            keep_for_next_session(&t);
+        }
+    } else {
+        restore_now("console close");
+    }
     let hw = HWND(OWNER_HWND.load(Ordering::SeqCst) as *mut _);
     unsafe {
         let _ = PostMessageW(Some(hw), WM_CLOSE, WPARAM(0), LPARAM(0));
@@ -736,14 +811,42 @@ pub fn hold(o: HoldOpts) -> Res<()> {
             return Err(e);
         }
         SetTimer(Some(h), T_POLL, o.poll_ms.max(100), None);
+        // a taskbar shown again (Explorer finishing its start at sign-in, a display change) goes at once, not at
+        // the next poll: it must never be seen
+        let ev_hook = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, None, Some(on_show), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
         log(&format!("owner: holding {}", o.target.id()));
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        if !ev_hook.is_invalid() {
+            let _ = UnhookWinEvent(ev_hook);
+        }
     }
     Ok(())
+}
+
+/// A window was shown: one of the hidden taskbar's goes again at once (see `hold`).
+unsafe extern "system" fn on_show(_hook: HWINEVENTHOOK, _ev: u32, h: HWND, obj: i32, child: i32, _thread: u32, _time: u32) {
+    if obj != OBJID_WINDOW.0 || child != 0 || h.is_invalid() || QUITTING.load(Ordering::SeqCst) {
+        return;
+    }
+    let Some(t) = owner_target() else { return };
+    let cls = class_name(h);
+    if !t.classes().iter().any(|c| *c == cls) {
+        return;
+    }
+    // only Explorer's top-level taskbars (never our own tray host, which has the same class)
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
+    if pid == std::process::id() || is_bar_process(pid) || unsafe { !GetParent(h).map(|p| p.is_invalid()).unwrap_or(true) } {
+        return;
+    }
+    REHIDES.fetch_add(1, Ordering::SeqCst);
+    unsafe {
+        let _ = ShowWindowAsync(h, SW_HIDE);
+    }
 }
 
 /// Ask a `hold` running on another thread of this process to restore and return.

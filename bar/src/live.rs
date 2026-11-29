@@ -225,8 +225,8 @@ fn ease_val(a: &(f32, f32, std::time::Instant), dur: f32) -> (f32, bool) {
     let e = 1.0 - (1.0 - k).powi(3);
     (a.0 + (a.1 - a.0) * e, k < 1.0)
 }
-const MAG_S: f32 = 0.16;
-const FOLD_S: f32 = 0.22;
+const MAG_S: f32 = 0.16 * ANIM;
+const FOLD_S: f32 = 0.22 * ANIM;
 
 /// Run the 60 fps animation timer (stops itself when nothing moves).
 /// Motion is wanted (the frame clock runs while this is on), and a frame message waits in the queue.
@@ -332,6 +332,16 @@ fn switch_bar(on: bool) {
     } else {
         let r = rtbcore::onoff::set_autostart(&name, None);
         taskbar::log(&format!("switch off: autostart {name} removed {r:?}"));
+        // a taskbar an earlier session left hidden (for a sign-in without a flash) while no bar runs now comes back
+        // here; a running bar of this process restores its own on quit
+        let target = if args.iter().any(|a| a == "--real-taskbar") {
+            Some(taskbar::Target::Real)
+        } else {
+            args.iter().position(|a| a == "--fake-taskbar").and_then(|i| args.get(i + 1)).and_then(|c| taskbar::Target::fake(c).ok())
+        };
+        if let Some(t) = target {
+            taskbar::restore_if_orphaned(&t);
+        }
     }
     unsafe { PostQuitMessage(0) };
 }
@@ -436,8 +446,8 @@ struct Panel {
 
 /// How long a page takes to come out of its button, and to go back into it (Sajjad 2026-11-28: everything that comes
 /// out of an island comes out of it with a motion, and goes back the same way).
-const OPEN_S: f32 = 0.24;
-const CLOSE_S: f32 = 0.17;
+const OPEN_S: f32 = 0.24 * ANIM;
+const CLOSE_S: f32 = 0.17 * ANIM;
 /// how big a page starts when it comes out of its button
 const FLY_FROM: f32 = 0.42;
 
@@ -816,7 +826,7 @@ impl App {
         // motion: the hover plate glides between tiles in 120 ms
         self.m.hover_glide = match b.glide {
             Some((from, to, t0)) => {
-                let k = (t0.elapsed().as_secs_f32() / 0.12).min(1.0);
+                let k = (t0.elapsed().as_secs_f32() / (0.12 * ANIM)).min(1.0);
                 let e = 1.0 - (1.0 - k).powi(3);
                 if k >= 1.0 {
                     b.glide = None;
@@ -1698,7 +1708,7 @@ impl App {
         // the selection plate glides 90 ms to a new item
         self.m.plate = match p.glide {
             Some((from, to, t0)) => {
-                let k = (t0.elapsed().as_secs_f32() / 0.09).min(1.0);
+                let k = (t0.elapsed().as_secs_f32() / (0.09 * ANIM)).min(1.0);
                 let e = 1.0 - (1.0 - k).powi(3);
                 if k >= 1.0 {
                     p.glide = None;
@@ -3929,7 +3939,7 @@ impl App {
         // each bar is drawn at most once per frame (it used to be drawn up to four times: once per reason)
         let mut dirty = vec![false; self.bars.len()];
         if let Some((_, t0)) = &self.m.kb_anim {
-            let running = t0.elapsed().as_secs_f32() < 0.2;
+            let running = t0.elapsed().as_secs_f32() < 0.2 * ANIM;
             if !running {
                 self.m.kb_anim = None;
             }
@@ -6123,6 +6133,13 @@ pub fn run(target: Option<taskbar::Target>, quit_after: Option<u64>, win_key: bo
         }
         taskbar::log("another copy holds the lock but has no window (stuck while exiting): starting anyway");
     }
+    // the Windows taskbar: hidden (with its guard) on its own thread, before anything else is made, so at sign-in
+    // it is gone as early as possible (Sajjad 2026-11-29: it showed for a few seconds before ours)
+    let holder = target.clone().map(|t| {
+        std::thread::spawn(move || {
+            let _ = taskbar::hold(taskbar::HoldOpts { target: t, guard: true, poll_ms: 1500 });
+        })
+    });
     unsafe {
         let inst = GetModuleHandleW(None).map_err(|e| e.message())?;
         for (name, proc_) in [(BAR_CLASS, bar_proc as unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT), (PANEL_CLASS, panel_proc), (MAIN_CLASS, bar_proc), (MAG_CLASS, mag_proc), (SHADE_CLASS, mag_proc)] {
@@ -6197,12 +6214,6 @@ pub fn run(target: Option<taskbar::Target>, quit_after: Option<u64>, win_key: bo
         }
     };
 
-    // the Windows taskbar: hidden (with its guard) on its own thread
-    let holder = target.clone().map(|t| {
-        std::thread::spawn(move || {
-            let _ = taskbar::hold(taskbar::HoldOpts { target: t, guard: true, poll_ms: 1500 });
-        })
-    });
     // tray icons of other apps: only while we replace Explorer's taskbar
     if let Some(t) = &target {
         let real = t.is_real();
