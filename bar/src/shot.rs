@@ -152,7 +152,13 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
             // the Settings window: the open section; a signed-in AI search account (a Persian test name); an island
             // dragged away (the Reset row); islands kept over a maximized app
             "sec" => m.set_sec = n as u8,
-            "account" => m.ai_account = (n > 0.0).then(|| ("deepseek".to_string(), "حساب آزمایشی".to_string())),
+            // account=1: DeepSeek signed in (a Persian test name); account=2: both sites signed in
+            "account" => {
+                m.ai_accounts = if n > 0.0 { vec![("deepseek".to_string(), "حساب آزمایشی".to_string())] } else { vec![] };
+                if n >= 2.0 {
+                    m.ai_accounts.push(("mistral".to_string(), "Signed in".to_string()));
+                }
+            }
             "moved" => m.cfg.isl_pos[APPS] = (n > 0.0).then_some((0.5, 0.2)),
             "keep" => m.cfg.hide_on_max = n <= 0.0,
             // VPN tiles as if these apps were here (nothing is read or switched): Windscribe on, OpenVPN

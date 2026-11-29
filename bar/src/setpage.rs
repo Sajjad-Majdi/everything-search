@@ -70,6 +70,35 @@ pub fn provider_name(id: &str) -> &'static str {
     }
 }
 
+/// The AI search sign-ins kept on this PC, as `rtb ai-status` shows them: (provider id, what its row says). The sites
+/// give no account name to the app, so the row says it is signed in (and when a site cannot answer searches yet).
+pub fn ai_accounts() -> Vec<(String, String)> {
+    let st = rtbcore::aiweb::status();
+    ["deepseek", "mistral"]
+        .into_iter()
+        .filter(|p| st[*p]["signed_in"].as_bool() == Some(true))
+        .map(|p| (p.to_string(), if st[p]["ready"].as_bool() == Some(true) { "Signed in" } else { "Signed in \u{00b7} not used by search yet" }.to_string()))
+        .collect()
+}
+
+/// The Account rows of Settings > AI: each signed-in site with its Sign out, then one row with the sign-in buttons of
+/// the sites not signed in (SetBtn 1 / 2 sign in to DeepSeek / Mistral, 3 / 4 sign out of them).
+fn account_rows(m: &Model) -> Vec<Row> {
+    let sites = [("deepseek", "Sign in with DeepSeek"), ("mistral", "Sign in with Mistral")];
+    let mut rows = vec![];
+    let mut out = vec![];
+    for (i, (id, sign_in)) in sites.into_iter().enumerate() {
+        match m.ai_accounts.iter().find(|a| a.0 == id) {
+            Some((_, detail)) => rows.push(Row::Buttons(0xE77B, provider_name(id).into(), detail.clone(), vec![("Sign out", Hit::SetBtn(3 + i as u8), false)])),
+            None => out.push((sign_in, Hit::SetBtn(1 + i as u8), true)),
+        }
+    }
+    if !out.is_empty() {
+        rows.push(Row::Buttons(0xE77B, "Account".into(), String::new(), out));
+    }
+    rows
+}
+
 /// The page of section `sec`.
 fn page(m: &Model, sec: u8) -> Vec<Group> {
     let c = &m.cfg;
@@ -134,16 +163,12 @@ fn page(m: &Model, sec: u8) -> Vec<Group> {
             ],
         }],
         _ => {
-            let account = match &m.ai_account {
-                None => Row::Buttons(0xE77B, "Account".into(), String::new(), vec![("Sign in with DeepSeek", Hit::SetBtn(1), true), ("Sign in with Mistral", Hit::SetBtn(2), true)]),
-                Some((p, name)) => Row::Buttons(0xE77B, provider_name(p).into(), name.clone(), vec![("Sign out", Hit::SetBtn(3), false)]),
-            };
             let mut wall = vec![Row::Switch(0xEB9F, "Make wallpapers with AI", m.ai_on, Hit::SetOpt(7, 0), "7")];
             if m.ai_on {
                 wall.push(Row::Seg(0xE945, "Picture maker".into(), two((0xE734, "Free"), (0xE8D7, "Own key"), 9), m.ai_gemini as usize, "maker".into()));
             }
             vec![
-                Group { name: Some("Search"), rows: vec![account] },
+                Group { name: Some("Search"), rows: account_rows(m) },
                 Group { name: Some("Wallpapers"), rows: wall },
                 Group { name: Some("Own key"), rows: vec![Row::Field(0, 0xE8D7, "Gemini key", "Paste your key"), Row::Field(1, g::GLOBE, "Relay", "Optional")] },
             ]
@@ -304,11 +329,21 @@ fn label(cv: &Canvas, t: &Theme, rr: R, glyph: u32, text: &str, detail: &str, ri
     cv.fill_round(chip, 8.0 * s, t.accent.a(if t.dark { 0.18 } else { 0.12 }));
     cv.glyph(glyph, chip, 13.0 * s, t.accent);
     let lx = chip.r() + 12.0 * s;
-    cv.text(text, R::new(lx, rr.y, right - lx, rr.h), 13.5 * s, 500, Align::Left, t.text);
+    row_text(cv, text, R::new(lx, rr.y, right - lx, rr.h), 13.5 * s, 500, t.text);
     let end = lx + cv.measure(text, 13.5 * s, 500);
     if !detail.is_empty() && right - end > 40.0 * s {
         // a Persian name starts right after the label too (it runs right to left inside its own box)
-        cv.text(detail, R::new(end + 10.0 * s, rr.y, right - end - 10.0 * s, rr.h), 12.5 * s, 400, Align::Left, t.text2);
+        row_text(cv, detail, R::new(end + 10.0 * s, rr.y, right - end - 10.0 * s, rr.h), 12.5 * s, 400, t.text2);
+    }
+}
+
+/// A row's text at the row's left: Persian reads right to left in Vazirmatn, still starting beside the icon (the row
+/// is never mirrored).
+fn row_text(cv: &Canvas, text: &str, r: R, size: f32, weight: u32, c: C) {
+    if is_rtl_text(text) {
+        cv.text_font(text, r, Font::Fa, size, weight, Align::Left, c, true);
+    } else {
+        cv.text(text, r, size, weight, Align::Left, c);
     }
 }
 
@@ -359,7 +394,7 @@ fn button(cv: &Canvas, t: &Theme, m: &mut Model, right: f32, cy: f32, text: &str
     let fs = 12.5 * s;
     let bw = (cv.measure(text, fs, 600) + 28.0 * s).round();
     let r = R::new((right - bw).round(), (cy - 16.0 * s).round(), bw, (32.0 * s).round());
-    let hk = m.fx.get(&format!("setb:{text}"), if hover == Some(hit) { 1.0 } else { 0.0 }, 0.1);
+    let hk = m.fx.get(&format!("setb:{hit:?}"), if hover == Some(hit) { 1.0 } else { 0.0 }, 0.1);
     let pk = if m.pressed == Some(hit) { 1.0 } else { 0.0 };
     if accent {
         let a = if t.dark { 0.18 } else { 0.12 } + 0.08 * hk + 0.08 * pk;
@@ -513,9 +548,22 @@ mod tests {
         m.cfg.full = false;
         // no VPN rows: the Status page is the live meter only
         assert_eq!(page(&m, 3).len(), 1);
-        // signed in: the account and Sign out instead of the two sign-in buttons
-        assert!(matches!(&page(&m, SEC_AI)[0].rows[0], Row::Buttons(_, _, _, b) if b.len() == 2));
-        m.ai_account = Some(("mistral".into(), "x".into()));
-        assert!(matches!(&page(&m, SEC_AI)[0].rows[0], Row::Buttons(_, l, _, b) if b.len() == 1 && l == "Mistral"));
+        // signed out: one Account row with both sign-in buttons
+        let rows = &page(&m, SEC_AI)[0].rows;
+        assert!(rows.len() == 1 && matches!(&rows[0], Row::Buttons(_, l, _, b) if b.len() == 2 && l == "Account" && b[0].1 == Hit::SetBtn(1) && b[1].1 == Hit::SetBtn(2)));
+        // Mistral signed in: its row with its own Sign out, DeepSeek's sign-in still offered
+        m.ai_accounts = vec![("mistral".into(), "x".into())];
+        let rows = &page(&m, SEC_AI)[0].rows;
+        assert!(matches!(&rows[0], Row::Buttons(_, l, d, b) if l == "Mistral" && d == "x" && b.len() == 1 && b[0].1 == Hit::SetBtn(4)));
+        assert!(matches!(&rows[1], Row::Buttons(_, _, _, b) if b.len() == 1 && b[0].1 == Hit::SetBtn(1)));
+        // both signed in: two rows, each with its own Sign out, no sign-in buttons
+        m.ai_accounts.insert(0, ("deepseek".into(), "y".into()));
+        let rows = &page(&m, SEC_AI)[0].rows;
+        assert_eq!(rows.len(), 2);
+        assert!(matches!(&rows[0], Row::Buttons(_, l, _, b) if l == "DeepSeek" && b[0].1 == Hit::SetBtn(3)));
+        assert!(matches!(&rows[1], Row::Buttons(_, l, _, b) if l == "Mistral" && b[0].1 == Hit::SetBtn(4)));
+        // one Gemini key only (wallpapers and the search fallback share it)
+        let keys = page(&m, SEC_AI).iter().flat_map(|gr| gr.rows.iter()).filter(|r| matches!(r, Row::Field(0, ..))).count();
+        assert_eq!(keys, 1);
     }
 }

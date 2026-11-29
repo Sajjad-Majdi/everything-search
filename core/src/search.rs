@@ -172,28 +172,89 @@ pub fn search_windows(q: &str, wins: &[WinInfo], max: usize) -> Vec<Hit> {
 }
 
 pub fn search_settings(q: &str, max: usize) -> Vec<Hit> {
+    // power actions only (Quick Settings switches are not offered in search, Sajjad 2026-11-29); every Windows
+    // settings page, classic tool and in-place switch comes from `setcat`
     let mut v: Vec<Hit> = CATALOG
         .iter()
+        .filter(|s| s.kind == crate::settings::Kind::Action)
         .filter_map(|s: &Setting| {
             let mut names: Vec<&str> = vec![s.en, s.fa];
             names.extend_from_slice(s.words);
-            // "vol 30", "dark on": the first word decides
-            let first = q.split_whitespace().next().unwrap_or(q);
-            let (sc, m, i) = best_of(q, &names).or_else(|| best_of(first, &names))?;
-            // power actions only for a real word start of 3+ letters ("sl" or "lo" must never offer Sleep or
-            // Lock as the best match)
-            if s.kind == crate::settings::Kind::Action && (q.trim().chars().count() < 3 || sc < 800) {
+            let (sc, m, i) = best_of(q, &names)?;
+            // only a real word start of 3+ letters ("sl" or "lo" must never offer Sleep or Lock as the best match)
+            if q.trim().chars().count() < 3 || sc < 800 {
                 return None;
             }
             let persian = crate::layout::is_persian(q);
             let (title, matched) = if i == 1 || (persian && i > 1) { (s.fa.to_string(), if i == 1 { m } else { vec![] }) } else { (s.en.to_string(), if i == 0 { m } else { vec![] }) };
-            let kind = if s.kind == crate::settings::Kind::Action { "action" } else { "setting" };
-            Some(Hit { kind, title, detail: if s.uri.is_empty() { String::new() } else { s.uri.to_string() }, target: s.id.to_string(), score: sc - 10, matched })
+            Some(Hit { kind: "action", title, detail: String::new(), target: s.id.to_string(), score: sc - 10, matched })
         })
         .collect();
+    v.extend(crate::setcat::search(q, max));
     v.sort_by(|a, b| b.score.cmp(&a.score));
     v.truncate(max);
     v
+}
+
+/// The typed filters (Sajjad 2026-11-29: only these three, at the start or the end of the query): the scope each
+/// one picks on the search page (1 apps, 2 files and folders, 3 settings).
+pub const FILTERS: [(&str, usize); 3] = [(":app", 1), (":file", 2), (":set", 3)];
+
+/// The query without its filter, and the scope the filter picks (None: no filter typed).
+pub fn split_filter(q: &str) -> (Option<usize>, String) {
+    let words: Vec<&str> = q.split_whitespace().collect();
+    let is = |w: &str| FILTERS.iter().find(|f| f.0.eq_ignore_ascii_case(w)).map(|f| f.1);
+    if let Some(sc) = words.first().and_then(|w| is(w)) {
+        return (Some(sc), words[1..].join(" "));
+    }
+    if words.len() > 1 {
+        if let Some(sc) = words.last().and_then(|w| is(w)) {
+            return (Some(sc), words[..words.len() - 1].join(" "));
+        }
+    }
+    (None, q.to_string())
+}
+
+/// The one filter a started word (":se") can become, as (where the word starts in `q` in bytes, the whole filter).
+fn filter_started(q: &str) -> Option<(usize, &'static str)> {
+    let trimmed = q.trim_end();
+    let start = trimmed.rfind(char::is_whitespace).map(|i| i + 1).unwrap_or(0);
+    let mut cands = vec![];
+    // the last word, only while it is being typed (no space after it)
+    if trimmed.len() == q.len() {
+        cands.push((start, &trimmed[start..]));
+    }
+    // or the first word (":se rust")
+    let first_end = q.find(char::is_whitespace).unwrap_or(q.len());
+    if start != 0 || trimmed.len() != q.len() {
+        cands.push((0, &q[..first_end]));
+    }
+    for (at, w) in cands {
+        if w.len() < 2 || !w.starts_with(':') {
+            continue;
+        }
+        let lw = w.to_ascii_lowercase();
+        let m: Vec<&str> = FILTERS.iter().map(|f| f.0).filter(|f| f.starts_with(&lw) && f.len() > lw.len()).collect();
+        if m.len() == 1 {
+            return Some((at, m[0]));
+        }
+    }
+    None
+}
+
+/// Tab on a started filter: the query with the filter written out (":se" -> ":set ").
+pub fn complete_filter(q: &str) -> Option<String> {
+    let (at, f) = filter_started(q)?;
+    let end = q[at..].find(char::is_whitespace).map(|i| at + i).unwrap_or(q.len());
+    let rest = &q[end..];
+    Some(if rest.is_empty() { format!("{}{f} ", &q[..at]) } else { format!("{}{f}{rest}", &q[..at]) })
+}
+
+/// The grey rest drawn after the caret while a filter is being typed at the end (":se" -> "t").
+pub fn filter_ghost(q: &str) -> Option<String> {
+    let (at, f) = filter_started(q)?;
+    let w = q[at..].split_whitespace().next().unwrap_or("");
+    (at + w.len() == q.len()).then(|| f[w.len()..].to_string())
 }
 
 /// Files from Everything (name terms; most recent first). Err when Everything is not running.
@@ -280,6 +341,12 @@ pub struct Results {
     pub files_total: u32,
     /// "" when Everything answered; else why files are missing ("Everything is not running")
     pub files_note: String,
+    /// an answer shown in place (today's date and occasions for "calendar" / «تقویم»)
+    pub answer: Option<crate::answers::Answer>,
+    /// AI search: its picks (files, apps, settings), what it says, and whether it is still working
+    pub ai: Vec<Hit>,
+    pub ai_note: String,
+    pub ai_busy: bool,
 }
 
 impl Results {
@@ -298,6 +365,7 @@ impl Results {
             "top": self.top().map(|h| h.json()),
             "apps": list(&self.apps), "windows": list(&self.windows), "settings": list(&self.settings),
             "files": list(&self.files), "files_total": self.files_total, "files_note": self.files_note,
+            "answer": self.answer.as_ref().map(|a| a.json()), "ai": list(&self.ai), "ai_note": self.ai_note,
         })
     }
 }
@@ -321,6 +389,7 @@ pub fn run_opts(q: &str, apps: &[App], wins: &[WinInfo], files: bool, fix_layout
 pub fn run_opts_n(q: &str, apps: &[App], wins: &[WinInfo], files: bool, fix_layout: bool, n_files: usize, n_local: usize) -> Results {
     let mut r = local(q, apps, wins, n_local);
     r.calc = crate::calc::eval(q);
+    r.answer = crate::answers::answer(q);
     // only from the third letter on: one or two Persian letters with no match are normal while typing Persian
     if fix_layout && q.trim().chars().count() >= 3 && r.local_count() == 0 && r.calc.is_none() {
         let other = crate::layout::convert(q);
@@ -399,14 +468,45 @@ mod tests {
     }
     #[test]
     fn settings_in_both_languages() {
-        let en = search_settings("dark", 3);
-        assert_eq!(en[0].target, "dark");
-        let fa = search_settings("تاریک", 3);
-        assert_eq!(fa[0].target, "dark");
-        assert_eq!(fa[0].title, "حالت تاریک");
-        let v = search_settings("vol 30", 3);
-        assert_eq!(v[0].target, "volume");
+        let en = search_settings("dark mode", 3);
+        assert_eq!(en[0].target, "ms-settings:colors");
+        let fa = search_settings("حالت تاریک", 3);
+        assert_eq!(fa[0].target, "ms-settings:colors");
+        assert_eq!(fa[0].title, "رنگ‌ها");
         assert_eq!(search_settings("shut", 3)[0].kind, "action");
+        // Quick Settings switches are not offered (their pages are)
+        assert!(search_settings("wifi", 5).iter().all(|h| h.target != "wifi"));
+        assert_eq!(search_settings("wifi", 5)[0].target, "ms-settings:network-wifi");
+        assert!(search_settings("vol 30", 5).iter().all(|h| h.target != "volume"));
+    }
+    #[test]
+    fn a_sentence_brings_no_stray_settings() {
+        assert!(search_settings("a game I had in", 5).is_empty());
+        assert!(search_settings("internet download", 5).iter().all(|h| h.score < 700));
+    }
+    #[test]
+    fn apps_by_word_starts_and_initials() {
+        let apps = vec![App { name: "Internet Download Manager".into(), id: "idm".into(), ..Default::default() }, App { name: "Microsoft Edge".into(), id: "e".into(), ..Default::default() }];
+        for q in ["internet download", "internet down", "idm", "download manager", "inter dow"] {
+            let r = run(q, &apps, &[], false);
+            assert_eq!(r.top().map(|h| h.target.as_str()), Some("idm"), "{q}");
+        }
+    }
+    #[test]
+    fn filters() {
+        assert_eq!(split_filter(":set wallpaper"), (Some(3), "wallpaper".into()));
+        assert_eq!(split_filter("rust :file"), (Some(2), "rust".into()));
+        assert_eq!(split_filter(":app"), (Some(1), "".into()));
+        assert_eq!(split_filter("a :settings"), (None, "a :settings".into()));
+        assert_eq!(split_filter(":folder x"), (None, ":folder x".into()));
+        assert_eq!(complete_filter(":se"), Some(":set ".into()));
+        assert_eq!(complete_filter("rust :f"), Some("rust :file ".into()));
+        assert_eq!(complete_filter(":a chrome"), Some(":app chrome".into()));
+        assert_eq!(complete_filter(":"), None);
+        assert_eq!(complete_filter(":set"), None);
+        assert_eq!(filter_ghost(":se").as_deref(), Some("t"));
+        assert_eq!(filter_ghost("photos :fi").as_deref(), Some("le"));
+        assert_eq!(filter_ghost(":se x"), None);
     }
     #[test]
     fn wrong_layout_is_fixed_only_when_nothing_found() {

@@ -51,6 +51,13 @@ const WM_PINPICK: u32 = WM_APP + 25;
 static PIN_PICK: Mutex<Option<String>> = Mutex::new(None);
 /// Start's Recently added, read on the recent worker
 static NEW_APPS: Mutex<Option<Vec<(String, u64)>>> = Mutex::new(None);
+/// AI search answered (or a sign-in window closed: Settings repaints)
+const WM_AISEARCH: u32 = WM_APP + 31;
+/// AI search's answer: (the text it was asked for, picks + note + who answered, or why not)
+type AiReply = (String, Result<(Vec<search::Hit>, String, String), String>);
+static AI_SEARCH: Mutex<Option<AiReply>> = Mutex::new(None);
+/// an AI sign-in window (or a sign-out) is running: one at a time
+static AI_SIGNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Work for the quick worker: read a page's data (bool: Bluetooth also looks for nearby devices), or run a change
 /// for row `key` and read the page again.
@@ -1310,6 +1317,9 @@ impl App {
             m.ai_key = rtbcore::aiwall::has_key();
             m.ai_gemini = rtbcore::aiwall::use_gemini();
         }
+        if kind == PanelKind::Settings {
+            m.ai_accounts = crate::setpage::ai_accounts();
+        }
         if kind == PanelKind::Start {
             m.page_centre = m.open_from_search && m.cfg.launcher_center;
             m.sel = 0;
@@ -2168,9 +2178,13 @@ impl App {
                 let off_word = self.m.query.text.split_whitespace().any(|w| w.eq_ignore_ascii_case("off") || w == "خاموش");
                 let flip = move |cur: bool| if on_word { true } else if off_word { false } else { !cur };
                 let target = hit.target.clone();
+                let qtext = self.m.query.text.clone();
+                // a page or tool opens and the search closes; a switch stays to show its new state
+                let page = rtbcore::setcat::find(&target).is_some() && (second || !rtbcore::setcat::is_toggle(&target));
                 // on a worker (a radio takes 1-3 s); the page repaints when the new status is read
                 on_worker(self.status_slot.clone(), move || {
                     let r = match target.as_str() {
+                        _ if second && rtbcore::setcat::find(&target).is_some() => rtbcore::setcat::act(&target, "", true, Mode::Apply),
                         _ if second => settings::find(&target).map(|s| settings::open_uri(s.uri, Mode::Apply)).unwrap_or(Err(String::new())),
                         "dark" => settings::set_dark_mode(flip(st.dark), Mode::Apply),
                         "mute" => audio::set_mute(flip(st.muted), Mode::Apply),
@@ -2186,20 +2200,105 @@ impl App {
                         "bluetooth" => settings::set_radio("bluetooth", flip(st.bt_radio == Some(true)), Mode::Apply),
                         "proxy" => settings::set_proxy(flip(st.proxy_on), None, Mode::Apply),
                         "keyboard" => settings::next_keyboard_language(Mode::Apply),
+                        // every Windows settings page, classic tool and in-place switch (setcat)
+                        id if rtbcore::setcat::find(id).is_some() => rtbcore::setcat::act(id, &qtext, false, Mode::Apply),
                         id => settings::find(id).map(|s| settings::open_uri(s.uri, Mode::Apply)).unwrap_or(Err(String::new())),
                     };
                     if let Err(e) = r {
                         taskbar::log(&format!("setting {target}: {e}"));
                     }
                 });
-                return false; // keep the launcher open to show the new state
+                return page; // a switch keeps the launcher open to show the new state
             }
             "action" => {
                 let _ = settings::power_action(&hit.target, Mode::Apply);
             }
+            "ai" => {
+                self.ask_ai();
+                return false;
+            }
+            // the calendar answer: the calendar page
+            "answer" => {
+                let bar = self.panel.as_ref().map(|p| p.bar).unwrap_or(0);
+                self.close_panel();
+                self.open_calendar(bar);
+                return false;
+            }
             _ => {}
         }
         true
+    }
+
+    /// AI search for the text in the box (Shift+Enter or the "Ask AI" row): on a worker; the answer comes back as
+    /// WM_AISEARCH and is kept only while the same text is still there.
+    fn ask_ai(&mut self) {
+        let q = self.m.results.query.trim().to_string();
+        if q.chars().count() < 2 || self.m.results.ai_busy {
+            return;
+        }
+        if !rtbcore::aiweb::available() {
+            self.m.results.ai_note = "Sign in first: Settings \u{203a} AI".into();
+            self.paint_panel();
+            return;
+        }
+        self.m.results.ai_busy = true;
+        self.m.results.ai_note = if rtbcore::aiweb::signed_in(rtbcore::aiweb::Provider::DeepSeek) { "DeepSeek".into() } else { "Gemini".into() };
+        let apps = self.m.apps.clone();
+        std::thread::spawn(move || {
+            let _c = util::Com::init();
+            let r = rtbcore::aisearch::ask(&q, &apps).map(|a| (a.hits, a.note, a.by));
+            if let Err(e) = &r {
+                taskbar::log(&format!("AI search: {e}"));
+            }
+            if let Ok(mut s) = AI_SEARCH.lock() {
+                *s = Some((q, r));
+            }
+            let h = HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _);
+            unsafe {
+                let _ = PostMessageW(Some(h), WM_AISEARCH, WPARAM(0), LPARAM(0));
+            }
+        });
+        self.paint_panel();
+    }
+
+    /// The sign-in window of an AI site (`rtb ai-login`, its own process, no console) or a sign-out (`rtb ai-logout`:
+    /// the kept session and the window's cookies go). One at a time; Settings reads the sign-ins again after.
+    fn ai_sign(&mut self, p: rtbcore::aiweb::Provider, sign_in: bool) {
+        // a test copy never opens the real sites nor forgets a real sign-in
+        if std::env::var_os("RTB_SELFTEST").is_some() {
+            taskbar::log(&format!("AI {} {} (self-test: not run)", if sign_in { "sign-in" } else { "sign-out" }, p.id()));
+            return;
+        }
+        if AI_SIGNING.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let Some(rtb) = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("rtb.exe"))).filter(|r| r.is_file()) else {
+            taskbar::log("AI sign-in: rtb.exe is not next to the bar");
+            AI_SIGNING.store(false, Ordering::SeqCst);
+            return;
+        };
+        let mut cmd = std::process::Command::new(rtb);
+        cmd.arg(if sign_in { "ai-login" } else { "ai-logout" }).arg(p.id()).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        {
+            use std::os::windows::process::CommandExt;
+            // no console window; the sign-in window is its own
+            cmd.creation_flags(0x0800_0000);
+        }
+        let what = if sign_in { "sign-in" } else { "sign-out" };
+        std::thread::spawn(move || {
+            match cmd.spawn() {
+                Ok(mut c) => {
+                    let r = c.wait();
+                    taskbar::log(&format!("AI {what} {}: {r:?}", p.id()));
+                }
+                Err(e) => taskbar::log(&format!("AI {what} {}: {e}", p.id())),
+            }
+            AI_SIGNING.store(false, Ordering::SeqCst);
+            let h = HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _);
+            unsafe {
+                let _ = PostMessageW(Some(h), WM_AISEARCH, WPARAM(0), LPARAM(0));
+            }
+        });
     }
 
     fn kind(&self) -> Option<PanelKind> {
@@ -3233,11 +3332,15 @@ impl App {
                 self.settings_section(k);
                 return;
             }
+            // Settings > AI: each site has its own sign-in and sign-out; both can be signed in
             Hit::SetBtn(b) => {
+                use rtbcore::aiweb::Provider;
                 match b {
-                    1 => self.ai_sign_in("deepseek"),
-                    2 => self.ai_sign_in("mistral"),
-                    _ => self.ai_sign_out(),
+                    1 => self.ai_sign(Provider::DeepSeek, true),
+                    2 => self.ai_sign(Provider::Mistral, true),
+                    3 => self.ai_sign(Provider::DeepSeek, false),
+                    4 => self.ai_sign(Provider::Mistral, false),
+                    _ => {}
                 }
                 self.paint_panel();
                 return;
@@ -3866,17 +3969,6 @@ impl App {
         self.m.fx.snap("set:pg", 0.0);
         start_anim();
         self.paint_panel();
-    }
-
-    /// Settings > AI > Sign in with DeepSeek / Mistral.
-    /// Merge note: the AI search work opens its in-app sign-in window here and fills `m.ai_account` when done.
-    fn ai_sign_in(&mut self, provider: &str) {
-        taskbar::log(&format!("settings: sign in with {provider} asked (the sign-in window comes with the AI search work)"));
-    }
-
-    /// Settings > AI > Sign out. Merge note: the AI search work also forgets its saved sign-in here.
-    fn ai_sign_out(&mut self) {
-        self.m.ai_account = None;
     }
 
     /// The settings page: option `o` set to `v`.
@@ -5494,6 +5586,33 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             }
         })
         .is_some(),
+        WM_AISEARCH => with_app(|a| {
+            let Some((q, r)) = AI_SEARCH.lock().ok().and_then(|mut s| s.take()) else {
+                // a sign-in window closed (or a sign-out ended): Settings > AI shows the sign-ins as they are now
+                a.m.ai_accounts = crate::setpage::ai_accounts();
+                if a.kind() == Some(PanelKind::Settings) {
+                    a.paint_panel();
+                }
+                return;
+            };
+            // an answer for text that is no longer there is dropped
+            if a.m.results.query.trim() != q {
+                return;
+            }
+            a.m.results.ai_busy = false;
+            match r {
+                Ok((hits, note, by)) => {
+                    a.m.results.ai = hits;
+                    a.m.results.ai_note = if note.is_empty() { by } else { format!("{by} \u{00b7} {note}") };
+                }
+                Err(e) => a.m.results.ai_note = e,
+            }
+            a.m.shown = usize::MAX;
+            if a.searching() {
+                a.paint_panel();
+            }
+        })
+        .is_some(),
         WM_AIWALL => with_app(|a| {
             let Some(r) = a.ai_slot.lock().ok().and_then(|mut s| s.take()) else { return };
             a.m.ai = match r {
@@ -6261,8 +6380,20 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                         return;
                     }
                     if matches!(kind, Some(PanelKind::Start | PanelKind::Launcher)) {
+                        // Shift+Enter: AI search for the typed text
+                        if shift && searching && !a.m.query.text.trim().is_empty() {
+                            a.ask_ai();
+                            return;
+                        }
                         a.launcher_enter(ctrl);
                         a.paint_panel();
+                    }
+                }
+                VK_TAB if searching && rtbcore::search::complete_filter(&a.m.query.text).is_some() => {
+                    let before = a.m.query.text.clone();
+                    if let Some(done) = rtbcore::search::complete_filter(&before) {
+                        a.m.query.set(&done);
+                        a.query_changed(&before, false);
                     }
                 }
                 VK_TAB if searching => {

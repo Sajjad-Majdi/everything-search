@@ -92,12 +92,15 @@ fn fake_taskbar_hide_restore_and_watchdog() {
     let guard1 = st.guard_pid;
     assert!(rtbcore::taskbar::process_alive(guard1));
 
-    // 2. Explorer restart: a new visible taskbar + the TaskbarCreated broadcast -> hidden again
+    // 2. Explorer restart: a new visible taskbar + the TaskbarCreated broadcast -> hidden again. The owner's
+    // show hook hides a taskbar shown again at once (no flash at sign-in), so it may be gone before the broadcast
     unsafe {
         let _ = ShowWindow(primary, SW_SHOWNA);
     }
-    pump_for(50);
-    assert!(vis(primary));
+    assert!(pump_until(5000, || !vis(primary)), "a taskbar shown again was not hidden at once");
+    unsafe {
+        let _ = ShowWindow(primary, SW_SHOWNA);
+    }
     let ow = owner_window(&env.target).expect("owner window");
     let tc = unsafe { RegisterWindowMessageW(windows::core::w!("TaskbarCreated")) };
     unsafe {

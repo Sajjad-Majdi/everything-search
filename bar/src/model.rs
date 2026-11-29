@@ -1209,6 +1209,8 @@ pub struct Model {
     pub letters: bool,
     /// search page scope: 0 all, 1 apps, 2 files, 3 settings, 4 windows
     pub scope: usize,
+    /// the scope was picked by a typed filter (:app, :file, :set); it goes back to All when the filter goes
+    pub scope_by_filter: bool,
     pub searches: Vec<String>,
     /// the open in-page menu
     pub ctx: Option<Ctx>,
@@ -1249,9 +1251,9 @@ pub struct Model {
     /// the open Settings section (setpage::SECTIONS), and the way its page came in (1 from below, -1 from above)
     pub set_sec: u8,
     pub set_dir: f32,
-    /// the AI search account: (provider "deepseek" | "mistral", account name); None = signed out.
-    /// Merge note: a placeholder for the AI search sign-in work, which fills it from its own store.
-    pub ai_account: Option<(String, String)>,
+    /// the AI search sign-ins kept on this PC (both sites can be signed in): (provider "deepseek" | "mistral", what
+    /// its row says), read from aiweb when Settings opens and after a sign-in window closes
+    pub ai_accounts: Vec<(String, String)>,
     /// height of the monitor the open panel is on (tall pages fit under a top status area)
     pub scr_h: f32,
     /// the layout of the app in front (the language list checks it)
@@ -1324,6 +1326,7 @@ impl Model {
             all_target: 0.0,
             letters: false,
             scope: 0,
+            scope_by_filter: false,
             searches: vec![],
             ctx: None,
             hover: None,
@@ -1373,7 +1376,7 @@ impl Model {
             set_scroll: 0.0,
             set_sec: 0,
             set_dir: 1.0,
-            ai_account: None,
+            ai_accounts: vec![],
             scr_h: 0.0,
             kb_hkl: 0,
             kb_anim: None,
@@ -1444,6 +1447,20 @@ impl Model {
     /// Search. `files`: ask Everything here too (screenshots); the live bar asks it on a worker instead
     /// (`search_gen` tells which answer is still wanted).
     pub fn run_search(&mut self, fix_layout: bool, files: bool) {
+        // a typed filter (:app, :file, :set at the start or the end) picks the scope while it is there; the rest of
+        // the text is searched (Sajjad 2026-11-29)
+        let (filter, text) = search::split_filter(&self.query.text);
+        match filter {
+            Some(sc) => {
+                self.scope = sc;
+                self.scope_by_filter = true;
+            }
+            None if self.scope_by_filter => {
+                self.scope = 0;
+                self.scope_by_filter = false;
+            }
+            None => {}
+        }
         let (n_files, n_local) = match self.scope {
             0 => (5, 3),
             2 => (12, 3),
@@ -1451,8 +1468,9 @@ impl Model {
         };
         self.search_gen += 1;
         self.shown = usize::MAX;
-        self.results = search::run_opts_n(&self.query.text, &self.apps, &self.windows, files, fix_layout, n_files, n_local);
-        if let Some(fixed) = self.results.layout_switched.clone() {
+        // a filter is typed on the English layout: the text is never "fixed" then
+        self.results = search::run_opts_n(&text, &self.apps, &self.windows, files, fix_layout && filter.is_none(), n_files, n_local);
+        if let Some(fixed) = self.results.layout_switched.clone().filter(|_| filter.is_none()) {
             self.undo = Some(self.query.text.clone());
             self.query.set_keep(&fixed);
         }
@@ -1730,9 +1748,8 @@ mod tests {
         assert_eq!(l.pins, vec!["a".to_string()]);
         assert!(l.status_top && l.launcher_center);
         assert_eq!(l.quick_order, ["Cast", "Wi-Fi"]);
-        assert_eq!(l.quick_hidden, ["Windscribe"]);
-        assert_eq!(l.island_pos, [None, Some((0.25, 0.5)), None]);
-        assert_eq!(Config::from_json(&json!({})).island_pos, [None; 3]);
+        assert_eq!(l.isl_pos, [None, Some((0.25, 0.5)), None]);
+        assert_eq!(Config::from_json(&json!({})).isl_pos, [None; 3]);
         let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]
