@@ -225,6 +225,10 @@ pub enum Hit {
     Menu(usize),
     /// settings page: (option, value)
     SetOpt(u8, u8),
+    /// the Settings window: a section in its list / a button on a page (0 reset island positions, 1 sign in with
+    /// DeepSeek, 2 sign in with Mistral, 3 sign out)
+    SetNav(u8),
+    SetBtn(u8),
     /// preview thumbnail k: open / close
     Thumb(usize),
     ThumbClose(usize),
@@ -1313,6 +1317,8 @@ pub fn quick_tiles(m: &Model) -> Vec<Tile> {
         };
         v.push(Tile { page: None, name: "Windscribe", glyph: g::VPN, on, detail, link: false, enabled: true });
     }
+    // tiles turned off in Settings > Status
+    v.retain(|t| !m.cfg.quick_hidden.iter().any(|h| h == t.name));
     // the user's order (Sajjad 2026-11-28: tiles moved by dragging, the ones used most on the first page)
     let ord = quick_order(&m.cfg.quick_order);
     v.sort_by_key(|t| ord.iter().position(|n| n == t.name).unwrap_or(usize::MAX));
