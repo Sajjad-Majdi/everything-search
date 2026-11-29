@@ -102,8 +102,14 @@ impl ClockFinder {
         let uia = self.uia.as_ref()?;
         unsafe {
             let root = uia.ElementFromHandle(HWND(tray as *mut _)).ok()?;
+            // Some Windows 11 builds do not expose the time text, only the clock button itself (class exactly
+            // "SystemTray.OmniButton"; volume is "...OmniButtonCenter", Show Desktop "...ShowDesktopButton").
+            let by_class = uia.CreatePropertyCondition(UIA_ClassNamePropertyId, &windows::Win32::System::Variant::VARIANT::from("SystemTray.OmniButton")).ok()?;
             let cond = uia.CreatePropertyCondition(UIA_AutomationIdPropertyId, &windows::Win32::System::Variant::VARIANT::from("TimeInnerTextBlock")).ok()?;
-            let text = root.FindFirst(TreeScope_Descendants, &cond).ok()?;
+            let text = match root.FindFirst(TreeScope_Descendants, &cond) {
+                Ok(t) => t,
+                Err(_) => return root.FindFirst(TreeScope_Descendants, &by_class).ok(),
+            };
             // the button around the two text lines (its hover plate is the clock's whole place)
             let walker = uia.RawViewWalker().ok()?;
             let parent = walker.GetParentElement(&text).ok();
