@@ -760,8 +760,27 @@ fn on_worker(slot: Arc<Mutex<Option<Status>>>, f: impl FnOnce() + Send + 'static
 }
 
 fn bar_theme(m: &Model) -> Theme {
+    if m.clock_only {
+        return windows_flyout_theme(m);
+    }
     // no blur (Transparency 0 %, or Windows shows no transparency now): the solid look
     Theme::new(m.dark(), m.accent(), m.cfg.strength, if m.cfg.blur { m.cfg.transp } else { 0 })
+}
+
+/// Rust Seek & Date sits on Windows' own taskbar, so its pages look like Windows' flyouts (Sajjad 2026-11-30: «دقیقا
+/// مثل خود تسکبار ویندوز باشه ... رنگ و یا دارک و لایت مودش»): the taskbar's light/dark (SystemUsesLightTheme),
+/// Windows' accent, and Windows 11's neutral flyout greys with no tint.
+fn windows_flyout_theme(m: &Model) -> Theme {
+    let dark = rtbcore::settings::dark_mode().1;
+    let accent = rtbcore::settings::windows_accent().unwrap_or(if dark { 0x4CC2FF } else { 0x005FB8 });
+    let transp = if m.cfg.blur { m.cfg.transp } else { 0 };
+    let mut th = Theme::new(dark, accent, 0, transp);
+    let (ga, gs) = crate::theme::glass_alpha(dark, transp);
+    let (base, strong) = if dark { (0x202020, 0x2C2C2C) } else { (0xEEEEEE, 0xF3F3F3) };
+    th.glass = crate::gfx::C::hex(base).a(ga);
+    th.glass_strong = crate::gfx::C::hex(strong).a(gs);
+    th.solid = crate::gfx::C::hex(strong);
+    th
 }
 
 /// Whether glass may blur now: the user's Transparency is above 0 and Windows itself shows transparency (with
