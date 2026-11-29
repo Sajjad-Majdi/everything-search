@@ -375,7 +375,7 @@ fn stacked(w: f32, s: f32) -> bool {
 }
 
 fn islands_h(w: f32, s: f32) -> f32 {
-    let rows = if stacked(w, s) { 9.0 } else { 4.0 };
+    let rows = if stacked(w, s) { 10.0 } else { 5.0 };
     CARD_HEAD * s + PV_H * s + 8.0 * s + rows * ROW * s + 6.0 * s
 }
 
@@ -607,6 +607,8 @@ fn draw_islands(cv: &Canvas, t: &Theme, m: &mut Model, cr: R, s: f32, hover: Opt
         Row::Seg(31, 0xE71D, "Apps island", vec![shown, auto], vis(APPS)),
         Row::Seg(32, 0xE823, "Status island", vec![shown, auto], vis(STATUS)),
         Row::Seg(35, 0xE8A1, "Bar", vec![(0xE8A1, "Islands"), (0xE7FB, "Full width")], m.cfg.full as usize),
+        // drag an island to move it; Default puts every island back
+        Row::Seg(37, 0xE7C2, "Island places", vec![(0xE7C2, "Moved"), (0xE72C, "Default")], if m.cfg.isl_pos.iter().any(Option::is_some) { 0 } else { 1 }),
     ];
     // the left island off: neither is chosen (a choice turns it on with that)
     let what_rows = [
@@ -622,7 +624,7 @@ fn draw_islands(cv: &Canvas, t: &Theme, m: &mut Model, cr: R, s: f32, hover: Opt
         for (i, row) in show_rows.iter().chain(what_rows.iter()).enumerate() {
             draw_row(cv, t, m, row, R::new(inner.x, y0 + i as f32 * rh, inner.w, rh), s, hover, hits, &mut []);
         }
-        max_switch(cv, t, m, inner.r(), y0 + 8.0 * rh + rh / 2.0, s, hover, hits);
+        max_switch(cv, t, m, inner.r(), y0 + 9.0 * rh + rh / 2.0, s, hover, hits);
     } else {
         let gap = 28.0 * s;
         let cw = ((inner.w - gap) / 2.0).floor();
@@ -634,6 +636,6 @@ fn draw_islands(cv: &Canvas, t: &Theme, m: &mut Model, cr: R, s: f32, hover: Opt
         }
         // a soft line between the two halves
         let x = (inner.x + cw + gap / 2.0).round() + 0.5;
-        cv.line(x, y0 + 8.0 * s, x, y0 + 4.0 * rh - 8.0 * s, t.line, 1.0);
+        cv.line(x, y0 + 8.0 * s, x, y0 + 5.0 * rh - 8.0 * s, t.line, 1.0);
     }
 }

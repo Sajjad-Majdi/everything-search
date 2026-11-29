@@ -69,11 +69,14 @@ pub struct Config {
     pub old_glass: bool,
     /// the Quick Settings tiles in the user's order (tile names; empty = the default order), six to a page
     pub quick_order: Vec<String>,
+    /// each island (LEFT, APPS, STATUS) where the user dragged it: its centre as a part of the screen's width and
+    /// height (None: its usual place). A moved island stays out, also over a maximized app (Sajjad 2026-11-29)
+    pub isl_pos: [Option<(f32, f32)>; 3],
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { theme: ThemeMode::Auto, accent: None, meter: true, meter_cpu: false, meter_ram: false, meter_gpu: false, launcher_center: true, status_top: false, pins: vec![], pins_set: false, blur: true, transp: 70, strength: 50, left: 0, left_was: 0, autohide: [false; 3], hide_on_max: true, magnify: true, full: false, apps_left: false, workspaces: vec!["Main".into()], start_pins: None, start_folders: vec![], old_glass: false, quick_order: vec![] }
+        Config { theme: ThemeMode::Auto, accent: None, meter: true, meter_cpu: false, meter_ram: false, meter_gpu: false, launcher_center: true, status_top: false, pins: vec![], pins_set: false, blur: true, transp: 70, strength: 50, left: 0, left_was: 0, autohide: [false; 3], hide_on_max: true, magnify: true, full: false, apps_left: false, workspaces: vec!["Main".into()], start_pins: None, start_folders: vec![], old_glass: false, quick_order: vec![], isl_pos: [None; 3] }
     }
 }
 
@@ -158,6 +161,10 @@ impl Config {
                 .unwrap_or_default(),
             old_glass: v["old_glass"].as_bool().unwrap_or(false),
             quick_order: v["quick_tiles"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default(),
+            isl_pos: [0, 1, 2].map(|k| {
+                let p = &v["island_places"][k];
+                Some((p[0].as_f64()? as f32, p[1].as_f64()? as f32)).filter(|(x, y)| (0.0..=1.0).contains(x) && (0.0..=1.0).contains(y))
+            }),
         };
         let mut c = c;
         c.blur = c.transp > 0;
@@ -208,6 +215,9 @@ impl Config {
         }
         if !self.quick_order.is_empty() {
             v["quick_tiles"] = json!(self.quick_order);
+        }
+        if self.isl_pos.iter().any(Option::is_some) {
+            v["island_places"] = json!(self.isl_pos.map(|p| p.map(|(x, y)| json!([x, y])).unwrap_or(Value::Null)));
         }
         v
     }
@@ -1728,5 +1738,10 @@ mod tests {
         assert_eq!(l.autohide, [true, false, true]);
         assert!(!l.hide_on_max);
         assert_eq!((l.left, l.left_was), (2, 1), "off, and it comes back with the desktops");
+        // island places: saved, read back; none saved = the usual places; nonsense is ignored
+        let c = Config { isl_pos: [None, Some((0.5, 0.05)), Some((0.9, 0.5))], ..Default::default() };
+        assert_eq!(Config::from_json(&c.to_json()).isl_pos, [None, Some((0.5, 0.05)), Some((0.9, 0.5))]);
+        assert!(Config::default().to_json().get("island_places").is_none());
+        assert_eq!(Config::from_json(&json!({"island_places": [[2.0, 0.5], "x", null]})).isl_pos, [None; 3]);
     }
 }

@@ -127,6 +127,11 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
             "strength" => m.cfg.strength = n as u8,
             "left" => m.cfg.left = n as u8,
             "top" => m.cfg.status_top = n > 0.0,
+            // an island dragged to a place: "isl0" / "isl1" / "isl2" = "x:y" (its centre, parts of the screen)
+            "isl0" | "isl1" | "isl2" => {
+                let k = (k.as_bytes()[3] - b'0') as usize;
+                m.cfg.isl_pos[k] = v.split_once(':').and_then(|(x, y)| Some((x.parse().ok()?, y.parse().ok()?)));
+            }
             // islands hidden at their edge: fold (old name) / svis = status, lvis = left, avis = apps; max = a
             // maximized app (all away); foldk = how far out every hidden one is (0 away .. 1 out)
             "fold" | "svis" => m.cfg.autohide[STATUS] = n > 0.0,

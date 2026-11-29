@@ -352,7 +352,17 @@ pub fn layout_bar(cv: &Canvas, m: &Model, dock: &[DockItem], w: f32, h: f32, s: 
     let y = if full { h - ih } else { h - EDGE * s - ih };
     let pad = 5.0 * s;
     let hw = (HANDLE_W * s).round();
-    let fold = mo.fold.map(|k| k.clamp(0.0, 1.0));
+    // a moved island is always out (it never slides to an edge)
+    let moved = |k: usize| if full { None } else { m.cfg.isl_pos[k] };
+    let fold = [0, 1, 2].map(|k| if moved(k).is_some() { 1.0 } else { mo.fold[k].clamp(0.0, 1.0) });
+    // where a moved island of this size goes: its centre at the saved part of the screen, whole on the screen
+    let place = |r: R, k: usize| -> R {
+        let Some((fx, fy)) = moved(k) else { return r };
+        let e = EDGE * s;
+        let x = (fx * w - r.w / 2.0).clamp(e, (w - e - r.w).max(e)).round();
+        let y = (fy * h - r.h / 2.0).clamp(e, (h - e - r.h).max(e)).round();
+        R::new(x, y, r.w, r.h)
+    };
     // status island width from its parts
     let (l1, l2) = clock_lines(m);
     let clock_w = cv.measure(&l1, 12.5 * s, 600).max(cv.measure(&l2, 11.0 * s, 400)) + 22.0 * s;
@@ -368,7 +378,8 @@ pub fn layout_bar(cv: &Canvas, m: &Model, dock: &[DockItem], w: f32, h: f32, s: 
     let status_full = (pad * 2.0 + tray_w + meter_w + lang_w + cluster_w + clock_w + gear_w + seps).round();
     let status_top = m.cfg.status_top && !full;
     let sy = if status_top { EDGE * s } else { y };
-    let open = R::new(w - EDGE * s - status_full, sy, status_full, ih);
+    let open = place(R::new(w - EDGE * s - status_full, sy, status_full, ih), STATUS);
+    let sy = open.y;
     // the status items, with the island out
     let mut x = open.x + pad;
     let cell = |x: f32, cw: f32| R::new(x, sy + 4.0 * s, cw, ih - 8.0 * s);
@@ -409,14 +420,26 @@ pub fn layout_bar(cv: &Canvas, m: &Model, dock: &[DockItem], w: f32, h: f32, s: 
         }
         wx += 32.0 * s + pad;
         ws_open = R::new(EDGE * s, y, wx - EDGE * s, ih);
+        // moved: the island and its items go to the saved place
+        let to = place(ws_open, LEFT);
+        let (dx, dy) = (to.x - ws_open.x, to.y - ws_open.y);
+        if dx != 0.0 || dy != 0.0 {
+            for (r, hh) in lay.hits.iter_mut() {
+                if hit_island(hh) == Some(LEFT) {
+                    *r = R::new(r.x + dx, r.y + dy, r.w, r.h);
+                }
+            }
+            ws_open = to;
+        }
     }
 
     // activities go left of the status island; the apps island keeps clear of where the status island and
     // they are when out (so it never changes while an island slides)
     let acts: Vec<f32> = m.activities.iter().take(3).map(|a| (cv.measure(&activity_label(a), 12.0 * s, 600) + 44.0 * s).min(220.0 * s).round()).collect();
     let acts_w: f32 = acts.iter().map(|pw| pw + 8.0 * s).sum();
-    let right_limit = if status_top { w - EDGE * s } else { open.x - 8.0 * s } - acts_w;
-    let left_limit = if m.cfg.left < 2 { ws_open.r() } else { 0.0 };
+    // a moved island leaves the row: it limits the apps island no more
+    let right_limit = if status_top || moved(STATUS).is_some() { w - EDGE * s } else { open.x - 8.0 * s } - acts_w;
+    let left_limit = if m.cfg.left < 2 && moved(LEFT).is_none() { ws_open.r() } else { 0.0 };
 
     // ONE centre island (Sajjad): [Start][Search icon] | pinned apps | open apps, exactly centred;
     // tiles shrink (never fold) to fit
@@ -431,6 +454,10 @@ pub fn layout_bar(cv: &Canvas, m: &Model, dock: &[DockItem], w: f32, h: f32, s: 
         // centred on the screen, or at the left right after the left island (Sajjad 2026-11-29)
         let ax0 = if m.cfg.apps_left { if left_limit > 0.0 { (left_limit + 8.0 * s).round() } else { (EDGE * s).round() } } else { ((w - aw) / 2.0).round() };
         let fits = ax0 >= left_limit + 8.0 * s && ax0 + aw <= right_limit;
+        if moved(APPS).is_some() && (aw <= w - 2.0 * EDGE * s || tile <= 30.0 * s) {
+            lay.apps_isl = place(R::new(ax0, y, aw, ih), APPS);
+            break;
+        }
         if fits || tile <= 30.0 * s {
             lay.apps_isl = R::new(ax0, y, aw, ih);
             break;
@@ -454,10 +481,10 @@ pub fn layout_bar(cv: &Canvas, m: &Model, dock: &[DockItem], w: f32, h: f32, s: 
         let extra: f32 = scales.iter().map(|v| (v - 1.0) * tile).sum();
         // centred apps grow both ways; apps at the left grow to the right (never over the left island)
         let grow_left = if m.cfg.apps_left { 0.0 } else { extra / 2.0 };
-        lay.apps_isl = R::new((lay.apps_isl.x - grow_left).round(), y, (lay.apps_isl.w + extra).round(), ih);
+        lay.apps_isl = R::new((lay.apps_isl.x - grow_left).round(), lay.apps_isl.y, (lay.apps_isl.w + extra).round(), ih);
         lay.mag_on = extra > 0.0;
     }
-    let ty = y + (ih - tile) / 2.0;
+    let ty = lay.apps_isl.y + (ih - tile) / 2.0;
     let mut tx = lay.apps_isl.x + pad;
     lay.hits.push((R::new(tx, ty, tile, tile), Hit::Start));
     tx += tile;
@@ -562,7 +589,7 @@ pub fn layout_bar(cv: &Canvas, m: &Model, dock: &[DockItem], w: f32, h: f32, s: 
     // live activities: pills left of the status island where it is now (bar row)
     let mut ax = if status_top { w - EDGE * s } else { lay.status_isl.x - 8.0 * s };
     for (i, pw) in acts.iter().enumerate() {
-        let r = R::new(ax - pw, y + 6.0 * s, *pw, ih - 12.0 * s);
+        let r = R::new(ax - pw, if moved(STATUS).is_some() { lay.status_isl.y } else { y } + 6.0 * s, *pw, ih - 12.0 * s);
         lay.acts.push(r);
         lay.hits.push((r, Hit::Activity(i)));
         ax = r.x - 8.0 * s;

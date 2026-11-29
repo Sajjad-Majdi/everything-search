@@ -401,7 +401,9 @@ pub fn draw_start(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, 
     } else {
         // apps at the left: the page opens at the left too, over Start (like Windows)
         let x = if m.cfg.apps_left { island.x } else { island.cx() - pw / 2.0 };
-        (x.clamp(8.0 * s, w - pw - 8.0 * s).round(), above.round().max((8.0 * s).round()))
+        // an apps island dragged up the screen (no room above it): the page opens under it
+        let y = if above < 8.0 * s && m.cfg.isl_pos[crate::model::APPS].is_some() { island.b() + 10.0 * s } else { above.max(8.0 * s) };
+        (x.clamp(8.0 * s, w - pw - 8.0 * s).round(), y.round())
     };
     let panel = R::new(px, py, pw, ph);
     let mut hits: Vec<(R, Hit)> = vec![];

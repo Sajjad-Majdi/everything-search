@@ -521,6 +521,8 @@ struct App {
     closing: Option<Panel>,
     /// a pinned app being dragged to a new place on the bar: (bar, app id, start x, moved yet)
     drag_pin: Option<(usize, String, f32, bool)>,
+    /// an island carried by the pointer: (bar, island, where the press was, the press inside the island, moved)
+    drag_isl: Option<(usize, usize, (f32, f32), (f32, f32), bool)>,
     /// the bar item whose tooltip waits for T_TIP
     tip_wait: Option<(usize, Hit)>,
     /// the settings sliders moved: repaint everything on the next motion frame
@@ -785,8 +787,10 @@ impl App {
             let s = mon.scale();
             let strip = ((ISL_H + EDGE * 2.0) * s).ceil() as i32;
             let (x, w) = (mon.rect.left, mon.rect.right - mon.rect.left);
-            // the status island at the top (option) needs the whole height
-            let (y, h) = if self.m.cfg.status_top { (mon.rect.top, mon.rect.bottom - mon.rect.top) } else { (mon.rect.bottom - strip, strip) };
+            // the islands lie on a strip of the whole screen: the status island at the top (option), and any
+            // island can be dragged anywhere (Sajjad 2026-11-29); the full bar keeps its bottom band
+            let whole = self.m.cfg.status_top || !self.m.cfg.full;
+            let (y, h) = if whole { (mon.rect.top, mon.rect.bottom - mon.rect.top) } else { (mon.rect.bottom - strip, strip) };
             self.bars.push(Bar { isl: vec![], mon, origin: (x, y), size: (w, h), lay: BarLayout::default(), dock: vec![], hover: None, hidden_for_fullscreen: false, glide: None, preview_wait: None, mag_x: 0.0, mag: (0.0, 0.0, std::time::Instant::now()), magwin: None, shade: None, shade_key: None, fold, maxed, moving: false });
         }
     }
@@ -2004,7 +2008,7 @@ impl App {
     fn hiding(&self, i: usize, k: usize) -> bool {
         let c = &self.m.cfg;
         let Some(b) = self.bars.get(i) else { return false };
-        (k == LEFT && c.left >= 2) || c.autohide[k] || (c.hide_on_max && b.maxed)
+        (k == LEFT && c.left >= 2) || (c.isl_pos[k].is_none() || c.full) && (c.autohide[k] || (c.hide_on_max && b.maxed))
     }
 
     /// The pointer reached island `k` (its handle, or the island on its way out): it slides in.
@@ -3899,6 +3903,14 @@ impl App {
                 c.apps_left = v == 1;
                 rebuild = true;
             }
+            // island places: back to the usual ones
+            37 => {
+                if v == 1 {
+                    c.isl_pos = [None; 3];
+                    rebuild = true;
+                    refold = true;
+                }
+            }
             7 => {
                 let on = !rtbcore::aiwall::enabled();
                 let _ = rtbcore::aiwall::set_enabled(on);
@@ -4822,11 +4834,30 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                     unsafe {
                         SetCapture(h);
                     }
+                    return;
+                }
+            }
+            // an island can be carried anywhere on the screen (Sajjad 2026-11-29); it starts after a few pixels,
+            // a plain click stays a click
+            if !a.m.cfg.full {
+                let (px, py) = (x + ox, y + oy);
+                if let Some(k) = [LEFT, APPS, STATUS].into_iter().find(|&k| !a.bars[i].lay.handle[k] && a.bars[i].lay.rest[k].has(px, py)) {
+                    let r = a.bars[i].lay.rest[k];
+                    a.drag_isl = Some((i, k, (px, py), (px - r.x, py - r.y), false));
+                    unsafe {
+                        SetCapture(h);
+                    }
                 }
             }
         })
         .is_some(),
         WM_CAPTURECHANGED => with_app(|a| {
+            if let Some((_, _, _, _, moved)) = a.drag_isl.take() {
+                if moved {
+                    a.m.cfg.save();
+                    a.paint_all();
+                }
+            }
             if let Some((_, _, _, moved)) = a.drag_pin.take() {
                 a.m.ddrag = None;
                 if moved {
@@ -4834,6 +4865,35 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                     a.paint_all();
                 }
             }
+        })
+        .is_some(),
+        WM_MOUSEMOVE if with_app(|a| a.drag_isl.is_some()).unwrap_or(false) => with_app(|a| {
+            let (x, y) = lparam_xy(lp);
+            let Some((i, k, p0, grab, moved)) = a.drag_isl else { return };
+            let Some((bi, ox, oy)) = a.bar_of(h) else { return };
+            if bi != i {
+                return;
+            }
+            let (px, py) = (x + ox, y + oy);
+            let s = a.bars[i].mon.scale();
+            if !moved && (px - p0.0).abs().max((py - p0.1).abs()) < 10.0 * s {
+                return;
+            }
+            if !moved {
+                a.close_panel();
+                a.bars[i].preview_wait = None;
+            }
+            a.drag_isl = Some((i, k, p0, grab, true));
+            let (w, hh) = (a.bars[i].size.0 as f32, a.bars[i].size.1 as f32);
+            let r = a.bars[i].lay.rest[k];
+            let (mut cx, cy) = (px - grab.0 + r.w / 2.0, py - grab.1 + r.h / 2.0);
+            // the middle of the screen holds it a little (easy to centre again)
+            if (cx - w / 2.0).abs() < 12.0 * s {
+                cx = w / 2.0;
+            }
+            // the islands' strip is the whole screen (see build_bars)
+            a.m.cfg.isl_pos[k] = Some(((cx / w).clamp(0.0, 1.0), (cy / hh).clamp(0.0, 1.0)));
+            a.paint_bar(i);
         })
         .is_some(),
         WM_MOUSEMOVE if with_app(|a| a.drag_pin.is_some()).unwrap_or(false) => {
@@ -5022,6 +5082,17 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                 a.close_panel();
             }
             if m == WM_LBUTTONUP {
+                if let Some((_, _, _, _, moved)) = a.drag_isl.take() {
+                    unsafe {
+                        let _ = ReleaseCapture();
+                    }
+                    if moved {
+                        // let go: it stays there from now on (saved), no click
+                        a.m.cfg.save();
+                        a.paint_all();
+                        return;
+                    }
+                }
                 if let Some((_, _, _, moved)) = a.drag_pin.take() {
                     let carried = a.m.ddrag.take();
                     unsafe {
@@ -6250,7 +6321,7 @@ pub fn run(target: Option<taskbar::Target>, quit_after: Option<u64>, win_key: bo
         let slot = q_slot.clone();
         std::thread::spawn(move || q_worker(q_rx, slot));
     }
-    let app = App { dev, meas, m, bars: vec![], panel: None, acts: acts.clone(), status_slot: status_slot.clone(), apps_slot: apps_slot.clone(), recent_slot, files_tx, files_slot, ai_slot: Arc::new(Mutex::new(None)), device_lost: false, apps_at: Some(std::time::Instant::now()), setting_due: false, high_surrogate: None, icon_slot: Arc::new(Mutex::new(vec![])), selftest_i: 0, menu_at: R::default(), lang_target: 0, q_tx, q_slot, q_age: 0, closing: None, drag_pin: None, tip_wait: None, look_dirty: false, cal_fail: None, test_win: 0, meter: meter::Meter::new(), last_minute: String::new(), no_layout_fix: false, tray_on: target.is_some() };
+    let app = App { dev, meas, m, bars: vec![], panel: None, acts: acts.clone(), status_slot: status_slot.clone(), apps_slot: apps_slot.clone(), recent_slot, files_tx, files_slot, ai_slot: Arc::new(Mutex::new(None)), device_lost: false, apps_at: Some(std::time::Instant::now()), setting_due: false, high_surrogate: None, icon_slot: Arc::new(Mutex::new(vec![])), selftest_i: 0, menu_at: R::default(), lang_target: 0, q_tx, q_slot, q_age: 0, closing: None, drag_pin: None, drag_isl: None, tip_wait: None, look_dirty: false, cal_fail: None, test_win: 0, meter: meter::Meter::new(), last_minute: String::new(), no_layout_fix: false, tray_on: target.is_some() };
     APP.with(|a| *a.borrow_mut() = Some(app));
     with_app(|a| {
         a.build_bars();
