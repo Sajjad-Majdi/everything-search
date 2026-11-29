@@ -85,7 +85,10 @@ fn cards(m: &Model) -> (Vec<Card>, Vec<Card>) {
         }
     }
     let ai = Card { glyph: 0xEB9F, title: "AI wallpapers", rows: ai_rows };
-    (vec![look, ai], vec![meter, layout])
+    // AI search: the user's own sign-in to the site (on = signed in; a click signs in or out)
+    use rtbcore::aiweb::{Provider, signed_in};
+    let ai_search = Card { glyph: g::SEARCH, title: "AI search", rows: vec![Row::Switch(40, 0xE77B, "ورود با دیپ‌سیک", signed_in(Provider::DeepSeek)), Row::Switch(41, 0xE77B, "ورود با Mistral", signed_in(Provider::Mistral))] };
+    (vec![look, ai], vec![meter, layout, ai_search])
 }
 
 /// The page; also the two slider tracks (colour strength, transparency) for dragging.
@@ -201,7 +204,12 @@ fn label(cv: &Canvas, t: &Theme, rr: R, glyph: u32, text: &str, s: f32) -> f32 {
     cv.fill_round(chip, 9.0 * s, t.accent.a(if t.dark { 0.18 } else { 0.12 }));
     cv.glyph(glyph, chip, 14.0 * s, t.accent);
     let lx = chip.r() + 12.0 * s;
-    cv.text(text, R::new(lx, rr.y, rr.r() - lx, rr.h), 13.5 * s, 500, Align::Left, t.text);
+    // a Persian label reads right to left («ورود با Mistral»), still at the row's left (the row is not mirrored)
+    if is_rtl_text(text) {
+        cv.text_font(text, R::new(lx, rr.y, rr.r() - lx, rr.h), Font::Fa, 13.5 * s, 500, Align::Left, t.text, true);
+    } else {
+        cv.text(text, R::new(lx, rr.y, rr.r() - lx, rr.h), 13.5 * s, 500, Align::Left, t.text);
+    }
     lx + cv.measure(text, 13.5 * s, 500)
 }
 

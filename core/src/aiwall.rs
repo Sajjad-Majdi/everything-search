@@ -125,6 +125,22 @@ fn load_key() -> Option<String> {
     String::from_utf8(dpapi(&blob, false).ok()?).ok().filter(|k| !k.is_empty())
 }
 
+/// The saved Gemini key with its route, for AI search's last fallback: (key, base url, extra header lines for the
+/// relay's secret).
+pub fn gemini_route() -> Option<(String, String, String)> {
+    let key = load_key()?;
+    let (relay_url, relay_header) = relay_saved();
+    let base = if relay_url.is_empty() { GOOGLE.to_string() } else { relay_url };
+    let mut extra = String::new();
+    if base != GOOGLE {
+        if let Some(sec) = std::fs::read(relay_secret_path()).ok().and_then(|b| dpapi(&b, false).ok()).and_then(|p| String::from_utf8(p).ok()) {
+            let name = if relay_header.is_empty() { "x-relay-secret".to_string() } else { relay_header };
+            extra.push_str(&format!("{name}: {sec}\r\n"));
+        }
+    }
+    Some((key, base, extra))
+}
+
 /// The relay as Settings shows it: (url, header).
 pub fn relay_saved() -> (String, String) {
     let s = settings();

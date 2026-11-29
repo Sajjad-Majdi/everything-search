@@ -95,7 +95,7 @@ pub const CATALOG: &[Setting] = &[
 ];
 
 pub fn find(id: &str) -> Option<&'static Setting> {
-    CATALOG.iter().find(|s| s.id == id)
+    CATALOG.iter().find(|s| s.id == id).or_else(|| crate::setcat::find(id))
 }
 
 /// Open a settings page (the ↗ link).
@@ -130,7 +130,7 @@ pub fn reg_string(root: HKEY, key: &str, name: &str) -> Option<String> {
     (r == ERROR_SUCCESS).then(|| from_wide(&b))
 }
 
-fn reg_set_dword(key: &str, name: &str, v: u32) -> Res<()> {
+pub(crate) fn reg_set_dword(key: &str, name: &str, v: u32) -> Res<()> {
     let (k, n) = (wide(key), wide(name));
     let r = unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, PCWSTR(k.as_ptr()), PCWSTR(n.as_ptr()), REG_DWORD.0, Some(&v as *const _ as *const _), 4) };
     if r == ERROR_SUCCESS { Ok(()) } else { Err(format!("registry write {key}\\{name}: {}", r.0)) }
@@ -142,7 +142,7 @@ fn reg_set_string(key: &str, name: &str, v: &str) -> Res<()> {
     if r == ERROR_SUCCESS { Ok(()) } else { Err(format!("registry write {key}\\{name}: {}", r.0)) }
 }
 
-fn broadcast_setting(what: &str) {
+pub(crate) fn broadcast_setting(what: &str) {
     use windows::Win32::UI::WindowsAndMessaging::*;
     let w = wide(what);
     let mut r = 0usize;

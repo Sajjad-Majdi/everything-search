@@ -22,6 +22,8 @@ path = "src/bin/rtb-guard.rs"
 serde_json = "1.0.151"
 windows-core = "0.61"
 windows-future = "0.2"
+# the AI sign-in window (WebView2; the loader is found at run time, see ailogin.rs)
+webview2-com = "0.38"
 windows = { version = "0.61", features = [
   "Win32_Foundation", "Win32_Security", "Win32_Security_Cryptography", "Win32_Networking_WinHttp", "Win32_System_Threading", "Win32_System_StationsAndDesktops",
   "Win32_System_LibraryLoader", "Win32_System_Console", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel",

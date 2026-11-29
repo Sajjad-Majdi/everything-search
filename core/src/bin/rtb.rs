@@ -28,6 +28,14 @@ Search
   search TEXT [--no-files]                      the bar's search: apps, windows, settings, calculator, files
   files TEXT [--max N]                          files through Everything
   launch APP_ID [--apply]                       start an app (dry run unless --apply)
+  settings-pages TEXT                           Windows settings pages, tools and switches for TEXT
+AI search (the user's own sign-in to DeepSeek or Le Chat; the Gemini key of AI wallpapers is the last fallback)
+  ai-status                                     who is signed in, what is ready
+  ai-login deepseek|mistral [--map]             the sign-in window (WebView2); --map also records Le Chat's request
+  ai-login selftest                             the sign-in window's plumbing on a local page (use with --data DIR)
+  ai-logout deepseek|mistral                    forget the kept session and the window's cookies
+  ai-test deepseek|gemini|any                   one tiny question to check the sign-in works
+  ai-ask TEXT                                   AI search: queries, Everything, then the AI's picks
 Settings (read; every change is a dry run unless --apply)
   settings                                      everything the status island and quick panel show
   set dark on|off | volume N | mute on|off | output NAME | brightness N | wifi on|off | bluetooth on|off
@@ -233,6 +241,52 @@ fn main() {
             }
         }
         ["fullscreen"] => print(&fullscreen::probe()),
+        ["settings-pages", rest @ ..] => print(&json!(setcat::search(&rest.join(" "), 12).iter().map(|h| h.json()).collect::<Vec<_>>())),
+        ["ai-status"] => print(&aiweb::status()),
+        ["ai-login", "selftest"] => {
+            let dir = util::data_dir().join("ai-login-selftest");
+            let _ = std::fs::create_dir_all(&dir);
+            let r = ailogin::run(None, false, Some(dir.clone())).unwrap_or_else(|e| json!({"error": e}));
+            // a hidden-desktop run has no console to read: the answer goes to a file too
+            let _ = std::fs::write(util::data_dir().join("ai-login-selftest.json"), r.to_string());
+            print(&r);
+        }
+        ["ai-login", who] => {
+            let p = aiweb::Provider::parse(who).unwrap_or_else(|| fail("deepseek or mistral"));
+            match ailogin::run(Some(p), a.flag("--map"), None) {
+                Ok(v) => print(&v),
+                Err(e) => fail(e),
+            }
+        }
+        ["ai-logout", who] => {
+            let p = aiweb::Provider::parse(who).unwrap_or_else(|| fail("deepseek or mistral"));
+            match ailogin::forget(p) {
+                Ok(()) => print(&json!({"signed_out": p.id()})),
+                Err(e) => fail(e),
+            }
+        }
+        ["ai-test", who] => {
+            let t0 = std::time::Instant::now();
+            let ask = "Reply only with JSON {\"ok\": true}.";
+            let r = match *who {
+                "deepseek" => aiweb::session(aiweb::Provider::DeepSeek).ok_or("DeepSeek: not signed in".to_string()).and_then(|t| deepseek::complete(&t, ask)).map(|t| (t, "DeepSeek")),
+                "mistral" => Err("Mistral: not ready yet (Le Chat's chat call is not mapped)".to_string()),
+                _ => aiweb::complete("You check a connection.", ask),
+            };
+            match r {
+                Ok((t, by)) => print(&json!({"ok": true, "by": by, "answer": t, "seconds": t0.elapsed().as_secs_f64()})),
+                Err(e) => fail(e),
+            }
+        }
+        ["ai-ask", rest @ ..] => {
+            let _c = util::Com::init();
+            let t0 = std::time::Instant::now();
+            let apps = apps::list().unwrap_or_default();
+            match aisearch::ask(&rest.join(" "), &apps) {
+                Ok(a) => print(&json!({"by": a.by, "note": a.note, "hits": a.hits.iter().map(|h| h.json()).collect::<Vec<_>>(), "seconds": t0.elapsed().as_secs_f64()})),
+                Err(e) => fail(e),
+            }
+        }
         ["run-hidden", secs, ..] => {
             // everything after SECS, options included, is the command line
             let i = a.all.iter().position(|x| x == "run-hidden").unwrap_or(0);

@@ -1087,6 +1087,9 @@ fn kind_glyph(kind: &str) -> u32 {
         "setting" => g::SETTINGS,
         "action" => g::POWER,
         "file" => g::DOC,
+        // AI search (a robot)
+        "ai" => 0xE99A,
+        "answer" => 0xE787,
         _ => g::SEARCH,
     }
 }
@@ -1185,7 +1188,8 @@ pub fn setting_state(m: &Model, id: &str) -> Option<bool> {
         "wifi" => st.wifi_radio,
         "bluetooth" => st.bt_radio,
         "proxy" => Some(st.proxy_on),
-        _ => None,
+        // the switches changed right in a search result (read from the registry when drawn)
+        id => rtbcore::setcat::toggle_state(id),
     }
 }
 
@@ -1204,7 +1208,7 @@ pub fn hit_detail(m: &Model, h: &rtbcore::search::Hit) -> String {
                 "bluetooth" => format!("Setting · {}", if st.bt_radio == Some(true) { "On" } else { "Off" }),
                 "brightness" => st.brightness.map(|b| format!("Setting · {b}%")).unwrap_or_else(|| "Setting".into()),
                 "proxy" => format!("Setting · {}", if st.proxy_on { st.proxy_server.as_str() } else { "Off" }),
-                _ => "Setting".into(),
+                id => rtbcore::setcat::detail(id).unwrap_or_else(|| "Setting".into()),
             }
         }
         "action" => "Power".into(),
@@ -1248,6 +1252,7 @@ pub fn draw_hit_icon(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCach
         "lock" => g::LOCK,
         "restart" => g::RESTART,
         "signout" => g::SIGNOUT,
+        id if h.kind == "setting" => rtbcore::setcat::glyph(id).unwrap_or(g::SETTINGS),
         _ => kind_glyph(h.kind),
     };
     cv.glyph(gl, r, gsize * 0.8, t.accent);

@@ -515,6 +515,21 @@ fn draw_field(cv: &Canvas, t: &Theme, m: &mut Model, field: R, rad: f32, size: f
     let ptr = if focused && typed { m.fptr.take() } else { None };
     let caret = m.caret && focused;
     crate::ui::field_body(cv, t, &mut m.query, ptr, tx, size, 400, t.text, false, focused, caret, s);
+    // a filter being typed (":se"): its rest in grey after the caret, Tab writes it out
+    if typed && focused && m.query.caret == m.query.len16() {
+        if let Some(rest) = rtbcore::search::filter_ghost(&m.query.text) {
+            let (tw, _) = cv.field_caret(&m.query.text, size, 400, 0, false);
+            let gw = cv.measure(&rest, size, 400);
+            let kw = cv.measure("Tab", 11.0 * s, 600) + 14.0 * s;
+            if tw + gw + kw + 12.0 * s < tx.w {
+                cv.text(&rest, R::new(tx.x + tw, tx.y, gw + 4.0 * s, tx.h), size, 400, Align::Left, t.text3);
+                let kh = (size * 1.25).round();
+                let k = R::new(tx.x + tw + gw + 8.0 * s, (tx.cy() - kh / 2.0).round(), kw, kh).snap();
+                cv.stroke_round(k, 5.0 * s, t.tile_border, 1.0);
+                cv.text("Tab", k, 11.0 * s, 600, Align::Center, t.text3);
+            }
+        }
+    }
     let mut right = field.r() - 8.0 * s;
     if typed && !m.query.text.is_empty() {
         let b = (field.h * 0.66).round();
@@ -574,6 +589,9 @@ fn results_h(cv: &Canvas, m: &Model, iw: f32, s: f32) -> f32 {
     if calc || top.is_some() {
         h += (84.0 * s).round();
     }
+    if let (Some(a), false) = (m.results.answer.as_ref().filter(|_| top.as_ref().is_some_and(|t| t.kind == "answer")), calc) {
+        h += answer_h(a, s) - (76.0 * s).round();
+    }
     if let Some(t) = top.as_ref().filter(|t| t.kind == "app" && !calc) {
         h += best_acts_h(cv, m, &t.target, iw, s);
     }
@@ -619,6 +637,14 @@ fn draw_results(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, ix
             sel_rect = Some(r);
         }
         y += card_h + (8.0 * s).round();
+    } else if let Some(a) = m.results.answer.clone().filter(|_| top.as_ref().is_some_and(|t| t.kind == "answer")) {
+        let r = R::new(ix, y, iw, answer_h(&a, s));
+        draw_answer(cv, t, m, &a, r, s);
+        hits.push((r, Hit::Result(0)));
+        if m.sel == 0 {
+            sel_rect = Some(r);
+        }
+        y += r.h + (8.0 * s).round();
     } else if let Some(top) = &top {
         let r = R::new(ix, y, iw, card_h);
         let armed = top.kind == "action" && m.armed.as_deref() == Some(top.target.as_str());
@@ -1233,7 +1259,94 @@ pub fn scoped(m: &Model) -> (Option<SHit>, Vec<(&'static str, Vec<SHit>)>) {
         2 => (None, vec![("Files", r.files.clone())]),
         3 => (None, vec![("Settings", r.settings.clone())]),
         4 => (None, vec![("Windows", r.windows.clone())]),
-        _ => (r.top().cloned(), result_groups(m).into_iter().map(|(n, v)| (n, v.into_iter().take(5).collect())).collect()),
+        _ => {
+            // an answer (calendar) takes the best match's place; everything found stays in the groups
+            let (top, mut groups): (Option<SHit>, Vec<(&'static str, Vec<SHit>)>) = match &r.answer {
+                Some(a) => {
+                    let all = [("Apps", &r.apps), ("Windows", &r.windows), ("Settings", &r.settings), ("Files", &r.files)];
+                    (Some(answer_hit(a)), all.into_iter().filter(|(_, v)| !v.is_empty()).map(|(n, v)| (n, v.iter().take(5).cloned().collect())).collect())
+                }
+                None => (r.top().cloned(), result_groups(m).into_iter().map(|(n, v)| (n, v.into_iter().take(5).collect())).collect()),
+            };
+            if let Some(row) = ai_row(m) {
+                let mut ai: Vec<SHit> = r.ai.clone();
+                ai.push(row);
+                // a sentence ("a game I had installed") or nothing else found: AI first
+                let sentence = m.results.query.split_whitespace().count() >= 3;
+                if sentence || !r.ai.is_empty() || (top.is_none() && groups.is_empty()) {
+                    groups.insert(0, ("AI", ai));
+                } else {
+                    groups.push(("AI", ai));
+                }
+            }
+            (top, groups)
+        }
+    }
+}
+
+/// The best-match stand-in for an answer card (Enter opens the calendar).
+fn answer_hit(a: &rtbcore::answers::Answer) -> SHit {
+    SHit { kind: "answer", title: a.title.clone(), detail: a.sub.clone(), target: a.kind.to_string(), score: 5000, matched: vec![] }
+}
+
+/// The "Ask AI" row (Shift+Enter): while it works, and what it said last.
+fn ai_row(m: &Model) -> Option<SHit> {
+    let q = m.results.query.trim();
+    if q.chars().count() < 2 || m.results.calc.is_some() {
+        return None;
+    }
+    let r = &m.results;
+    let (title, detail) = if r.ai_busy {
+        ("Asking AI\u{2026}".to_string(), r.ai_note.clone())
+    } else if !r.ai.is_empty() {
+        ("Ask AI again".to_string(), r.ai_note.clone())
+    } else if !r.ai_note.is_empty() {
+        ("Ask AI".to_string(), r.ai_note.clone())
+    } else {
+        (format!("Ask AI: \u{201c}{q}\u{201d}"), "Shift+Enter".to_string())
+    };
+    Some(SHit { kind: "ai", title, detail, target: "ask".into(), score: 0, matched: vec![] })
+}
+
+/// How tall the answer card is: two lines of date, then up to four occasions.
+fn answer_h(a: &rtbcore::answers::Answer, s: f32) -> f32 {
+    let n = a.lines.len().min(4) as f32;
+    ((76.0 + if n > 0.0 { 8.0 + n * 24.0 } else { 0.0 }) * s).round()
+}
+
+/// Today (Jalali, Gregorian, Hijri) and today's occasions, holidays in red; Enter or Calendar opens the calendar.
+fn draw_answer(cv: &Canvas, t: &Theme, m: &Model, a: &rtbcore::answers::Answer, r: R, s: f32) {
+    cv.fill_round(r, 14.0 * s, t.tile);
+    cv.stroke_round(r, 14.0 * s, if m.sel == 0 { t.accent.a(0.6) } else { t.tile_border }, 1.0);
+    if m.pressed == Some(Hit::Result(0)) {
+        cv.fill_round(r, 14.0 * s, t.hover);
+    }
+    let isz = (36.0 * s).round();
+    let ir = R::new(r.x + (16.0 * s).round(), r.y + (20.0 * s).round(), isz, isz);
+    cv.fill_round(ir, isz * 0.28, t.accent_soft);
+    cv.glyph(0xE787, ir, 17.0 * s, t.accent);
+    let b = R::new(r.r() - 112.0 * s, r.y + 22.0 * s, 98.0 * s, 32.0 * s).snap();
+    action_button(cv, t, b, "Calendar", true, s);
+    let tx = r.x + 68.0 * s;
+    let tw = b.x - tx - 10.0 * s;
+    // Persian lines read right to left, each kept at the card's left (the card is not mirrored)
+    let fa = |text: &str, x: f32, y: f32, w: f32, h: f32, size: f32, weight: u32, c: C| {
+        cv.text_font(text, R::new(x, y, w, h), Font::Fa, size, weight, Align::Left, c, true);
+    };
+    fa(&a.title, tx, r.y + 12.0 * s, tw, 28.0 * s, 17.0 * s, 600, t.text);
+    cv.text(&a.sub, R::new(tx, r.y + 43.0 * s, tw * 0.5, 22.0 * s), 12.5 * s, 400, Align::Left, t.text2);
+    let sw = cv.measure(&a.sub, 12.5 * s, 400);
+    fa(&a.hijri, tx + sw + 14.0 * s, r.y + 43.0 * s, tw - sw - 14.0 * s, 22.0 * s, 12.5 * s, 400, t.text2);
+    let mut y = r.y + 76.0 * s;
+    if !a.lines.is_empty() {
+        cv.fill(R::new(tx, y, r.r() - tx - 16.0 * s, 1.0), t.tile_border);
+        y += 8.0 * s;
+    }
+    for (text, holiday) in a.lines.iter().take(4) {
+        let c = if *holiday { t.danger } else { t.text };
+        cv.circle(tx + 4.0 * s, y + 12.0 * s, 2.5 * s, c, true, 0.0);
+        fa(text, tx + 14.0 * s, y, r.r() - tx - 30.0 * s, 24.0 * s, 13.0 * s, if *holiday { 600 } else { 400 }, c);
+        y += 24.0 * s;
     }
 }
 
@@ -1349,7 +1462,7 @@ pub fn draw_launcher(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCach
     // grows (smoothly) to fit them (Sajjad 2026-11-28: no recents, no buttons)
     let mut ch = pad + field_h + pad;
     if !empty {
-        ch += (12.0 * s).round() - pad + chip_h + (12.0 * s).round() + results_h(cv, m, pw - 2.0 * pad, s);
+        ch += (12.0 * s).round() + chip_h + (12.0 * s).round() + results_h(cv, m, pw - 2.0 * pad, s);
     }
     let top = if m.cfg.launcher_center { (h * 0.16).round() } else { 0.0 };
     let room = if m.cfg.launcher_center { bar_top - 12.0 * s - top } else { h * 0.78 };
@@ -1394,6 +1507,7 @@ fn main_label(h: &SHit) -> &'static str {
             _ => "Change",
         },
         "action" => "Do it",
+        "ai" => "Ask",
         _ => "Open",
     }
 }
