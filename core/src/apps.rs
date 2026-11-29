@@ -136,6 +136,75 @@ pub fn lnk_target(lnk: &str) -> Option<String> {
     }
 }
 
+/// Apps installed lately, newest first: (app id, seconds since it was installed). Start's "Recent" shows these
+/// (Sajjad 2026-11-29: «فقط اپ های نصب شده اخیر ... نه فایل های اخیر»). When an app came: a desktop app's Start
+/// menu shortcut was made (both Start menu folders), a Store app's data folder for this user was made
+/// (%LOCALAPPDATA%\Packages\<family>). Read only; a few ms.
+pub fn recently_installed(apps: &[App], n: usize) -> Vec<(String, u64)> {
+    let mut times: Vec<(String, u64)> = vec![];
+    let created = |p: &std::path::Path| p.metadata().ok().and_then(|m| m.created().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs());
+    // shortcuts by name (the AppsFolder name of a desktop app is its shortcut's name)
+    let mut stack: Vec<std::path::PathBuf> = ["APPDATA", "ProgramData"].iter().filter_map(|v| std::env::var(v).ok()).map(|b| std::path::Path::new(&b).join(r"Microsoft\Windows\Start Menu\Programs")).collect();
+    let mut seen = 0;
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            seen += 1;
+            if seen > 5000 {
+                break;
+            }
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk")) {
+                if let (Some(stem), Some(t)) = (p.file_stem(), created(&p)) {
+                    times.push((format!("lnk:{}", stem.to_string_lossy().to_lowercase()), t));
+                }
+            }
+        }
+    }
+    if let Ok(la) = std::env::var("LOCALAPPDATA") {
+        if let Ok(rd) = std::fs::read_dir(std::path::Path::new(&la).join("Packages")) {
+            for e in rd.flatten() {
+                if let Some(t) = created(&e.path()) {
+                    times.push((format!("pkg:{}", e.file_name().to_string_lossy().to_lowercase()), t));
+                }
+            }
+        }
+    }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    pick_new(apps, &times, now, n)
+}
+
+/// The pure part of `recently_installed`: `times` = ("lnk:<shortcut name>" | "pkg:<package family>", made at).
+/// Only the last 90 days; the apps Windows itself put there when the user's profile was made (the first day of
+/// all the packages) never count; no uninstallers or help links.
+pub fn pick_new(apps: &[App], times: &[(String, u64)], now: u64, n: usize) -> Vec<(String, u64)> {
+    const WINDOW: u64 = 90 * 86400;
+    let first_pkg = times.iter().filter(|(k, _)| k.starts_with("pkg:")).map(|(_, t)| *t).min().unwrap_or(0);
+    let mut out: Vec<(String, u64)> = vec![];
+    for a in apps {
+        let lname = a.name.to_lowercase();
+        if ["uninstall", "readme", "read me", "help", "website", "documentation", "release notes"].iter().any(|w| lname.contains(w)) {
+            continue;
+        }
+        let t = if a.packaged {
+            let fam = a.id.split('!').next().unwrap_or("").to_lowercase();
+            times.iter().find(|(k, _)| k.strip_prefix("pkg:") == Some(fam.as_str())).map(|(_, t)| *t).filter(|t| *t > first_pkg + 86400)
+        } else {
+            times.iter().filter(|(k, _)| k.strip_prefix("lnk:") == Some(lname.as_str())).map(|(_, t)| *t).min()
+        };
+        let Some(t) = t else { continue };
+        if t > now || now - t > WINDOW || out.iter().any(|(id, _)| *id == a.id) {
+            continue;
+        }
+        out.push((a.id.clone(), now - t));
+    }
+    out.sort_by_key(|(_, age)| *age);
+    out.truncate(n);
+    out
+}
+
 /// The folder that holds an app's program (desktop apps), for "Open file location".
 pub fn app_folder(a: &App) -> Option<String> {
     let p = if a.path.is_empty() { None } else { Some(a.path.clone()) }?;
@@ -307,6 +376,34 @@ mod tests {
         let p = resolve_known_folder("{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\notepad.exe").unwrap();
         assert!(p.to_lowercase().ends_with("\\system32\\notepad.exe"), "{p}");
         assert!(resolve_known_folder("Chrome").is_none());
+    }
+    #[test]
+    fn newly_installed_apps() {
+        let app = |name: &str, id: &str, packaged: bool| App { name: name.into(), id: id.into(), packaged, ..Default::default() };
+        let apps = vec![
+            app("Telegram", "Telegram.TelegramDesktop", false),
+            app("Uninstall Telegram", "u", false),
+            app("Calculator", "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App", true),
+            app("Claude", "Claude_pzs8sxrjxfjjc!Claude", true),
+            app("Old Tool", "old", false),
+            app("Never", "never", false),
+        ];
+        let day = 86400;
+        let now = 1_000 * day;
+        let times = vec![
+            ("lnk:telegram".to_string(), now - 2 * day),
+            ("lnk:uninstall telegram".to_string(), now - 2 * day),
+            // made with the profile, like every built-in package: not new
+            ("pkg:microsoft.windowscalculator_8wekyb3d8bbwe".to_string(), now - 10 * day),
+            ("pkg:microsoft.windowsstore_8wekyb3d8bbwe".to_string(), now - 10 * day),
+            ("pkg:claude_pzs8sxrjxfjjc".to_string(), now - 3600),
+            ("lnk:old tool".to_string(), now - 200 * day),
+        ];
+        let v = pick_new(&apps, &times, now, 4);
+        assert_eq!(v, vec![("Claude_pzs8sxrjxfjjc!Claude".to_string(), 3600), ("Telegram.TelegramDesktop".to_string(), 2 * day)]);
+        assert_eq!(pick_new(&apps, &times, now, 1).len(), 1);
+        // reads this PC (read only)
+        let _ = recently_installed(&apps, 4);
     }
 }
 

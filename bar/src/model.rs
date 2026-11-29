@@ -1146,6 +1146,8 @@ pub struct Model {
     pub tray: Vec<tray::TrayIcon>,
     pub icons: HashMap<String, Option<Image>>,
     pub recent: Vec<Recent>,
+    /// Start's "Recent": apps installed lately (id, seconds since), newest first; never files (Sajjad 2026-11-29)
+    pub new_apps: Vec<(String, u64)>,
     /// launcher: the search text (a real text box)
     pub query: crate::field::Field,
     /// the text as typed before a wrong-layout fix (the ↺ chip puts it back)
@@ -1274,6 +1276,7 @@ impl Model {
             tray: vec![],
             icons: HashMap::new(),
             recent: vec![],
+            new_apps: vec![],
             query: crate::field::Field::default(),
             undo: None,
             results: search::Results::default(),

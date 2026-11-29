@@ -49,6 +49,8 @@ const WM_FRAME: u32 = WM_APP + 24;
 /// a program picked by "Pin a program…" waits in PIN_PICK
 const WM_PINPICK: u32 = WM_APP + 25;
 static PIN_PICK: Mutex<Option<String>> = Mutex::new(None);
+/// Start's Recently added, read on the recent worker
+static NEW_APPS: Mutex<Option<Vec<(String, u64)>>> = Mutex::new(None);
 
 /// Work for the quick worker: read a page's data (bool: Bluetooth also looks for nearby devices), or run a change
 /// for row `key` and read the page again.
@@ -1569,8 +1571,14 @@ impl App {
     /// Read the recent files on a worker (Everything can take a moment); the page repaints when they arrive.
     fn load_recent(&self) {
         let slot = self.recent_slot.clone();
+        let apps = self.m.apps.clone();
         std::thread::spawn(move || {
             let _c = util::Com::init();
+            // Start's Recently added (apps), then the search page's recent files
+            let fresh = rtbcore::apps::recently_installed(&apps, RECENT_N);
+            if let Ok(mut g) = NEW_APPS.lock() {
+                *g = Some(fresh);
+            }
             let v = recent_files(RECENT_N);
             if let Ok(mut s) = slot.lock() {
                 *s = Some(v);
@@ -2216,12 +2224,8 @@ impl App {
                         }
                         launch_bg(id);
                         self.close_panel();
-                    } else if let Some(rc) = self.m.recent.get(self.m.sel.saturating_sub(pins.len())).cloned() {
-                        if second && !rc.target.is_empty() {
-                            reveal(&rc.target);
-                        } else {
-                            shell_open(&rc.lnk);
-                        }
+                    } else if let Some((id, _)) = self.m.new_apps.get(self.m.sel.saturating_sub(pins.len())).cloned() {
+                        launch_bg(&id);
                         self.close_panel();
                     }
                 }
@@ -2521,7 +2525,11 @@ impl App {
                 let id = m.apps.get(ai)?.id.clone();
                 app_rows(&id, m.cfg.on_start(&id), None)
             }
-            Hit::StartRecent(j) | Hit::Recent(j) => file_rows(m.recent.get(j)?),
+            Hit::StartRecent(j) => {
+                let id = m.new_apps.get(j)?.0.clone();
+                app_rows(&id, m.cfg.on_start(&id), None)
+            }
+            Hit::Recent(j) => file_rows(m.recent.get(j)?),
             // a search result: what Windows offers for its kind
             Hit::Result(i) => {
                 let h = flat_hits(m).get(i).cloned()?;
@@ -2858,7 +2866,14 @@ impl App {
                     }
                 }
             }
-            Hit::StartRecent(i) | Hit::Recent(i) => {
+            Hit::StartRecent(i) => {
+                if let Some((id, _)) = self.m.new_apps.get(i).cloned() {
+                    launch_bg(&id);
+                }
+                self.close_panel();
+                return;
+            }
+            Hit::Recent(i) => {
                 if let Some(rc) = self.m.recent.get(i).cloned() {
                     shell_open(&rc.lnk);
                 }
@@ -5480,6 +5495,14 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
         })
         .is_some(),
         WM_RECENT => with_app(|a| {
+            if let Some(v) = NEW_APPS.lock().ok().and_then(|mut g| g.take()) {
+                if v != a.m.new_apps {
+                    a.m.new_apps = v;
+                    if a.kind() == Some(PanelKind::Start) {
+                        a.paint_panel();
+                    }
+                }
+            }
             if let Some(v) = a.recent_slot.lock().ok().and_then(|mut s| s.take()) {
                 if v.iter().map(|r| &r.lnk).ne(a.m.recent.iter().map(|r| &r.lnk)) || v.iter().map(|r| &r.age).ne(a.m.recent.iter().map(|r| &r.age)) {
                     a.m.recent = v;
@@ -6067,7 +6090,7 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                     let n = a.folder_name(pin).map(|f| a.m.cfg.folder_apps(&f).len()).unwrap_or(0);
                     a.m.sel = home_nav(n, 0, a.m.sel, dir);
                 } else if start && !searching {
-                    a.m.sel = home_nav(start_pins(&a.m).len(), a.m.recent.len().min(RECENT_N), a.m.sel, dir);
+                    a.m.sel = home_nav(start_pins(&a.m).len(), a.m.new_apps.len().min(RECENT_N), a.m.sel, dir);
                 } else if searching && matches!(dir, Nav::Up | Nav::Down) {
                     let n = if !a.m.query.text.trim().is_empty() { flat_hits(&a.m).len().max(1) } else if kind == Some(PanelKind::Launcher) { 1 } else { a.m.recent.len().min(RECENT_N) };
                     a.m.sel = if dir == Nav::Down { (a.m.sel + 1).min(n.saturating_sub(1)) } else { a.m.sel.saturating_sub(1) };

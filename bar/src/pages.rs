@@ -302,6 +302,7 @@ fn icon_or_letter(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, 
 }
 
 /// "Downloads · 2 h": the folder (any script) and the age as separate runs.
+#[allow(dead_code)]
 fn detail_line(cv: &Canvas, t: &Theme, rc: &Recent, r: R, size: f32) {
     let aw = cv.measure(&rc.age, size, 400).ceil();
     if rc.folder.is_empty() {
@@ -1052,17 +1053,17 @@ fn draw_home(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, ix: f
         // long names wrap to a second line instead of being cut short
         cv.text_wrap(name, R::new(r.x + 3.0 * s, r.y + 52.0 * s, r.w - 6.0 * s, 32.0 * s), 12.0 * s, 400, t.text, 2);
     }
-    // recent files
+    // recently installed apps (never files: Sajjad 2026-11-29)
     let ry0 = gy + pin_rows(np) as f32 * ch + (14.0 * s).round();
-    heading(cv, t, R::new(ix + 4.0 * s, ry0, 200.0 * s, hh), "Recent", s);
+    heading(cv, t, R::new(ix + 4.0 * s, ry0, 200.0 * s, hh), "Recently added", s);
     let rows_y = ry0 + (34.0 * s).round();
     let col_w = (iw / 2.0).floor();
     let rh = (REC_H * s).round();
-    if m.recent.is_empty() {
-        cv.text("No recent files", R::new(ix + 4.0 * s, rows_y, iw, rh), 13.0 * s, 400, Align::Left, t.text3);
+    if m.new_apps.is_empty() {
+        cv.text("No new apps", R::new(ix + 4.0 * s, rows_y, iw, rh), 13.0 * s, 400, Align::Left, t.text3);
     }
-    let recent = m.recent.clone();
-    for (j, rc) in recent.iter().enumerate().take(RECENT_N) {
+    let fresh: Vec<(String, String, u64)> = m.new_apps.iter().filter_map(|(id, age)| m.apps.iter().find(|a| &a.id == id).map(|a| (id.clone(), a.name.clone(), *age))).collect();
+    for (j, (id, name, age)) in fresh.iter().enumerate().take(RECENT_N) {
         let i = np + j;
         let r = R::new(ix + (j % 2) as f32 * col_w, rows_y + (j / 2) as f32 * rh, col_w - 4.0 * s, rh - 2.0 * s).snap();
         let sel = m.sel == i;
@@ -1072,17 +1073,23 @@ fn draw_home(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, ix: f
         }
         let isz = (28.0 * s).round();
         let ir = R::new(r.x + (10.0 * s).round(), (r.cy() - isz / 2.0).round(), isz, isz);
-        let key = if rc.target.is_empty() { format!("file:{}", rc.lnk) } else { format!("file:{}", rc.target) };
-        match icons.get(cv, m, &key, isz as u32) {
-            Some(b) => cv.bitmap(&b, ir, 1.0),
-            None => cv.glyph(g::DOC, ir, 16.0 * s, t.text2),
-        }
+        icon_or_letter(cv, t, m, icons, &format!("app:{id}"), name, ir, s);
         let tx = ir.r() + 12.0 * s;
-        cv.text(&rc.name, R::new(tx, r.y + 7.0 * s, r.r() - tx - 8.0 * s, 19.0 * s), 13.0 * s, 500, Align::Left, t.text);
-        detail_line(cv, t, rc, R::new(tx, r.y + 26.0 * s, r.r() - tx - 8.0 * s, 17.0 * s), 11.5 * s);
+        cv.text(name, R::new(tx, r.y + 7.0 * s, r.r() - tx - 8.0 * s, 19.0 * s), 13.0 * s, 500, Align::Left, t.text);
+        cv.text(&installed_ago(*age), R::new(tx, r.y + 26.0 * s, r.r() - tx - 8.0 * s, 17.0 * s), 11.5 * s, 400, Align::Left, t.text3);
         hits.push((r, Hit::StartRecent(j)));
     }
     (hits, sel_rect)
+}
+
+/// "Installed today", "Installed yesterday", "Installed 5 days ago" (Start's Recently added rows).
+pub fn installed_ago(secs: u64) -> String {
+    match secs / 86400 {
+        0 => "Installed today".into(),
+        1 => "Installed yesterday".into(),
+        d if d < 14 => format!("Installed {d} days ago"),
+        d => format!("Installed {} weeks ago", d / 7),
+    }
 }
 
 /// All apps: back button, A-Z list in two columns with letter headings, or the letter grid.

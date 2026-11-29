@@ -99,6 +99,11 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
     }
     m.clock = datetime::now();
     m.recent = recent_files(crate::pages::RECENT_N);
+    m.new_apps = rtbcore::apps::recently_installed(&m.apps, crate::pages::RECENT_N);
+    // a PC with nothing new: the newest of the pins stand in, so the shot shows the rows
+    if m.new_apps.is_empty() {
+        m.new_apps = m.apps.iter().take(3).enumerate().map(|(i, a)| (a.id.clone(), [3600u64, 2 * 86400, 9 * 86400][i])).collect();
+    }
     m.searches = load_searches();
     if let Some((name, v)) = &o.activity {
         let now = std::time::Instant::now();
