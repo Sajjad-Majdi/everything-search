@@ -519,7 +519,6 @@ pub enum AiState {
 pub enum EditField {
     AiPrompt,
     Key,
-    Relay,
     /// Quick Settings Wi-Fi page: the security key / a hidden network's name
     WifiPass,
     WifiSsid,
@@ -536,7 +535,7 @@ impl EditField {
             EditField::AiPrompt => 300,
             EditField::WifiSsid => 32,
             EditField::WifiPass => 63,
-            EditField::Key | EditField::Relay => 300,
+            EditField::Key => 300,
         }
     }
 }

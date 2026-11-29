@@ -43,7 +43,7 @@ fn main() {
     }
     if let Some(who) = val("--ai-login").or_else(|| val("--ai-logout")) {
         let Some(p) = rtbcore::aiweb::Provider::parse(&who) else { std::process::exit(2) };
-        let ok = if flag("--ai-login") { rtbcore::ailogin::run(Some(p), false, None).is_ok() } else { rtbcore::ailogin::forget(p).is_ok() };
+        let ok = if flag("--ai-login") { rtbcore::ailogin::run(Some(p), None).is_ok() } else { rtbcore::ailogin::forget(p).is_ok() };
         std::process::exit(if ok { 0 } else { 1 });
     }
     if let Some(out) = val("--shot") {

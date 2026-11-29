@@ -44,7 +44,7 @@ enum Row {
     /// slider index, icon, label, value 0..100, the text for 0
     Slider(usize, u32, &'static str, u8, &'static str),
     Accent,
-    /// text box (0 the Gemini key, 1 the relay), icon, label, the text shown while it is empty
+    /// text box (0 the Gemini key), icon, label, the text shown while it is empty
     Field(u8, u32, &'static str, &'static str),
     /// icon, label, a dim detail after it, buttons (text, what a click does, accent coloured)
     Buttons(u32, String, String, Vec<(&'static str, Hit, bool)>),
@@ -71,13 +71,13 @@ pub fn provider_name(id: &str) -> &'static str {
 }
 
 /// The AI search sign-ins kept on this PC, as `rtb ai-status` shows them: (provider id, what its row says). The sites
-/// give no account name to the app, so the row says it is signed in (and when a site cannot answer searches yet).
+/// give no account name to the app, so the row says it is signed in.
 pub fn ai_accounts() -> Vec<(String, String)> {
     let st = rtbcore::aiweb::status();
     ["deepseek", "mistral"]
         .into_iter()
         .filter(|p| st[*p]["signed_in"].as_bool() == Some(true))
-        .map(|p| (p.to_string(), if st[p]["ready"].as_bool() == Some(true) { "Signed in" } else { "Signed in \u{00b7} not used by search yet" }.to_string()))
+        .map(|p| (p.to_string(), "Signed in".to_string()))
         .collect()
 }
 
@@ -170,7 +170,7 @@ fn page(m: &Model, sec: u8) -> Vec<Group> {
             vec![
                 Group { name: Some("Search"), rows: account_rows(m) },
                 Group { name: Some("Wallpapers"), rows: wall },
-                Group { name: Some("Own key"), rows: vec![Row::Field(0, 0xE8D7, "Gemini key", "Paste your key"), Row::Field(1, g::GLOBE, "Relay", "Optional")] },
+                Group { name: Some("Own key"), rows: vec![Row::Field(0, 0xE8D7, "Gemini key", "Paste your key")] },
             ]
         }
     }
@@ -486,18 +486,13 @@ fn draw_row(cv: &Canvas, t: &Theme, m: &mut Model, row: &Row, rr: R, card: R, s:
             let fw = 240.0 * s;
             let r = R::new(rr.r() - fw, (rr.y + 8.0 * s).round(), fw, (rr.h - 16.0 * s).round());
             label(cv, t, rr, *glyph, text, "", r.x - 10.0 * s, s);
-            let which = if *k == 0 { EditField::Key } else { EditField::Relay };
+            let which = EditField::Key;
             let editing = matches!(&m.edit, Some((f, _)) if *f == which);
             let fk = m.fx.get(&format!("sf:{k}"), if editing { 1.0 } else { 0.0 }, 0.15);
             cv.fill_round(r, 10.0 * s, t.field);
             cv.stroke_round(r, 10.0 * s, t.field_border.mix(t.accent.a(0.7), fk), 1.0);
-            let (relay, _) = rtbcore::aiwall::relay_saved();
-            let shown = if *k == 0 {
-                if m.ai_key { "Saved \u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}".to_string() } else { String::new() }
-            } else {
-                relay.clone()
-            };
-            let clear = if *k == 0 { m.ai_key } else { !relay.is_empty() };
+            let shown = if m.ai_key { "Saved \u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}".to_string() } else { String::new() };
+            let clear = m.ai_key;
             let tr = R::new(r.x + 10.0 * s, r.y, r.w - if clear { 40.0 * s } else { 20.0 * s }, r.h);
             crate::ui::edit_text(cv, t, m, which, tr, 12.5 * s, &shown, placeholder, s);
             hits.push((r, Hit::SetField(*k)));

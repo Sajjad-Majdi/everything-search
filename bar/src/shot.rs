@@ -118,6 +118,7 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
     }
     let mut mo = crate::ui::Motion::default();
     let (mut maxed, mut foldk) = (false, None);
+    let mut ai_fail = 0u8;
     for (k, v) in &o.sets {
         let n: f32 = v.parse().unwrap_or(0.0);
         match k.as_str() {
@@ -159,6 +160,8 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
                     m.ai_accounts.push(("mistral".to_string(), "Signed in".to_string()));
                 }
             }
+            // aifail=1: AI search did not answer (its one plain line under "Ask AI"); 2: nobody signed in
+            "aifail" => ai_fail = n as u8,
             "moved" => m.cfg.isl_pos[APPS] = (n > 0.0).then_some((0.5, 0.2)),
             "keep" => m.cfg.hide_on_max = n <= 0.0,
             // VPN tiles as if these apps were here (nothing is read or switched): Windscribe on, OpenVPN
@@ -193,6 +196,11 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
     if !m.query.text.is_empty() {
         m.run_search(true, true);
         m.sel = o.sel;
+    }
+    match ai_fail {
+        1 => m.results.ai_note = rtbcore::aiweb::NO_ANSWER.into(),
+        2 => m.results.ai_note = rtbcore::aiweb::NEEDS_SIGN_IN.into(),
+        _ => {}
     }
     let t = Theme::new(m.dark(), m.accent(), m.cfg.strength, m.cfg.transp);
     let s = o.scale;

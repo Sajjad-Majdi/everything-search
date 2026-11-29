@@ -1541,12 +1541,6 @@ impl App {
             }
             EditField::WifiPass => self.m.qpass = b,
             EditField::WifiSsid => self.m.qssid = b,
-            EditField::Relay => {
-                let (_, header) = rtbcore::aiwall::relay_saved();
-                if let Err(e) = rtbcore::aiwall::set_relay(&b, &header, None) {
-                    taskbar::log(&format!("relay: {e}"));
-                }
-            }
         }
     }
 
@@ -2253,7 +2247,7 @@ impl App {
             return;
         }
         if !rtbcore::aiweb::available() {
-            self.m.results.ai_note = "Sign in first: Settings \u{203a} AI".into();
+            self.m.results.ai_note = rtbcore::aiweb::NEEDS_SIGN_IN.into();
             if self.m.clock_only {
                 self.m.results.ai_note = "Sign in to DeepSeek in the window that opens, then ask again".into();
                 self.ai_sign(rtbcore::aiweb::Provider::DeepSeek, true);
@@ -2262,7 +2256,7 @@ impl App {
             return;
         }
         self.m.results.ai_busy = true;
-        self.m.results.ai_note = if rtbcore::aiweb::signed_in(rtbcore::aiweb::Provider::DeepSeek) { "DeepSeek".into() } else { "Gemini".into() };
+        self.m.results.ai_note = String::new();
         let apps = self.m.apps.clone();
         std::thread::spawn(move || {
             let _c = util::Com::init();
@@ -2789,7 +2783,6 @@ impl App {
             Hit::QueryText if self.searching() && self.m.renaming.is_none() => Some(None),
             Hit::QAiField => Some(Some(EditField::AiPrompt)),
             Hit::SetField(0) => Some(Some(EditField::Key)),
-            Hit::SetField(1) => Some(Some(EditField::Relay)),
             Hit::QField(0) => Some(Some(EditField::WifiPass)),
             Hit::QField(1) => Some(Some(EditField::WifiSsid)),
             _ => None,
@@ -2818,7 +2811,6 @@ impl App {
         let start = match which {
             EditField::AiPrompt => self.m.ai_prompt.clone(),
             EditField::Key => String::new(),
-            EditField::Relay => rtbcore::aiwall::relay_saved().0,
             EditField::WifiPass => self.m.qpass.clone(),
             EditField::WifiSsid => self.m.qssid.clone(),
         };
@@ -3349,7 +3341,7 @@ impl App {
                 }
             }
             Hit::QAiError => {
-                // the fix is in Settings > AI (switch, key, relay)
+                // the fix is in Settings > AI (switch, key)
                 if !(self.m.ai_on && (self.m.ai_key || !self.m.ai_gemini)) {
                     self.m.set_sec = crate::setpage::SEC_AI;
                     self.open_panel(PanelKind::Settings, bar);
@@ -3373,14 +3365,10 @@ impl App {
                 self.paint_panel();
                 return;
             }
-            Hit::SetField(k) => self.focus_edit(if k == 0 { EditField::Key } else { EditField::Relay }),
-            Hit::SetClear(k) => {
-                if k == 0 {
-                    rtbcore::aiwall::clear_key();
-                    self.m.ai_key = false;
-                } else {
-                    let _ = rtbcore::aiwall::set_relay("", "", Some(""));
-                }
+            Hit::SetField(_) => self.focus_edit(EditField::Key),
+            Hit::SetClear(_) => {
+                rtbcore::aiwall::clear_key();
+                self.m.ai_key = false;
                 self.m.edit = None;
             }
             Hit::QBgFit => {
@@ -5637,9 +5625,12 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             match r {
                 Ok((hits, note, by)) => {
                     a.m.results.ai = hits;
-                    a.m.results.ai_note = if note.is_empty() { by } else { format!("{by} \u{00b7} {note}") };
+                    // the AI's own short note; never which AI answered
+                    let _ = by;
+                    a.m.results.ai_note = note;
                 }
-                Err(e) => a.m.results.ai_note = e,
+                // one plain line (the reason is in the log)
+                Err(e) => a.m.results.ai_note = rtbcore::aiweb::plain(&e),
             }
             a.m.shown = usize::MAX;
             if a.searching() {
