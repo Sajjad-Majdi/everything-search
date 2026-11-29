@@ -39,6 +39,13 @@ impl WinKey {
     pub fn feed_at(&mut self, vk: u32, down: bool, injected: bool, t: u32) -> Decision {
         let is_win = vk == VK_LWIN.0 as u32 || vk == VK_RWIN.0 as u32;
         if injected {
+            // another program's hook ate the real key of a Win combo and sent its own key instead (Rust File
+            // Explorer's Win+E helper swallows E and sends 0xE8; Sajjad 2026-11-29: Win+E opened our Start). Any
+            // key sent while Win is held makes it a combo. Our own mask key is only sent after Win is let go, or
+            // when the press is already a combo, so it never counts wrongly. A sent Win key itself changes nothing.
+            if !is_win && down && self.down {
+                self.other = true;
+            }
             return Decision::Pass;
         }
         if is_win {
@@ -255,13 +262,56 @@ mod tests {
         assert_eq!(w.feed_at(WIN, false, false, 70_100), Decision::Pass);
     }
     #[test]
-    fn injected_keys_are_ignored() {
+    fn injected_keys() {
         let mut w = WinKey::default();
         w.feed(WIN, true, false);
-        w.feed(0xE8, true, true); // our own mask key
+        assert_eq!(w.feed(WIN, false, false), Decision::OpenLauncher);
+        // our own mask key comes after the release: the next tap still opens
+        w.feed(0xE8, true, true);
+        w.feed(0xE8, false, true);
+        w.feed(WIN, true, false);
         assert_eq!(w.feed(WIN, false, false), Decision::OpenLauncher);
         // a key up without a down never opens
         assert_eq!(w.feed(WIN, false, false), Decision::Pass);
+        // a sent Win key (virtual desktop switch: Ctrl+Win+arrow) is not a press of ours
+        w.feed(WIN, true, true);
+        assert_eq!(w.feed(WIN, false, true), Decision::Pass);
+    }
+    #[test]
+    fn combo_eaten_by_another_hook() {
+        // Rust File Explorer's helper swallows E of Win+E and sends 0xE8 down + up while Win is held
+        let mut w = WinKey::default();
+        w.feed(WIN, true, false);
+        w.feed(0xE8, true, true);
+        w.feed(0xE8, false, true);
+        assert_eq!(w.feed(WIN, false, false), Decision::Pass);
+        // and the next lone tap opens again
+        w.feed(WIN, true, false);
+        assert_eq!(w.feed(WIN, false, false), Decision::OpenLauncher);
+    }
+    #[test]
+    fn every_win_combo_passes() {
+        // Win+E, Win+D, Win+R, Win+Tab, Win+Shift+S, Win+Left, Win+V, Win+period, Win+Ctrl+D
+        for keys in [&[0x45u32][..], &[0x44], &[0x52], &[0x09], &[0xA0, 0x53], &[0x25], &[0x56], &[0xBE], &[0xA2, 0x44]] {
+            let mut w = WinKey::default();
+            w.feed(WIN, true, false);
+            for &k in keys {
+                w.feed(k, true, false);
+            }
+            for &k in keys.iter().rev() {
+                w.feed(k, false, false);
+            }
+            assert_eq!(w.feed(WIN, false, false), Decision::Pass, "{keys:?}");
+        }
+        // Win let go before the other key: still a combo
+        let mut w = WinKey::default();
+        w.feed(WIN, true, false);
+        w.feed(0x45, true, false);
+        assert_eq!(w.feed(WIN, false, false), Decision::Pass);
+        w.feed(0x45, false, false);
+        // the right Win key alone opens like the left one
+        w.feed(0x5C, true, false);
+        assert_eq!(w.feed(0x5C, false, false), Decision::OpenLauncher);
     }
 }
 
