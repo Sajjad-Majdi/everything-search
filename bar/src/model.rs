@@ -83,9 +83,23 @@ fn cfg_path() -> std::path::PathBuf {
 
 impl Config {
     pub fn load() -> (Config, bool) {
-        let Ok(s) = std::fs::read_to_string(cfg_path()) else { return (Config::default(), false) };
-        let Ok(v) = serde_json::from_str::<Value>(&s) else { return (Config::default(), false) };
-        (Config::from_json(&v), true)
+        let path = cfg_path();
+        // a file held open by another program for a moment (a virus scan at sign-in) is tried again; a broken one
+        // falls back to the copy of the last good save. Never the defaults over a file that exists: they would
+        // replace the user's pins at the next save (Sajjad 2026-11-29: pins gone after a restart)
+        for (i, p) in [path.clone(), path.clone(), path.clone(), path.with_extension("json.bak")].iter().enumerate() {
+            if let Some(v) = std::fs::read_to_string(p).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()).filter(|v| v.is_object()) {
+                if i > 0 {
+                    rtbcore::taskbar::log(&format!("settings read on try {} ({})", i + 1, p.display()));
+                }
+                return (Config::from_json(&v), true);
+            }
+            if !path.exists() && !path.with_extension("json.bak").exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        }
+        (Config::default(), false)
     }
 
     /// The settings in a bar.json (older files too: what they lack keeps its default).
@@ -151,7 +165,23 @@ impl Config {
     }
 
     pub fn save(&self) {
-        let _ = util::write_atomic(&cfg_path(), serde_json::to_string_pretty(&self.to_json()).unwrap_or_default().as_bytes());
+        let data = serde_json::to_string_pretty(&self.to_json()).unwrap_or_default();
+        let path = cfg_path();
+        // a failed save used to be dropped silently (the file held open by another program): tried again, logged
+        let mut last = Ok(());
+        for _ in 0..5 {
+            last = util::write_atomic(&path, data.as_bytes());
+            if last.is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(60));
+        }
+        match last {
+            Ok(()) => {
+                let _ = util::write_atomic(&path.with_extension("json.bak"), data.as_bytes());
+            }
+            Err(e) => rtbcore::taskbar::log(&format!("settings NOT saved: {e}")),
+        }
     }
 
     /// The settings as bar.json holds them.
@@ -664,6 +694,22 @@ pub fn is_folder(path: &str) -> bool {
     })
 }
 
+/// The path pin of a running program ("path:C:\\...\\x.exe"), when it is a plain program of its own (not a host of
+/// other apps' windows, like the Store apps' frame host).
+pub fn exe_pin(exe: &str) -> Option<String> {
+    let l = exe.to_lowercase();
+    let name = l.rsplit(['\\', '/']).next().unwrap_or(&l);
+    let host = matches!(name, "applicationframehost.exe" | "explorer.exe" | "rundll32.exe" | "dllhost.exe" | "svchost.exe" | "conhost.exe" | "openconsole.exe" | "rusttaskbar.exe");
+    (l.ends_with(".exe") && l.contains(':') && !host).then(|| format!("{PATH_PIN}{exe}"))
+}
+
+/// A pin's name when its app is not in the list (yet): the last part of its id.
+pub fn lost_pin_name(id: &str) -> String {
+    let tail = id.rsplit(['\\', '!']).next().unwrap_or(id);
+    let tail = tail.strip_suffix(".exe").unwrap_or(tail);
+    tail.rsplit('.').next().filter(|t| !t.is_empty()).unwrap_or(tail).to_string()
+}
+
 /// Pinned apps in the user's order, then open apps that are not pinned, in opening order.
 /// `monitor`: only windows on that monitor count (each bar shows its own screen's windows).
 pub fn dock(pins: &[String], apps: &[App], wins: &[WinInfo], fg: isize, monitor: Option<isize>) -> Vec<DockItem> {
@@ -681,6 +727,19 @@ pub fn dock(pins: &[String], apps: &[App], wins: &[WinInfo], fg: isize, monitor:
                 let mut it = DockItem { key: path.to_lowercase(), name: path_pin_name(path), icon: format!("exe:{path}"), app_id: Some(p.clone()), pinned: true, folder: is_folder(path), ..Default::default() };
                 for (i, w) in wins.iter().enumerate() {
                     if !used[i] && w.exe.eq_ignore_ascii_case(path) {
+                        used[i] = true;
+                        it.windows.push(w.hwnd);
+                        it.active |= w.hwnd == fg;
+                        it.attention |= w.attention;
+                    }
+                }
+                out.push(it);
+            } else if !p.starts_with(FOLDER) {
+                // never dropped from sight (Sajjad 2026-11-29: pins seemed gone after a restart): the app list may
+                // not hold it yet at sign-in; it shows with the shell's icon for its id and starts the same way
+                let mut it = DockItem { key: p.clone(), name: lost_pin_name(p), icon: format!("app:{p}"), app_id: Some(p.clone()), pinned: true, ..Default::default() };
+                for (i, w) in wins.iter().enumerate() {
+                    if !used[i] && (w.group == *p || (!w.aumid.is_empty() && w.aumid == *p)) {
                         used[i] = true;
                         it.windows.push(w.hwnd);
                         it.active |= w.hwnd == fg;
@@ -723,7 +782,9 @@ pub fn dock(pins: &[String], apps: &[App], wins: &[WinInfo], fg: isize, monitor:
                     None if !w.exe.is_empty() => format!("exe:{}", w.exe),
                     None => format!("hwnd:{}", w.hwnd),
                 };
-                extra.push(DockItem { key: w.group.clone(), name, icon, app_id: app.map(|a| a.id.clone()), windows: vec![w.hwnd], active: w.hwnd == fg, attention: w.attention, pinned: false, folder: false });
+                // a program no app lists (a portable exe: Sajjad's self-contained v2rayN) can be pinned by its path
+                let app_id = app.map(|a| a.id.clone()).or_else(|| exe_pin(&w.exe));
+                extra.push(DockItem { key: w.group.clone(), name, icon, app_id, windows: vec![w.hwnd], active: w.hwnd == fg, attention: w.attention, pinned: false, folder: false });
             }
         }
     }
@@ -1456,6 +1517,27 @@ mod tests {
         let d = dock(&["x".into()], &apps, &wins, 0, Some(2));
         assert_eq!(d.len(), 1);
         assert!(d[0].windows.is_empty());
+    }
+    #[test]
+    fn pins_never_vanish_and_portable_programs_pin_by_path() {
+        let w = |h: isize, group: &str, exe: &str| WinInfo { hwnd: h, group: group.into(), exe: exe.into(), monitor: 1, ..Default::default() };
+        let v2 = r"D:\Portable\v2rayN\v2rayN.exe";
+        let wins = vec![w(20, &v2.to_lowercase(), v2)];
+        // the app list is empty (not read yet at sign-in): the pin still shows, under its id's last part
+        let d = dock(&["Telegram.TelegramDesktop".into()], &[], &wins, 0, None);
+        assert_eq!(d[0].name, "TelegramDesktop");
+        assert!(d[0].pinned && d[0].icon == "app:Telegram.TelegramDesktop");
+        // a running program no app lists can be pinned by its path ...
+        assert_eq!(d[1].app_id.as_deref(), Some(r"path:D:\Portable\v2rayN\v2rayN.exe"));
+        // ... and pinned, it shows as running and opens by its path
+        let d = dock(&[format!("{PATH_PIN}{v2}")], &[], &wins, 20, None);
+        assert_eq!(d.len(), 1);
+        assert_eq!((d[0].name.as_str(), d[0].windows.as_slice(), d[0].active), ("v2rayN", &[20isize][..], true));
+        assert_eq!(d[0].icon, format!("exe:{v2}"));
+        // hosts of other apps' windows are never pinned by their path
+        assert_eq!(exe_pin(r"C:\Windows\System32\ApplicationFrameHost.exe"), None);
+        assert_eq!(exe_pin(r"C:\Windows\explorer.exe"), None);
+        assert_eq!(lost_pin_name("Claude_pzs8sxrjxfjjc!Claude"), "Claude");
     }
     #[test]
     fn start_folders() {

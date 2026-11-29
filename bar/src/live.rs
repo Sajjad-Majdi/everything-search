@@ -46,6 +46,9 @@ const WM_VDESK: u32 = WM_APP + 22;
 const WM_CALDATA: u32 = WM_APP + 23;
 /// one motion frame, posted by the frame clock thread once per compositor frame
 const WM_FRAME: u32 = WM_APP + 24;
+/// a program picked by "Pin a program…" waits in PIN_PICK
+const WM_PINPICK: u32 = WM_APP + 25;
+static PIN_PICK: Mutex<Option<String>> = Mutex::new(None);
 
 /// Work for the quick worker: read a page's data (bool: Bluetooth also looks for nearby devices), or run a change
 /// for row `key` and read the page again.
@@ -2322,6 +2325,7 @@ impl App {
             CtxAct::PinBar(id) => {
                 if !self.m.cfg.pins.contains(&id) {
                     self.m.cfg.pins.push(id);
+                    self.m.cfg.pins_set = true;
                     self.m.cfg.save();
                 }
                 for i in 0..self.bars.len() {
@@ -2331,6 +2335,7 @@ impl App {
             }
             CtxAct::UnpinBar(id) => {
                 self.m.cfg.pins.retain(|p| *p != id);
+                self.m.cfg.pins_set = true;
                 self.m.cfg.save();
                 for i in 0..self.bars.len() {
                     self.paint_bar(i);
@@ -3491,6 +3496,7 @@ impl App {
                 if let Some(id) = item.as_ref().and_then(|d| d.app_id.clone()) {
                     if !self.m.cfg.pins.contains(&id) {
                         self.m.cfg.pins.push(id);
+                        self.m.cfg.pins_set = true;
                         self.m.cfg.save();
                     }
                 }
@@ -3498,8 +3504,24 @@ impl App {
             MenuAct::Unpin => {
                 if let Some(id) = item.as_ref().and_then(|d| d.app_id.clone()) {
                     self.m.cfg.pins.retain(|p| *p != id);
+                    self.m.cfg.pins_set = true;
                     self.m.cfg.save();
                 }
+            }
+            MenuAct::PinProgram => {
+                // Windows' picker on a worker (it blocks); the pick comes back as WM_PINPICK
+                std::thread::spawn(|| {
+                    let _c = util::Com::init();
+                    if let Some(p) = settings::pick_file("Programs", "*.exe;*.lnk;*.bat;*.cmd") {
+                        if let Ok(mut g) = PIN_PICK.lock() {
+                            *g = Some(p);
+                        }
+                        let h = HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _);
+                        unsafe {
+                            let _ = PostMessageW(Some(h), WM_PINPICK, WPARAM(0), LPARAM(0));
+                        }
+                    }
+                });
             }
             MenuAct::RunAdmin => {
                 if let Some(d) = &item {
@@ -4707,8 +4729,11 @@ fn shell_bg(verb: &'static str, target: Vec<u16>) {
     std::thread::spawn(move || {
         let _c = util::Com::init();
         let v = util::wide(verb);
+        // a program by its path (a portable app pinned by its exe) starts in its own folder, like from Explorer
+        let t = String::from_utf16_lossy(&target[..target.iter().position(|&c| c == 0).unwrap_or(target.len())]);
+        let dir = if t.to_lowercase().ends_with(".exe") { std::path::Path::new(&t).parent().map(|d| util::wide(&d.to_string_lossy())) } else { None };
         unsafe {
-            windows::Win32::UI::Shell::ShellExecuteW(None, PCWSTR(v.as_ptr()), PCWSTR(target.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+            windows::Win32::UI::Shell::ShellExecuteW(None, PCWSTR(v.as_ptr()), PCWSTR(target.as_ptr()), PCWSTR::null(), dir.as_ref().map(|d| PCWSTR(d.as_ptr())).unwrap_or(PCWSTR::null()), SW_SHOWNORMAL);
         }
     });
 }
@@ -5511,6 +5536,18 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             } else {
                 a.open_panel(PanelKind::Start, bar);
             }
+        })
+        .is_some(),
+        WM_PINPICK => with_app(|a| {
+            let Some(p) = PIN_PICK.lock().ok().and_then(|mut g| g.take()) else { return };
+            // a program that is a listed app pins that app (its shortcut, its icon); anything else by its path
+            let id = dnd::pin_for(&p, &a.m.apps);
+            if !a.m.cfg.pins.contains(&id) {
+                a.m.cfg.pins.push(id);
+                a.m.cfg.pins_set = true;
+                a.m.cfg.save();
+            }
+            a.paint_all();
         })
         .is_some(),
         WM_CALDATA => with_app(|a| {

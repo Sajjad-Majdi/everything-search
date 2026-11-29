@@ -2127,6 +2127,8 @@ pub enum MenuAct {
     CloseWins,
     /// a Store app's own settings page
     AppSettings,
+    /// pin any program (a portable .exe) picked in Windows' file picker
+    PinProgram,
 }
 
 /// Menus of the bar itself: the language list, the empty bar, the clock.
@@ -2159,6 +2161,7 @@ pub fn bar_menu(kind: BarMenu, m: &Model) -> Vec<(String, u32, MenuAct)> {
         BarMenu::Bar => vec![
             ("Task Manager".into(), 0xE9D9, MenuAct::TaskManager),
             ("Show desktop".into(), 0xE7F4, MenuAct::ShowDesktop),
+            ("Pin a program…".into(), g::PIN, MenuAct::PinProgram),
             ("Rust Taskbar settings".into(), g::SETTINGS, MenuAct::BarSettings),
         ],
         // only what people really use from Windows' Win+X list

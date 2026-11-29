@@ -1012,6 +1012,26 @@ pub fn next_wallpaper(mode: Mode) -> Res<Value> {
     Ok(json!({"next": true}))
 }
 
+/// Windows' own picker for one file of the given kinds (`spec` like "*.exe;*.lnk"); blocking, run it on a worker
+/// thread with COM.
+pub fn pick_file(name: &str, spec: &str) -> Option<String> {
+    use windows::Win32::System::Com::*;
+    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+    use windows::Win32::UI::Shell::*;
+    unsafe {
+        let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let opts = d.GetOptions().ok()?;
+        // FOS_NODEREFERENCELINKS: a picked shortcut stays a shortcut (its own icon and arguments)
+        d.SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_NODEREFERENCELINKS).ok()?;
+        let (n, sp) = (wide(name), wide(spec));
+        let f = [COMDLG_FILTERSPEC { pszName: PCWSTR(n.as_ptr()), pszSpec: PCWSTR(sp.as_ptr()) }];
+        let _ = d.SetFileTypes(&f);
+        d.Show(None).ok()?;
+        let item = d.GetResult().ok()?;
+        item.GetDisplayName(SIGDN_FILESYSPATH).ok().map(take_pwstr)
+    }
+}
+
 /// Windows' own picker for one picture or one folder (blocking: run it on a worker thread with COM).
 pub fn pick_path(folder: bool) -> Option<String> {
     use windows::Win32::System::Com::*;
