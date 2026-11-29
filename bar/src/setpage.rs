@@ -1,178 +1,227 @@
-//! Rust Taskbar's own settings page (Sajjad, 2026-11-28: «نمیتونستی بهتر طراحی کنی؟ ... اسلایدر ... آیکون‌های
-//! مرتبط ... بدون خوندن بتونه بفهمه چی چیه»). The on/off card on top, then cards in two columns: Appearance and
-//! Live meter on the left, Layout and AI wallpapers on the right. Every row has its own icon; the colour strength
-//! and the transparency are sliders; the theme is three small pictures of the bar. On a narrow screen the cards
-//! stack in one column, and a page taller than the screen scrolls.
+//! Rust Taskbar's own Settings window (round 13, Sajjad 2026-11-29: «کل صفحه تنظیمات رو ... از نو طراحی بکنین ...
+//! 4-5 تا گزینه ... هر بخش کلیک بکنین برید تنظیمات همون چیز»). One glass window of a fixed size: the five sections
+//! listed on the left (the open one on a plate that glides to it), the open section's page on the right (a new page
+//! slides in), the on/off card at the bottom of the list. Bar settings show live on the real bar under the window,
+//! so the page draws no pictures of the bar. Layout is never mirrored; only Persian text runs right to left.
 use crate::gfx::*;
 use crate::model::*;
 use crate::theme::Theme;
-use crate::ui::{ACCENTS, Hit, glass, g, switch_fx};
+use crate::ui::{ACCENTS, Hit, g, glass, quick_tiles, switch_fx};
+use windows::Win32::Graphics::Direct2D::ID2D1Image;
 
-const ROW: f32 = 52.0;
-const CARD_HEAD: f32 = 42.0;
-const THEME_ROW: f32 = 104.0;
+/// The sections, top to bottom: icon, name.
+pub const SECTIONS: [(u32, &str); 5] = [(0xE771, "Appearance"), (0xE8A1, "Layout"), (0xED1A, "Auto-hide"), (0xE9D9, "Status"), (g::SPARKLE, "AI")];
+/// The AI section (an AI wallpaper error opens Settings there).
+pub const SEC_AI: u8 = 4;
 
-/// One row of a card.
+/// The window at 100 %: width and height (the same for every section), the list's width, the padding.
+const WIN_W: f32 = 800.0;
+const WIN_H: f32 = 468.0;
+const NAV_W: f32 = 200.0;
+const PAD: f32 = 16.0;
+/// the gap between the list and the page
+const MID: f32 = 20.0;
+const NAV_ROW: f32 = 40.0;
+const NAV_GAP: f32 = 4.0;
+const ROW: f32 = 48.0;
+/// the page title's band, a group name above a card, the gap between cards
+const TITLE_H: f32 = 50.0;
+const GROUP_H: f32 = 26.0;
+const CARD_GAP: f32 = 14.0;
+/// a new page comes in: how long, how far it moves
+const PAGE_S: f32 = 0.15;
+const PAGE_DY: f32 = 12.0;
+/// motion of the list's plate and of a segmented choice's pill
+const GLIDE_S: f32 = 0.16;
+const ONOFF_H: f32 = 60.0;
+const PAGE_NAMES: [&str; 3] = ["Page 1", "Page 2", "Page 3"];
+
+/// One row of a page.
 enum Row {
-    Theme,
-    Accent,
-    /// slider index, glyph, label, value 0..100, the text for 0
+    /// icon, label, the choices (icon or 0, text, what a click does), the chosen one, motion key
+    Seg(u32, String, Vec<(u32, &'static str, Hit)>, usize, String),
+    /// icon, label, on, what a click does (the whole row), motion key
+    Switch(u32, &'static str, bool, Hit, &'static str),
+    /// slider index, icon, label, value 0..100, the text for 0
     Slider(usize, u32, &'static str, u8, &'static str),
-    /// option, glyph, label, items (glyph, text), current
-    Seg(u8, u32, &'static str, Vec<(u32, &'static str)>, usize),
-    /// option, glyph, label, on
-    Switch(u8, u32, &'static str, bool),
-    /// text field: 0 key, 1 relay
-    Field(u8, u32, &'static str),
+    Accent,
+    /// text box (0 the Gemini key, 1 the relay), icon, label, the text shown while it is empty
+    Field(u8, u32, &'static str, &'static str),
+    /// icon, label, a dim detail after it, buttons (text, what a click does, accent coloured)
+    Buttons(u32, String, String, Vec<(&'static str, Hit, bool)>),
 }
 
-impl Row {
-    fn h(&self) -> f32 {
-        if matches!(self, Row::Theme) { THEME_ROW } else { ROW }
-    }
-}
-
-struct Card {
-    glyph: u32,
-    title: &'static str,
+/// Rows in one card, with a small name above it when the page has more than one card.
+struct Group {
+    name: Option<&'static str>,
     rows: Vec<Row>,
 }
 
-impl Card {
+impl Group {
     fn h(&self, s: f32) -> f32 {
-        (CARD_HEAD + self.rows.iter().map(|r| r.h()).sum::<f32>() + 6.0) * s
+        ((if self.name.is_some() { GROUP_H } else { 0.0 }) + self.rows.len() as f32 * ROW + 4.0) * s
     }
 }
 
-fn cards(m: &Model) -> (Vec<Card>, Vec<Card>) {
-    let _theme_i = match m.cfg.theme {
-        ThemeMode::Auto => 0,
-        ThemeMode::Dark => 1,
-        ThemeMode::Light => 2,
-    };
-    let look = Card {
-        glyph: 0xE771,
-        title: "Appearance",
-        rows: vec![
-            Row::Theme,
-            Row::Accent,
-            Row::Slider(0, 0xE7E6, "Colour strength", m.cfg.strength, "Grey"),
-            Row::Slider(1, 0xE81E, "Transparency", m.cfg.transp, "Solid"),
-        ],
-    };
-    let meter = Card {
-        glyph: 0xE9D9,
-        title: "Live meter",
-        rows: vec![
-            Row::Switch(2, 0xE8CE, "Internet speed", m.cfg.meter),
-            Row::Switch(20, 0xE950, "Processor (CPU)", m.cfg.meter_cpu),
-            Row::Switch(21, 0xE964, "Memory (RAM)", m.cfg.meter_ram),
-            Row::Switch(3, 0xE7F4, "Graphics card (GPU)", m.cfg.meter_gpu),
-        ],
-    };
-    // the islands have their own card (`draw_islands`); the search page's place stays here
-    let layout = Card {
-        glyph: 0xE8A1,
-        title: "Layout",
-        rows: vec![Row::Seg(4, g::SEARCH, "Search page", vec![(0xE740, "Centre"), (0xE74B, "Bottom")], if m.cfg.launcher_center { 0 } else { 1 })],
-    };
-    let mut ai_rows = vec![Row::Switch(7, 0xEB9F, "Make wallpapers with AI", m.ai_on)];
-    if m.ai_on {
-        ai_rows.push(Row::Seg(9, 0xE945, "Picture maker", vec![(0xE734, "Free"), (0xE8D7, "Own key")], if m.ai_gemini { 1 } else { 0 }));
-        if m.ai_gemini {
-            ai_rows.push(Row::Field(0, 0xE8D7, "Gemini key"));
-            ai_rows.push(Row::Field(1, g::GLOBE, "Relay (optional)"));
+/// A VPN app found on this PC and its Quick Settings tile.
+pub struct VpnRow {
+    /// the tile's name in Quick Settings
+    pub tile: &'static str,
+    pub label: String,
+    /// 0: hidden; else the Quick Settings page the tile is on (1, 2, ...)
+    pub page: u8,
+    /// how many pages the choice offers
+    pub pages: u8,
+}
+
+/// The VPN apps found on this PC (Status > Quick Settings), each with its tile.
+/// Merge note: the VPN detection work maps each app it finds to its tile here.
+pub fn vpn_rows(m: &Model) -> Vec<VpnRow> {
+    let st = &m.status;
+    let mut v: Vec<(&'static str, String)> = vec![];
+    for x in &st.vpns {
+        match x.id {
+            // the Proxy tile is v2rayN's system proxy: only where v2rayN runs or a proxy is known
+            "v2rayn" if x.installed_running || !st.proxy_server.is_empty() => v.push(("Proxy", "Proxy (v2rayN)".into())),
+            "windscribe" => v.push(("Windscribe", "Windscribe".into())),
+            _ => {}
         }
     }
-    let ai = Card { glyph: 0xEB9F, title: "AI wallpapers", rows: ai_rows };
-    (vec![look, ai], vec![meter, layout])
+    let shown: Vec<&str> = quick_tiles(m).iter().map(|t| t.name).collect();
+    v.into_iter()
+        .map(|(tile, label)| {
+            let at = shown.iter().position(|n| *n == tile);
+            let n = shown.len() + usize::from(at.is_none());
+            let pages = n.div_ceil(QUICK_PER_PAGE).clamp(2, 3) as u8;
+            VpnRow { tile, label, page: at.map(|i| (i / QUICK_PER_PAGE) as u8 + 1).unwrap_or(0), pages }
+        })
+        .collect()
 }
 
-/// The page; also the two slider tracks (colour strength, transparency) for dragging.
-pub fn draw_settings(cv: &Canvas, t: &Theme, m: &mut Model, w: f32, h: f32, s: f32, hover: Option<Hit>) -> (R, Vec<(R, Hit)>, Vec<R>) {
-    let pad = 20.0 * s;
-    let gap = 14.0 * s;
-    let two = w >= 940.0 * s;
-    let col_w = 412.0 * s;
-    let pw = if two { pad * 2.0 + col_w * 2.0 + gap } else { pad * 2.0 + col_w };
-    let head_h = 72.0 * s;
-    let (left, right) = cards(m);
-    let col_h = |cs: &[Card]| cs.iter().map(|c| c.h(s)).sum::<f32>() + gap * (cs.len().saturating_sub(1)) as f32;
-    // the Islands card: across both columns, or the first card of the one column
-    let isl_w = if two { pw - 2.0 * pad } else { col_w };
-    let isl_h = islands_h(isl_w, s);
-    let body_full = isl_h + gap + if two { col_h(&left).max(col_h(&right)) } else { col_h(&left) + gap + col_h(&right) };
-    let ph_full = pad + head_h + gap + body_full + pad;
-    let ph = ph_full.min(h - 16.0 * s).round();
-    let panel = R::new(((w - pw) / 2.0).round(), ((h - ph) / 2.0 - 30.0 * s).max(8.0 * s).round(), pw.round(), ph);
-    glass(cv, t, panel, 24.0 * s, s, None, true, m.cfg.blur);
-    let max_scroll = (ph_full - ph).max(0.0);
-    m.set_scroll = m.set_scroll.clamp(0.0, max_scroll);
+/// The AI search account's provider as people know it.
+pub fn provider_name(id: &str) -> &'static str {
+    match id {
+        "mistral" => "Mistral",
+        _ => "DeepSeek",
+    }
+}
+
+/// The page of section `sec`.
+fn page(m: &Model, sec: u8) -> Vec<Group> {
+    let c = &m.cfg;
+    let two = |a: (u32, &'static str), b: (u32, &'static str), o: u8| vec![(a.0, a.1, Hit::SetOpt(o, 0)), (b.0, b.1, Hit::SetOpt(o, 1))];
+    let shown_auto = |o: u8| two((0xE890, "Shown"), (0xED1A, "Auto-hide"), o);
+    match sec {
+        0 => vec![Group {
+            name: None,
+            rows: vec![
+                Row::Seg(
+                    0xE793,
+                    "Theme".into(),
+                    vec![(0xE770, "Windows", Hit::SetOpt(0, 0)), (g::MOON, "Dark", Hit::SetOpt(0, 1)), (g::SUN, "Light", Hit::SetOpt(0, 2))],
+                    match c.theme {
+                        ThemeMode::Auto => 0,
+                        ThemeMode::Dark => 1,
+                        ThemeMode::Light => 2,
+                    },
+                    "theme".into(),
+                ),
+                Row::Accent,
+                Row::Slider(0, 0xE7E6, "Colour strength", c.strength, "Grey"),
+                Row::Slider(1, 0xE81E, "Transparency", c.transp, "Solid"),
+            ],
+        }],
+        1 => vec![Group {
+            name: None,
+            rows: vec![
+                Row::Seg(0xE8A1, "Bar".into(), two((0xE8A1, "Islands"), (0xE7FB, "Full width"), 35), c.full as usize, "bar".into()),
+                Row::Seg(g::APPS, "Apps".into(), two((0xE8E3, "Centre"), (0xE8E4, "Left"), 36), c.apps_left as usize, "apps".into()),
+                Row::Seg(0xE823, "Status island".into(), two((0xE74B, "Bottom"), (0xE74A, "Top"), 5), c.status_top as usize, "status".into()),
+                // what the left island holds, or no left island (it comes back with what it held)
+                Row::Seg(0xE7C4, "Left island".into(), vec![(0xE8FD, "Workspaces", Hit::SetOpt(12, 0)), (0xE7C4, "Desktops", Hit::SetOpt(12, 1)), (0xE711, "Off", Hit::SetOpt(30, 2))], c.left.min(2) as usize, "left".into()),
+                Row::Seg(g::SEARCH, "Search opens".into(), two((0xE740, "Centre"), (0xE74B, "Bottom"), 4), if c.launcher_center { 0 } else { 1 }, "search".into()),
+                Row::Switch(0xE8A3, "Magnify icons", c.magnify, Hit::SetOpt(14, 0), "mag"),
+            ],
+        }],
+        2 => {
+            let mut each = vec![];
+            if c.left < 2 {
+                each.push(Row::Seg(0xE7C4, "Left island".into(), shown_auto(30), c.autohide[LEFT] as usize, "vis0".into()));
+            }
+            each.push(Row::Seg(g::APPS, "Apps island".into(), shown_auto(31), c.autohide[APPS] as usize, "vis1".into()));
+            each.push(Row::Seg(0xE823, "Status island".into(), shown_auto(32), c.autohide[STATUS] as usize, "vis2".into()));
+            let mut max = vec![Row::Seg(0xE740, "Islands".into(), two((0xED1A, "Hide"), (0xE890, "Keep shown"), 33), (!c.hide_on_max) as usize, "max".into())];
+            // only once an island was dragged somewhere: everything back in its own place
+            if c.island_pos.iter().any(|p| p.is_some()) {
+                max.push(Row::Buttons(g::UNDO, "Island positions".into(), String::new(), vec![("Reset", Hit::SetBtn(0), false)]));
+            }
+            vec![Group { name: Some("Each island"), rows: each }, Group { name: Some("When an app is maximized"), rows: max }]
+        }
+        3 => {
+            let mut v = vec![Group {
+                name: Some("Live meter"),
+                rows: vec![
+                    Row::Switch(0xE8CE, "Internet speed", c.meter, Hit::SetOpt(2, 0), "2"),
+                    Row::Switch(0xE950, "Processor (CPU)", c.meter_cpu, Hit::SetOpt(20, 0), "20"),
+                    Row::Switch(0xE964, "Memory (RAM)", c.meter_ram, Hit::SetOpt(21, 0), "21"),
+                    Row::Switch(0xE7F4, "Graphics card (GPU)", c.meter_gpu, Hit::SetOpt(3, 0), "3"),
+                ],
+            }];
+            let vpn: Vec<Row> = vpn_rows(m)
+                .into_iter()
+                .take(10)
+                .enumerate()
+                .map(|(i, r)| {
+                    let o = 50 + i as u8;
+                    let mut items = vec![(0, "Off", Hit::SetOpt(o, 0))];
+                    for p in 1..=r.pages {
+                        items.push((0, PAGE_NAMES[p as usize - 1], Hit::SetOpt(o, p)));
+                    }
+                    Row::Seg(g::VPN, r.label, items, r.page as usize, format!("vpn:{}", r.tile))
+                })
+                .collect();
+            if !vpn.is_empty() {
+                v.push(Group { name: Some("Quick Settings"), rows: vpn });
+            }
+            v
+        }
+        _ => {
+            let account = match &m.ai_account {
+                None => Row::Buttons(0xE77B, "Account".into(), String::new(), vec![("Sign in with DeepSeek", Hit::SetBtn(1), true), ("Sign in with Mistral", Hit::SetBtn(2), true)]),
+                Some((p, name)) => Row::Buttons(0xE77B, provider_name(p).into(), name.clone(), vec![("Sign out", Hit::SetBtn(3), false)]),
+            };
+            let mut wall = vec![Row::Switch(0xEB9F, "Make wallpapers with AI", m.ai_on, Hit::SetOpt(7, 0), "7")];
+            if m.ai_on {
+                wall.push(Row::Seg(0xE945, "Picture maker".into(), two((0xE734, "Free"), (0xE8D7, "Own key"), 9), m.ai_gemini as usize, "maker".into()));
+            }
+            vec![
+                Group { name: Some("Search"), rows: vec![account] },
+                Group { name: Some("Wallpapers"), rows: wall },
+                Group { name: Some("Own key"), rows: vec![Row::Field(0, 0xE8D7, "Gemini key", "Paste your key"), Row::Field(1, g::GLOBE, "Relay", "Optional")] },
+            ]
+        }
+    }
+}
+
+/// The window; also the two slider tracks (colour strength, transparency) for dragging. `backdrop`: the screen
+/// behind, blurred (screenshots; the live window gets Windows' own blur behind it).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_settings(cv: &Canvas, t: &Theme, m: &mut Model, w: f32, h: f32, s: f32, hover: Option<Hit>, backdrop: Option<&ID2D1Image>) -> (R, Vec<(R, Hit)>, Vec<R>) {
+    let pw = (WIN_W * s).min(w - 16.0 * s).round();
+    let ph = (WIN_H * s).min(h - 16.0 * s).round();
+    // a little above the middle: the bar stays in sight under it and shows every change live
+    let panel = R::new(((w - pw) / 2.0).round(), ((h - ph) / 2.0 - 30.0 * s).max(8.0 * s).round(), pw, ph);
+    glass(cv, t, panel, 24.0 * s, s, backdrop, true, m.cfg.blur);
+    let sec = m.set_sec.min(SECTIONS.len() as u8 - 1);
     let mut hits: Vec<(R, Hit)> = vec![];
     let mut sliders = vec![R::default(); 2];
-    let hov = |hh: Hit| hover == Some(hh);
-    let ix = panel.x + pad;
-
-    // the on/off card: what Rust Taskbar is doing now, and its switch
-    {
-        let on = !m.standalone;
-        let card = R::new(ix, panel.y + pad, pw - 2.0 * pad, head_h);
-        cv.fill_round(card, 16.0 * s, if hov(Hit::SetOpt(8, 0)) { t.hover.mix(t.tile, 0.5) } else { t.tile });
-        cv.stroke_round(card, 16.0 * s, t.tile_border, 1.0);
-        let badge = R::new(card.x + 14.0 * s, card.cy() - 21.0 * s, 42.0 * s, 42.0 * s);
-        cv.fill_round(badge, 12.0 * s, if on { t.accent } else { t.track });
-        cv.glyph(g::POWER, badge, 18.0 * s, if on { t.on_accent } else { t.text2 });
-        let tx = badge.r() + 14.0 * s;
-        cv.text("Rust Taskbar", R::new(tx, card.y + 13.0 * s, card.r() - 82.0 * s - tx, 24.0 * s), 16.0 * s, 600, Align::Left, t.text);
-        // the long line on a wide page, a short one when it would be cut (one column)
-        let room = card.r() - 82.0 * s - tx;
-        let sub = if on { "On: replaces the Windows taskbar and starts with Windows" } else { "Off: the Windows taskbar is in use, also after a restart" };
-        let sub = if cv.measure(sub, 12.5 * s, 400) <= room { sub } else if on { "On: replaces the Windows taskbar" } else { "Off: the Windows taskbar is in use" };
-        cv.text(sub, R::new(tx, card.y + 38.0 * s, room, 20.0 * s), 12.5 * s, 400, Align::Left, t.text2);
-        let hot = hov(Hit::SetOpt(8, 0));
-        switch_fx(cv, t, m, "set:onoff", R::new(card.r() - 16.0 * s - 50.0 * s, card.cy() - 13.0 * s, 50.0 * s, 26.0 * s), on, hot, s);
-        hits.push((card, Hit::SetOpt(8, 0)));
-    }
-
-    // the cards (they scroll under the on/off card when the page is taller than the screen)
-    let body = R::new(panel.x, panel.y + pad + head_h + gap * 0.5, pw, panel.b() - pad * 0.5 - (panel.y + pad + head_h + gap * 0.5));
-    cv.clip(body);
-    let top = panel.y + pad + head_h + gap - m.set_scroll;
-    draw_islands(cv, t, m, R::new(ix, top, isl_w, isl_h), s, hover, &mut hits);
-    let top = top + isl_h + gap;
-    let columns: Vec<(f32, Vec<&Card>)> = if two {
-        vec![(ix, left.iter().collect()), (ix + col_w + gap, right.iter().collect())]
-    } else {
-        vec![(ix, left.iter().chain(right.iter()).collect())]
-    };
-    for (cx, cs) in columns {
-        let mut y = top;
-        for c in cs {
-            let ch = c.h(s);
-            let cr = R::new(cx, y, col_w, ch);
-            cv.fill_round(cr, 16.0 * s, t.tile);
-            cv.stroke_round(cr, 16.0 * s, t.tile_border, 1.0);
-            cv.glyph(c.glyph, R::new(cr.x + 14.0 * s, cr.y + 10.0 * s, 22.0 * s, 22.0 * s), 13.0 * s, t.accent);
-            cv.text(c.title, R::new(cr.x + 42.0 * s, cr.y + 10.0 * s, 260.0 * s, 22.0 * s), 13.5 * s, 600, Align::Left, t.text);
-            let mut ry = cr.y + CARD_HEAD * s;
-            for (k, row) in c.rows.iter().enumerate() {
-                let rr = R::new(cr.x + 12.0 * s, ry, col_w - 24.0 * s, row.h() * s);
-                if k > 0 {
-                    cv.line(rr.x + 42.0 * s, ry, rr.r(), ry, t.line, 1.0);
-                }
-                draw_row(cv, t, m, row, rr, s, hover, &mut hits, &mut sliders);
-                ry += row.h() * s;
-            }
-            y += ch + gap;
-        }
-    }
-    cv.unclip();
-    // what scrolled out of sight cannot be clicked; only the visible part of a row can (the on/off card is above
-    // the scrolling part and always stays)
-    hits.retain_mut(|(r, hh)| {
-        if *hh == Hit::SetOpt(8, 0) {
-            return true;
-        }
+    nav(cv, t, m, panel, sec, s, hover, &mut hits);
+    onoff(cv, t, m, panel, s, hover, &mut hits);
+    let mut page_hits = vec![];
+    let body = content(cv, t, m, panel, sec, s, hover, &mut page_hits, &mut sliders);
+    // what scrolled out of sight cannot be clicked; only the visible part of a row can (the text box's clear
+    // button stays first: it lies on top of its box)
+    page_hits.retain_mut(|(r, _)| {
         if r.cy() < body.y || r.cy() > body.b() {
             return false;
         }
@@ -185,136 +234,287 @@ pub fn draw_settings(cv: &Canvas, t: &Theme, m: &mut Model, w: f32, h: f32, s: f
             *sl = R::default();
         }
     }
+    page_hits.extend(hits);
+    (panel, page_hits, sliders)
+}
+
+/// The list of sections: the open one on an accent plate (it glides to a new one), hover and press on the rest.
+#[allow(clippy::too_many_arguments)]
+fn nav(cv: &Canvas, t: &Theme, m: &mut Model, panel: R, sec: u8, s: f32, hover: Option<Hit>, hits: &mut Vec<(R, Hit)>) {
+    let x = panel.x + PAD * s;
+    let y0 = panel.y + PAD * s;
+    let step = ((NAV_ROW + NAV_GAP) * s).round();
+    let (rw, rh) = (NAV_W * s, (NAV_ROW * s).round());
+    let v = m.fx.get("set:nav", sec as f32, GLIDE_S);
+    for i in 0..SECTIONS.len() {
+        let r = R::new(x, y0 + i as f32 * step, rw, rh);
+        let hh = Hit::SetNav(i as u8);
+        let hk = m.fx.get(&format!("set:navh{i}"), if hover == Some(hh) && i != sec as usize { 1.0 } else { 0.0 }, 0.1);
+        if hk > 0.001 {
+            cv.fill_round(r, 10.0 * s, t.hover.a(t.hover.3 * hk));
+        }
+        if m.pressed == Some(hh) {
+            cv.fill_round(r, 10.0 * s, t.press);
+        }
+        hits.push((r, hh));
+    }
+    let plate = R::new(x, (y0 + v * step).round(), rw, rh);
+    cv.fill_round(plate, 10.0 * s, t.accent.a(if t.dark { 0.17 } else { 0.13 }));
+    cv.fill_round(R::new(plate.x + 5.0 * s, (plate.cy() - 8.0 * s).round(), 3.0 * s, 16.0 * s), 1.5 * s, t.accent);
+    for (i, (gl, name)) in SECTIONS.iter().enumerate() {
+        let r = R::new(x, y0 + i as f32 * step, rw, rh);
+        let on = (1.0 - (v - i as f32).abs()).clamp(0.0, 1.0);
+        cv.glyph(*gl, R::new(r.x + 16.0 * s, r.y, 20.0 * s, r.h), 15.0 * s, t.text2.mix(t.accent, on));
+        cv.text(name, R::new(r.x + 46.0 * s, r.y, r.w - 52.0 * s, r.h), 13.5 * s, if i == sec as usize { 600 } else { 500 }, Align::Left, t.text);
+    }
+}
+
+/// The on/off card at the bottom of the list: Rust Taskbar on (it replaces the Windows taskbar and starts with
+/// Windows) or off; the whole card takes the click.
+fn onoff(cv: &Canvas, t: &Theme, m: &mut Model, panel: R, s: f32, hover: Option<Hit>, hits: &mut Vec<(R, Hit)>) {
+    let on = !m.standalone;
+    let card = R::new(panel.x + PAD * s, (panel.b() - PAD * s - ONOFF_H * s).round(), NAV_W * s, (ONOFF_H * s).round());
+    let hh = Hit::SetOpt(8, 0);
+    let hot = hover == Some(hh);
+    let hk = m.fx.get("set:onoffh", if hot { 1.0 } else { 0.0 }, 0.1);
+    cv.fill_round(card, 14.0 * s, t.tile);
+    if hk > 0.001 {
+        cv.fill_round(card, 14.0 * s, t.hover.a(t.hover.3 * hk));
+    }
+    if m.pressed == Some(hh) {
+        cv.fill_round(card, 14.0 * s, t.press);
+    }
+    cv.stroke_round(card, 14.0 * s, t.tile_border, 1.0);
+    let badge = R::new(card.x + 12.0 * s, (card.cy() - 16.0 * s).round(), 32.0 * s, 32.0 * s);
+    let bk = m.fx.get("set:onoffb", if on { 1.0 } else { 0.0 }, 0.18);
+    cv.fill_round(badge, 10.0 * s, t.track.mix(t.accent, bk));
+    cv.glyph(g::POWER, badge, 15.0 * s, t.text2.mix(t.on_accent, bk));
+    let sw = R::new(card.r() - 12.0 * s - 40.0 * s, (card.cy() - 11.0 * s).round(), 40.0 * s, 22.0 * s);
+    let tx = badge.r() + 10.0 * s;
+    let tw = sw.x - 8.0 * s - tx;
+    cv.text("Rust Taskbar", R::new(tx, card.y + 10.0 * s, tw, 21.0 * s), 13.5 * s, 600, Align::Left, t.text);
+    cv.text(&format!("Version {}", env!("CARGO_PKG_VERSION")), R::new(tx, card.y + 31.0 * s, tw, 18.0 * s), 12.0 * s, 400, Align::Left, t.text2);
+    switch_fx(cv, t, m, "set:onoff", sw, on, hot, s);
+    hits.push((card, hh));
+}
+
+/// The open section's page: its name, then its cards (they scroll inside the page when taller than it). Gives the
+/// rectangle the cards scroll in.
+#[allow(clippy::too_many_arguments)]
+fn content(cv: &Canvas, t: &Theme, m: &mut Model, panel: R, sec: u8, s: f32, hover: Option<Hit>, hits: &mut Vec<(R, Hit)>, sliders: &mut [R]) -> R {
+    let cx = panel.x + (PAD + NAV_W + MID) * s;
+    let cw = panel.r() - PAD * s - cx;
+    // a new page slides in from the side of the list it came from and fades in
+    let k = m.fx.get("set:pg", 1.0, PAGE_S);
+    let dy = ((1.0 - k) * PAGE_DY * s * m.set_dir).round();
+    let top = panel.y + (PAD + TITLE_H) * s;
+    let body = R::new(cx - 8.0 * s, top, cw + 16.0 * s, panel.b() - PAD * s - top);
+    let layer = k < 0.999 && cv.push_opacity(panel, k);
+    cv.text(SECTIONS[sec as usize].1, R::new(cx + 2.0 * s, panel.y + PAD * s + 4.0 * s + dy, cw, 32.0 * s), 20.0 * s, 600, Align::Left, t.text);
+    let groups = page(m, sec);
+    let total = groups.iter().map(|gr| gr.h(s)).sum::<f32>() + CARD_GAP * s * groups.len().saturating_sub(1) as f32;
+    let max_scroll = (total - body.h).max(0.0);
+    m.set_scroll = m.set_scroll.clamp(0.0, max_scroll);
+    cv.clip(body);
+    let mut y = top - m.set_scroll + dy;
+    for gr in &groups {
+        if let Some(name) = gr.name {
+            cv.text(name, R::new(cx + 4.0 * s, y, cw - 8.0 * s, (GROUP_H - 6.0) * s), 12.5 * s, 600, Align::Left, t.text2);
+            y += GROUP_H * s;
+        }
+        let card = R::new(cx, y, cw, gr.rows.len() as f32 * ROW * s + 4.0 * s);
+        cv.fill_round(card, 14.0 * s, t.tile);
+        cv.stroke_round(card, 14.0 * s, t.tile_border, 1.0);
+        let mut ry = card.y + 2.0 * s;
+        for (i, row) in gr.rows.iter().enumerate() {
+            let rr = R::new(card.x + 14.0 * s, ry, card.w - 28.0 * s, ROW * s);
+            if i > 0 {
+                cv.line(rr.x + 40.0 * s, ry, rr.r(), ry, t.line, 1.0);
+            }
+            draw_row(cv, t, m, row, rr, card, s, hover, hits, sliders);
+            ry += ROW * s;
+        }
+        y = card.b() + CARD_GAP * s;
+    }
+    cv.unclip();
+    if layer {
+        cv.pop_layer();
+    }
     if max_scroll > 0.5 {
         let vis = body.h / (body.h + max_scroll);
         let th = (body.h * vis).max(30.0 * s);
         let ty = body.y + (body.h - th) * (m.set_scroll / max_scroll);
-        cv.fill_round(R::new(panel.r() - 8.0 * s, ty, 3.0 * s, th), 1.5 * s, t.text3.a(0.5));
+        cv.fill_round(R::new(panel.r() - 7.0 * s, ty, 3.0 * s, th), 1.5 * s, t.text3.a(0.5));
     }
-    (panel, hits, sliders)
+    body
 }
 
-
-/// The row's icon chip and label; the label's right end.
-fn label(cv: &Canvas, t: &Theme, rr: R, glyph: u32, text: &str, s: f32) -> f32 {
-    let chip = R::new(rr.x, rr.cy() - 15.0 * s, 30.0 * s, 30.0 * s);
-    cv.fill_round(chip, 9.0 * s, t.accent.a(if t.dark { 0.18 } else { 0.12 }));
-    cv.glyph(glyph, chip, 14.0 * s, t.accent);
+/// A row's icon chip and label (and a dim detail after the label), the label ending before `right`.
+#[allow(clippy::too_many_arguments)]
+fn label(cv: &Canvas, t: &Theme, rr: R, glyph: u32, text: &str, detail: &str, right: f32, s: f32) {
+    let chip = R::new(rr.x, (rr.cy() - 14.0 * s).round(), 28.0 * s, 28.0 * s);
+    cv.fill_round(chip, 8.0 * s, t.accent.a(if t.dark { 0.18 } else { 0.12 }));
+    cv.glyph(glyph, chip, 13.0 * s, t.accent);
     let lx = chip.r() + 12.0 * s;
-    cv.text(text, R::new(lx, rr.y, rr.r() - lx, rr.h), 13.5 * s, 500, Align::Left, t.text);
-    lx + cv.measure(text, 13.5 * s, 500)
+    cv.text(text, R::new(lx, rr.y, right - lx, rr.h), 13.5 * s, 500, Align::Left, t.text);
+    let end = lx + cv.measure(text, 13.5 * s, 500);
+    if !detail.is_empty() && right - end > 40.0 * s {
+        // a Persian name starts right after the label too (it runs right to left inside its own box)
+        cv.text(detail, R::new(end + 10.0 * s, rr.y, right - end - 10.0 * s, rr.h), 12.5 * s, 400, Align::Left, t.text2);
+    }
+}
+
+/// A segmented choice ending at `right`: the accent pill glides to the chosen one; hover and press on the others.
+#[allow(clippy::too_many_arguments)]
+fn seg(cv: &Canvas, t: &Theme, m: &mut Model, right: f32, cy: f32, items: &[(u32, &'static str, Hit)], cur: usize, key: &str, s: f32, hover: Option<Hit>, hits: &mut Vec<(R, Hit)>) -> R {
+    let fs = 12.0 * s;
+    let iw = items.iter().map(|(gl, tx, _)| cv.measure(tx, fs, 500) + if *gl != 0 { 18.0 * s } else { 0.0 }).fold(0.0, f32::max) + 26.0 * s;
+    let iw = iw.max(64.0 * s).round();
+    let hh = (32.0 * s).round();
+    let r0 = R::new((right - iw * items.len() as f32).round(), (cy - hh / 2.0).round(), iw * items.len() as f32, hh);
+    cv.fill_round(r0, 10.0 * s, t.field);
+    cv.stroke_round(r0, 10.0 * s, t.tile_border, 1.0);
+    let chosen = cur < items.len();
+    let v = m.fx.get(&format!("seg:{key}"), cur.min(items.len().saturating_sub(1)) as f32, GLIDE_S);
+    for (k, (_, _, hit)) in items.iter().enumerate() {
+        let r = R::new(r0.x + k as f32 * iw, r0.y, iw, hh).inset(2.0 * s, 2.0 * s);
+        if k != cur {
+            if m.pressed == Some(*hit) {
+                cv.fill_round(r, 8.0 * s, t.press);
+            } else if hover == Some(*hit) {
+                cv.fill_round(r, 8.0 * s, t.hover);
+            }
+        }
+    }
+    if chosen {
+        cv.fill_round(R::new(r0.x + v * iw, r0.y, iw, hh).inset(2.0 * s, 2.0 * s), 8.0 * s, t.accent);
+    }
+    for (k, (gl, tx, hit)) in items.iter().enumerate() {
+        let r = R::new(r0.x + k as f32 * iw, r0.y, iw, hh).inset(2.0 * s, 2.0 * s);
+        let on = if chosen { (1.0 - (v - k as f32).abs()).clamp(0.0, 1.0) } else { 0.0 };
+        let fg = t.text.mix(t.on_accent, on);
+        let tw = cv.measure(tx, fs, 500);
+        let gw = if *gl != 0 { 18.0 * s } else { 0.0 };
+        let gx = (r.cx() - (tw + gw) / 2.0).round();
+        if *gl != 0 {
+            cv.glyph(*gl, R::new(gx, r.y, 13.0 * s, r.h), 11.0 * s, fg);
+        }
+        cv.text(tx, R::new(gx + gw, r.y, tw + 4.0 * s, r.h), fs, 500, Align::Left, fg);
+        hits.push((r, *hit));
+    }
+    r0
+}
+
+/// A button ending at `right`: accent coloured (sign in) or plain; hover and press.
+#[allow(clippy::too_many_arguments)]
+fn button(cv: &Canvas, t: &Theme, m: &mut Model, right: f32, cy: f32, text: &str, hit: Hit, accent: bool, s: f32, hover: Option<Hit>, hits: &mut Vec<(R, Hit)>) -> R {
+    let fs = 12.5 * s;
+    let bw = (cv.measure(text, fs, 600) + 28.0 * s).round();
+    let r = R::new((right - bw).round(), (cy - 16.0 * s).round(), bw, (32.0 * s).round());
+    let hk = m.fx.get(&format!("setb:{text}"), if hover == Some(hit) { 1.0 } else { 0.0 }, 0.1);
+    let pk = if m.pressed == Some(hit) { 1.0 } else { 0.0 };
+    if accent {
+        let a = if t.dark { 0.18 } else { 0.12 } + 0.08 * hk + 0.08 * pk;
+        cv.fill_round(r, 10.0 * s, t.accent.a(a));
+        cv.text(text, r, fs, 600, Align::Center, t.accent);
+    } else {
+        cv.fill_round(r, 10.0 * s, t.field);
+        if hk > 0.001 {
+            cv.fill_round(r, 10.0 * s, t.hover.a(t.hover.3 * hk));
+        }
+        if pk > 0.0 {
+            cv.fill_round(r, 10.0 * s, t.press);
+        }
+        cv.stroke_round(r, 10.0 * s, t.tile_border, 1.0);
+        cv.text(text, r, fs, 600, Align::Center, t.text);
+    }
+    hits.push((r, hit));
+    r
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_row(cv: &Canvas, t: &Theme, m: &mut Model, row: &Row, rr: R, s: f32, hover: Option<Hit>, hits: &mut Vec<(R, Hit)>, sliders: &mut [R]) {
+fn draw_row(cv: &Canvas, t: &Theme, m: &mut Model, row: &Row, rr: R, card: R, s: f32, hover: Option<Hit>, hits: &mut Vec<(R, Hit)>, sliders: &mut [R]) {
     let hov = |hh: Hit| hover == Some(hh);
     match row {
-        Row::Theme => {
-            // three small pictures of the bar: Windows (half light, half dark), Dark, Light
-            let cur = match m.cfg.theme {
-                ThemeMode::Auto => 0,
-                ThemeMode::Dark => 1,
-                ThemeMode::Light => 2,
-            };
-            label(cv, t, R::new(rr.x, rr.y, 120.0 * s, 52.0 * s), 0xE706, "Theme", s);
-            let (tw, th) = (84.0 * s, 58.0 * s);
-            let mut x = rr.r() - 3.0 * tw - 2.0 * 10.0 * s;
-            for (k, name) in ["Windows", "Dark", "Light"].iter().enumerate() {
-                let tile = R::new(x, rr.y + 12.0 * s, tw, th);
-                let hh = Hit::SetOpt(0, k as u8);
-                theme_tile(cv, t, tile, k, s, m.accent());
-                cv.stroke_round(tile, 12.0 * s, if k == cur { t.accent } else if hov(hh) { t.text3 } else { t.tile_border }, if k == cur { 2.0 * s } else { 1.0 });
-                cv.text(name, R::new(tile.x, tile.b() + 4.0 * s, tw, 20.0 * s), 12.0 * s, if k == cur { 600 } else { 500 }, Align::Center, if k == cur { t.accent } else { t.text2 });
-                hits.push((R::new(tile.x, tile.y, tw, th + 24.0 * s), hh));
-                x += tw + 10.0 * s;
+        Row::Seg(glyph, text, items, cur, key) => {
+            let r0 = seg(cv, t, m, rr.r(), rr.cy(), items, *cur, key, s, hover, hits);
+            label(cv, t, rr, *glyph, text, "", r0.x - 10.0 * s, s);
+        }
+        Row::Switch(glyph, text, on, hh, key) => {
+            // the whole row takes the click
+            let plate = R::new(card.x + 4.0 * s, rr.y + 3.0 * s, card.w - 8.0 * s, rr.h - 6.0 * s);
+            let hk = m.fx.get(&format!("setr:{key}"), if hov(*hh) { 1.0 } else { 0.0 }, 0.1);
+            if hk > 0.001 {
+                cv.fill_round(plate, 10.0 * s, t.hover.a(t.hover.3 * 0.7 * hk));
             }
+            if m.pressed == Some(*hh) {
+                cv.fill_round(plate, 10.0 * s, t.press);
+            }
+            let sw = R::new(rr.r() - 44.0 * s, (rr.cy() - 11.0 * s).round(), 44.0 * s, 22.0 * s);
+            label(cv, t, rr, *glyph, text, "", sw.x - 10.0 * s, s);
+            switch_fx(cv, t, m, &format!("set:{key}"), sw, *on, hov(*hh), s);
+            hits.push((plate, *hh));
+        }
+        Row::Slider(i, glyph, text, v, zero) => {
+            let tw = 180.0 * s;
+            let track = R::new(rr.r() - tw - 8.0 * s, rr.cy() - 2.0 * s, tw, 4.0 * s);
+            label(cv, t, rr, *glyph, text, "", track.x - 70.0 * s, s);
+            let k = *v as f32 / 100.0;
+            cv.fill_round(track, 2.0 * s, t.track);
+            cv.fill_round(R::new(track.x, track.y, track.w * k, track.h), 2.0 * s, t.accent);
+            let kx = track.x + track.w * k;
+            let grab = m.fx.get(&format!("setk:{i}"), if hov(Hit::QSlider(*i)) { 1.0 } else { 0.0 }, 0.1);
+            cv.circle(kx, track.cy(), (8.0 + 1.5 * grab) * s, t.accent, true, 0.0);
+            cv.circle(kx, track.cy(), 4.0 * s, t.on_accent, true, 0.0);
+            let val = if *v == 0 { zero.to_string() } else { format!("{v}%") };
+            cv.text(&val, R::new(track.x - 64.0 * s, rr.y, 50.0 * s, rr.h), 12.5 * s, 500, Align::Right, t.text2);
+            // the whole track area takes the press, a little taller than the line
+            hits.push((R::new(track.x - 10.0 * s, rr.y + 8.0 * s, track.w + 20.0 * s, rr.h - 16.0 * s), Hit::QSlider(*i)));
+            sliders[*i] = track;
         }
         Row::Accent => {
-            label(cv, t, rr, 0xE790, "Accent colour", s);
-            let d = 24.0 * s;
-            let mut x = rr.r() - (ACCENTS.len() + 1) as f32 * (d + 9.0 * s) + 9.0 * s;
+            let d = 22.0 * s;
+            let step = d + 10.0 * s;
+            let n = ACCENTS.len() + 1;
+            let x0 = rr.r() - n as f32 * step + 10.0 * s;
+            label(cv, t, rr, 0xE790, "Accent colour", "", x0 - 10.0 * s, s);
             let win = m.status.accent.unwrap_or(0x4CC2FF);
             for (k, col) in std::iter::once(win).chain(ACCENTS.iter().copied()).enumerate() {
-                let r = R::new(x, rr.cy() - d / 2.0, d, d);
+                let r = R::new(x0 + k as f32 * step, (rr.cy() - d / 2.0).round(), d, d);
                 let cur = if k == 0 { m.cfg.accent.is_none() } else { m.cfg.accent == Some(col) };
+                let hh = Hit::SetOpt(1, k as u8);
                 cv.circle(r.cx(), r.cy(), d / 2.0, C::hex(col), true, 0.0);
                 if k == 0 {
                     // Windows' own accent: a small Windows mark on it
                     cv.glyph(0xE770, r, 10.0 * s, C::hex(0xFFFFFF).a(0.9));
                 }
-                if cur {
-                    cv.circle(r.cx(), r.cy(), d / 2.0 + 3.5 * s, t.text, false, 2.0 * s);
-                } else if hov(Hit::SetOpt(1, k as u8)) {
-                    cv.circle(r.cx(), r.cy(), d / 2.0 + 3.5 * s, t.text3, false, 1.0 * s);
+                let ck = m.fx.get(&format!("seta:{k}"), if cur { 1.0 } else { 0.0 }, GLIDE_S);
+                let hk = m.fx.get(&format!("setah:{k}"), if hov(hh) && !cur { 1.0 } else { 0.0 }, 0.1);
+                if ck > 0.001 {
+                    cv.circle(r.cx(), r.cy(), d / 2.0 + (1.5 + 2.0 * ck) * s, t.text.a(ck), false, 2.0 * s);
                 }
-                hits.push((r.inset(-3.0 * s, -3.0 * s), Hit::SetOpt(1, k as u8)));
-                x += d + 9.0 * s;
-            }
-        }
-        Row::Slider(i, glyph, text, v, zero) => {
-            label(cv, t, rr, *glyph, text, s);
-            let tw = 170.0 * s;
-            let track = R::new(rr.r() - tw - 6.0 * s, rr.cy() - 2.0 * s, tw, 4.0 * s);
-            let k = *v as f32 / 100.0;
-            cv.fill_round(track, 2.0 * s, t.track);
-            cv.fill_round(R::new(track.x, track.y, track.w * k, track.h), 2.0 * s, t.accent);
-            let kx = track.x + track.w * k;
-            let dragging = hov(Hit::QSlider(*i));
-            cv.circle(kx, track.cy(), if dragging { 9.0 } else { 8.0 } * s, t.accent, true, 0.0);
-            cv.circle(kx, track.cy(), 4.0 * s, t.on_accent, true, 0.0);
-            let val = if *v == 0 { zero.to_string() } else { format!("{v}%") };
-            cv.text(&val, R::new(track.x - 60.0 * s, rr.y, 50.0 * s, rr.h), 12.5 * s, 500, Align::Right, t.text2);
-            // the whole track area takes the press, a little taller than the line
-            let hit = R::new(track.x - 10.0 * s, rr.y + 8.0 * s, track.w + 20.0 * s, rr.h - 16.0 * s);
-            hits.push((hit, Hit::QSlider(*i)));
-            sliders[*i] = track;
-        }
-        Row::Seg(opt, glyph, text, items, cur) => {
-            label(cv, t, rr, *glyph, text, s);
-            let sw = if items.len() > 2 { 86.0 * s } else { 100.0 * s };
-            let total = sw * items.len() as f32;
-            let r0 = R::new(rr.r() - total, rr.y + 9.0 * s, total, rr.h - 18.0 * s);
-            cv.fill_round(r0, 10.0 * s, t.field);
-            cv.stroke_round(r0, 10.0 * s, t.tile_border, 1.0);
-            for (k, (gl, it)) in items.iter().enumerate() {
-                let r = R::new(r0.x + k as f32 * sw, r0.y, sw, r0.h).inset(2.0 * s, 2.0 * s);
-                let hh = Hit::SetOpt(*opt, k as u8);
-                let on = k == *cur;
-                if on {
-                    cv.fill_round(r, 8.0 * s, t.accent);
-                } else if hov(hh) {
-                    cv.fill_round(r, 8.0 * s, t.hover);
+                if hk > 0.001 {
+                    cv.circle(r.cx(), r.cy(), d / 2.0 + 3.5 * s, t.text3.a(hk), false, 1.0 * s);
                 }
-                let fg = if on { t.on_accent } else { t.text };
-                let tw = cv.measure(it, 12.0 * s, 500);
-                let gx = r.cx() - (tw + 18.0 * s) / 2.0;
-                cv.glyph(*gl, R::new(gx, r.y, 13.0 * s, r.h), 11.0 * s, fg);
-                cv.text(it, R::new(gx + 18.0 * s, r.y, tw + 4.0 * s, r.h), 12.0 * s, 500, Align::Left, fg);
-                hits.push((r, hh));
+                hits.push((r.inset(-4.0 * s, -4.0 * s), hh));
             }
         }
-        Row::Switch(opt, glyph, text, on) => {
-            label(cv, t, rr, *glyph, text, s);
-            let hh = Hit::SetOpt(*opt, 0);
-            if hov(hh) {
-                cv.fill_round(rr.inset(-6.0 * s, 3.0 * s), 10.0 * s, t.hover.a(t.hover.3 * 0.6));
-            }
-            switch_fx(cv, t, m, &format!("set:{opt}"), R::new(rr.r() - 48.0 * s, rr.cy() - 12.0 * s, 48.0 * s, 24.0 * s), *on, hov(hh), s);
-            hits.push((rr, hh));
-        }
-        Row::Field(k, glyph, text) => {
-            label(cv, t, rr, *glyph, text, s);
-            let fw = 210.0 * s;
-            let r = R::new(rr.r() - fw, rr.y + 10.0 * s, fw, rr.h - 20.0 * s);
+        Row::Field(k, glyph, text, placeholder) => {
+            let fw = 240.0 * s;
+            let r = R::new(rr.r() - fw, (rr.y + 8.0 * s).round(), fw, (rr.h - 16.0 * s).round());
+            label(cv, t, rr, *glyph, text, "", r.x - 10.0 * s, s);
             let which = if *k == 0 { EditField::Key } else { EditField::Relay };
             let editing = matches!(&m.edit, Some((f, _)) if *f == which);
             let fk = m.fx.get(&format!("sf:{k}"), if editing { 1.0 } else { 0.0 }, 0.15);
             cv.fill_round(r, 10.0 * s, t.field);
             cv.stroke_round(r, 10.0 * s, t.field_border.mix(t.accent.a(0.7), fk), 1.0);
             let (relay, _) = rtbcore::aiwall::relay_saved();
-            let shown = if *k == 0 { if m.ai_key { "Saved \u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}".to_string() } else { String::new() } } else { relay.clone() };
+            let shown = if *k == 0 {
+                if m.ai_key { "Saved \u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}".to_string() } else { String::new() }
+            } else {
+                relay.clone()
+            };
             let clear = if *k == 0 { m.ai_key } else { !relay.is_empty() };
-            let placeholder = if *k == 0 { "Paste your key" } else { "https://\u{2026}" };
             let tr = R::new(r.x + 10.0 * s, r.y, r.w - if clear { 40.0 * s } else { 20.0 * s }, r.h);
             crate::ui::edit_text(cv, t, m, which, tr, 12.5 * s, &shown, placeholder, s);
             hits.push((r, Hit::SetField(*k)));
@@ -327,313 +527,42 @@ fn draw_row(cv: &Canvas, t: &Theme, m: &mut Model, row: &Row, rr: R, s: f32, hov
                 hits.insert(0, (c, Hit::SetClear(*k)));
             }
         }
-    }
-}
-
-/// A small picture of the bar in one theme: a soft backdrop of the accent, and a bar pill with three app dots.
-fn theme_tile(cv: &Canvas, t: &Theme, r: R, k: usize, s: f32, accent: u32) {
-    let acc = C::hex(accent);
-    let (light, dark) = (C::hex(0xEEF2F6), C::hex(0x1E2530));
-    let bg_l = C::hex(0xDDE6F0).mix(acc, 0.18);
-    let bg_d = C::hex(0x2A3442).mix(acc, 0.18);
-    let fill = |rr: R, c: C| cv.fill_round(rr, 12.0 * s, c);
-    let pill = R::new(r.x + 10.0 * s, r.b() - 20.0 * s, r.w - 20.0 * s, 12.0 * s);
-    let draw = |bg: C, bar: C, dot: C| {
-        fill(r, bg);
-        cv.fill_round(pill, 6.0 * s, bar);
-        for i in 0..3 {
-            cv.circle(pill.cx() + (i as f32 - 1.0) * 9.0 * s, pill.cy(), 2.4 * s, if i == 1 { acc } else { dot }, true, 0.0);
-        }
-    };
-    match k {
-        1 => draw(bg_d, dark, C::hex(0x8C98A8)),
-        2 => draw(bg_l, light, C::hex(0x6C7885)),
-        _ => {
-            // Windows: light on the left half, dark on the right half
-            draw(bg_l, light, C::hex(0x6C7885));
-            cv.clip(R::new(r.cx(), r.y, r.w / 2.0, r.h));
-            draw(bg_d, dark, C::hex(0x8C98A8));
-            cv.unclip();
+        Row::Buttons(glyph, text, detail, btns) => {
+            let mut right = rr.r();
+            for (bt, hh, acc) in btns.iter().rev() {
+                let b = button(cv, t, m, right, rr.cy(), bt, *hh, *acc, s, hover, hits);
+                right = b.x - 8.0 * s;
+            }
+            label(cv, t, rr, *glyph, text, detail, right - 2.0 * s, s);
         }
     }
-    let _ = t;
 }
 
-// ---------------------------------------------------------------------------------------------------------------
-// the Islands card (Sajjad 2026-11-28, made simple the same day: «گیج کننده و شلوغ ... نقاشی ها»): one live picture
-// of the screen with the three islands as they are set, then plain rows like the rest of the page. Left: each
-// island Shown or Auto-hide (the left one also Off). Right: what the left island holds, where the status island
-// sits, the magnifier. The card's head holds the switch for all of them: away while an app is maximized.
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-/// the screen picture's height
-const PV_H: f32 = 84.0;
-const MAX_LABEL: &str = "Hide all when an app is maximized";
-
-/// One column of rows (a narrow page) or two.
-fn stacked(w: f32, s: f32) -> bool {
-    w < 700.0 * s
-}
-
-fn islands_h(w: f32, s: f32) -> f32 {
-    let rows = if stacked(w, s) { 9.0 } else { 4.0 };
-    CARD_HEAD * s + PV_H * s + 8.0 * s + rows * ROW * s + 6.0 * s
-}
-
-/// The island a settings item belongs to (its picture on the screen is marked while the pointer is there).
-fn hover_island(h: Option<Hit>) -> Option<usize> {
-    match h? {
-        Hit::SetOpt(30, 2) => None,
-        Hit::SetOpt(o @ 30..=32, _) => Some((o - 30) as usize),
-        Hit::SetOpt(12, _) => Some(LEFT),
-        Hit::SetOpt(14 | 36, _) => Some(APPS),
-        Hit::SetOpt(5, _) => Some(STATUS),
-        _ => None,
-    }
-}
-
-/// The colours of the little pictures: the screen (top, bottom), an island on it, its edge, its marks.
-struct Pic {
-    top: C,
-    bottom: C,
-    isl: C,
-    rim: C,
-    mark: C,
-    acc: C,
-}
-
-fn pic_colours(t: &Theme) -> Pic {
-    let acc = t.accent;
-    if t.dark {
-        Pic { top: C::hex(0x2E3A4B).mix(acc, 0.22), bottom: C::hex(0x1B2330).mix(acc, 0.12), isl: C::hex(0x46536A), rim: C::hex(0xFFFFFF).a(0.12), mark: C::hex(0xA9B4C2), acc }
-    } else {
-        Pic { top: C::hex(0xE4EBF3).mix(acc, 0.18), bottom: C::hex(0xCCD8E5).mix(acc, 0.16), isl: C::hex(0xF4F7FA), rim: C::hex(0x0F1A2A).a(0.10), mark: C::hex(0x6C7885), acc }
-    }
-}
-
-/// A small island on a picture: the left one (spaces as names, desktops as numbers), the apps island (Start and
-/// apps), or the status island (icons and the clock).
-/// `plate`: how much of its own pill shows (0 in the full bar: the band behind it is the plate).
-fn mini_island(cv: &Canvas, p: &Pic, r: R, k: usize, left: u8, plate: f32, s: f32) {
-    if plate > 0.001 {
-        cv.fill_round(r, r.h / 2.0, p.isl.a(p.isl.3 * plate));
-        cv.stroke_round(r, r.h / 2.0, p.rim.a(p.rim.3 * plate), 1.0);
-    }
-    let u = r.h / 24.0;
-    match k {
-        LEFT if left == 1 => {
-            // numbers, the first one current
-            let cw = 15.0 * u;
-            let x0 = r.x + 6.0 * u;
-            for i in 0..3 {
-                let c = R::new(x0 + i as f32 * (cw + 2.0 * u), r.y + 4.0 * u, cw, r.h - 8.0 * u);
-                if i == 0 {
-                    cv.fill_round(c, 4.0 * u, p.acc.a(0.28));
-                }
-                cv.text(&(i + 1).to_string(), c, (10.0 * u).max(7.0 * s), 600, Align::Center, if i == 0 { p.mark.mix(p.acc, 0.6) } else { p.mark });
+    #[test]
+    fn every_section_has_a_page() {
+        let mut m = Model::new(Config::default());
+        for sec in 0..SECTIONS.len() as u8 {
+            let p = page(&m, sec);
+            assert!(!p.is_empty() && p.iter().all(|gr| !gr.rows.is_empty()), "section {sec}");
+            // a page with more than one card names each one
+            if p.len() > 1 {
+                assert!(p.iter().all(|gr| gr.name.is_some()), "section {sec}");
             }
         }
-        LEFT => {
-            // names: the current one on a plate
-            let mut x = r.x + 6.0 * u;
-            for (i, w) in [22.0f32, 16.0].iter().enumerate() {
-                let c = R::new(x, r.y + 4.0 * u, (w + 8.0) * u, r.h - 8.0 * u);
-                if i == 0 {
-                    cv.fill_round(c, 4.0 * u, p.acc.a(0.28));
-                }
-                cv.fill_round(R::new(c.x + 4.0 * u, c.cy() - 1.5 * u, w * u, 3.0 * u), 1.5 * u, if i == 0 { p.mark.mix(p.acc, 0.6) } else { p.mark.a(0.8) });
-                x = c.r() + 2.0 * u;
-            }
-        }
-        APPS => {
-            // Start (four squares), then apps
-            let q = 4.0 * u;
-            let (sx, sy) = (r.x + 8.0 * u, r.cy() - q - 0.6 * u);
-            for i in 0..4 {
-                let (dx, dy) = ((i % 2) as f32, (i / 2) as f32);
-                cv.fill_round(R::new(sx + dx * (q + 1.2 * u), sy + dy * (q + 1.2 * u), q, q), 1.0 * u, p.acc.a([1.0, 0.75, 0.75, 0.55][i]));
-            }
-            let n = ((r.w - 26.0 * u) / (13.0 * u)).floor().clamp(1.0, 9.0) as usize;
-            for i in 0..n {
-                let cx = r.x + 26.0 * u + i as f32 * 13.0 * u;
-                cv.fill_round(R::new(cx - 4.0 * u, r.cy() - 4.0 * u, 8.0 * u, 8.0 * u), 2.5 * u, if i == 1 { p.acc.a(0.85) } else { p.mark.a(0.75) });
-            }
-        }
-        _ => {
-            // three status icons, then the clock's two lines
-            for i in 0..3 {
-                cv.circle(r.x + 9.0 * u + i as f32 * 8.0 * u, r.cy(), 2.2 * u, p.mark, true, 0.0);
-            }
-            let cx = r.r() - 9.0 * u;
-            cv.fill_round(R::new(cx - 16.0 * u, r.cy() - 4.5 * u, 16.0 * u, 3.0 * u), 1.5 * u, p.mark);
-            cv.fill_round(R::new(cx - 12.0 * u, r.cy() + 1.5 * u, 12.0 * u, 2.5 * u), 1.25 * u, p.mark.a(0.7));
-        }
-    }
-}
-
-/// The handle an island leaves at its screen edge `edge` (a picture's rectangle) when it is away.
-fn mini_handle(cv: &Canvas, c: C, isl: R, edge: R, k: usize, s: f32) {
-    let (len, th) = ((isl.h * 0.62).max(10.0 * s), 2.5 * s);
-    match k {
-        LEFT => cv.fill_round(R::new(edge.x + 2.5 * s, isl.cy() - len / 2.0, th, len), th / 2.0, c),
-        APPS => cv.fill_round(R::new(isl.cx() - len * 0.8, edge.b() - th - 2.5 * s, len * 1.6, th), th / 2.0, c),
-        _ => cv.fill_round(R::new(edge.r() - th - 2.5 * s, isl.cy() - len / 2.0, th, len), th / 2.0, c),
-    }
-}
-
-/// An island on a picture `pic`, out (`out` = 1) or away (0): it slides into its edge and leaves a dotted place
-/// and the handle.
-#[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
-fn island_on(cv: &Canvas, t: &Theme, p: &Pic, pic: R, rad: f32, r: R, k: usize, left: u8, out: f32, plate: f32, s: f32) {
-    let away = 1.0 - out;
-    if away > 0.001 {
-        cv.stroke_round_dots(r, r.h / 2.0, t.text2.a(0.85 * away), 1.6 * s);
-    }
-    let (dx, dy) = match k {
-        LEFT => (-away * (r.r() - pic.x + 4.0 * s), 0.0),
-        APPS => (0.0, away * (pic.b() - r.y + 4.0 * s)),
-        _ => (away * (pic.r() - r.x + 4.0 * s), 0.0),
-    };
-    if out > 0.001 && cv.clip_round(pic, rad) {
-        mini_island(cv, p, R::new(r.x + dx, r.y + dy, r.w, r.h), k, left, plate, s);
-        cv.pop_layer();
-    }
-    if away > 0.001 {
-        mini_handle(cv, t.text.a(0.8 * away), r, pic, k, s);
-    }
-}
-
-fn pic_bg(cv: &Canvas, p: &Pic, r: R, rad: f32) {
-    cv.fill_round_vgrad(r, rad, p.top, p.bottom, 1.0);
-}
-
-/// The screen picture: the three islands where they are, each out or away as set; the one whose choices the
-/// pointer is on gets a ring.
-fn islands_picture(cv: &Canvas, t: &Theme, m: &mut Model, pv: R, s: f32, hover: Option<Hit>) {
-    let p = pic_colours(t);
-    let rad = 12.0 * s;
-    pic_bg(cv, &p, pv, rad);
-    cv.stroke_round(pv, rad, t.tile_border, 1.0);
-    let (e, ih) = (8.0 * s, 24.0 * s);
-    let yb = pv.b() - e - ih;
-    let left = m.cfg.left.min(2);
-    // None: the island fades out with what it held
-    let content = if left < 2 {
-        m.fx.snap("pv:lc", left as f32);
-        left
-    } else {
-        m.fx.peek("pv:lc") as u8
-    };
-    let lw = m.fx.get("pv:lw", if left == 1 { 64.0 } else { 74.0 }, 0.2) * s;
-    let top = m.fx.get("pv:top", if m.cfg.status_top && !m.cfg.full { 1.0 } else { 0.0 }, 0.26);
-    // the full bar: one band across the bottom; apps at the left: right after the left island
-    let full = m.fx.get("pv:full", if m.cfg.full { 1.0 } else { 0.0 }, 0.26);
-    let al = m.fx.get("pv:al", if m.cfg.apps_left { 1.0 } else { 0.0 }, 0.26);
-    // a narrow page (one column): the islands get narrower with the picture, never on top of each other
-    let f = (pv.w / (780.0 * s)).min(1.0);
-    let after_left = if left < 2 { pv.x + e + lw + 6.0 * s } else { pv.x + e };
-    let ax = (pv.cx() - 100.0 * s * f) + (after_left - (pv.cx() - 100.0 * s * f)) * al;
-    let rects = [
-        R::new(pv.x + e, yb, lw, ih),
-        R::new(ax, yb, 200.0 * s * f, ih),
-        R::new(pv.r() - e - 120.0 * s * f, yb + (pv.y + e - yb) * top, 120.0 * s * f, ih),
-    ];
-    if full > 0.001 && cv.clip_round(pv, rad) {
-        let band = R::new(pv.x, yb - 4.0 * s, pv.w, pv.b() - yb + 4.0 * s);
-        cv.fill(band, p.isl.a(p.isl.3 * full));
-        cv.fill(R::new(band.x, band.y, band.w, 1.0), p.rim.a(p.rim.3 * full));
-        cv.pop_layer();
-    }
-    let shown = [0, 1, 2].map(|k| m.fx.get(&format!("pv:{k}"), if m.cfg.autohide[k] { 0.0 } else { 1.0 }, 0.26));
-    let there = m.fx.get("pv:l", if left < 2 { 1.0 } else { 0.0 }, 0.26);
-    let hk = hover_island(hover);
-    for k in 0..3 {
-        let a = if k == LEFT { there } else { 1.0 };
-        if a <= 0.001 {
-            continue;
-        }
-        let layer = a < 0.999 && cv.push_opacity(pv, a);
-        island_on(cv, t, &p, pv, rad, rects[k], k, content, shown[k], 1.0 - full, s);
-        let ring = m.fx.get(&format!("pv:ring{k}"), if hk == Some(k) { 1.0 } else { 0.0 }, 0.14);
-        if ring > 0.001 {
-            let r = rects[k].inset(-3.0 * s, -3.0 * s);
-            cv.stroke_round(r, r.h / 2.0, t.accent.a(ring), 1.6 * s);
-        }
-        if layer {
-            cv.pop_layer();
-        }
-    }
-}
-
-/// The switch for all islands: away while an app is maximized (an icon, its name, the switch).
-#[allow(clippy::too_many_arguments)]
-fn max_switch(cv: &Canvas, t: &Theme, m: &mut Model, right: f32, cy: f32, s: f32, hover: Option<Hit>, hits: &mut Vec<(R, Hit)>) {
-    let hh = Hit::SetOpt(33, 0);
-    let hot = hover == Some(hh);
-    let sw = R::new(right - 44.0 * s, cy - 11.0 * s, 44.0 * s, 22.0 * s);
-    let fs = 12.5 * s;
-    let lw = cv.measure(MAX_LABEL, fs, 500);
-    let lx = sw.x - 12.0 * s - lw;
-    let chip = R::new(lx - 9.0 * s - 24.0 * s, cy - 12.0 * s, 24.0 * s, 24.0 * s);
-    let area = R::new(chip.x - 8.0 * s, cy - 17.0 * s, sw.r() + 8.0 * s - (chip.x - 8.0 * s), 34.0 * s);
-    let hk = m.fx.get("isl:max:h", if hot { 1.0 } else { 0.0 }, 0.12);
-    if hk > 0.001 {
-        cv.fill_round(area, 10.0 * s, t.hover.a(t.hover.3 * 0.6 * hk));
-    }
-    cv.fill_round(chip, 7.0 * s, t.accent.a(if t.dark { 0.18 } else { 0.12 }));
-    cv.glyph(0xE740, chip, 12.0 * s, t.accent);
-    cv.text(MAX_LABEL, R::new(lx, cy - 12.0 * s, lw + 4.0 * s, 24.0 * s), fs, 500, Align::Left, t.text);
-    let on = m.cfg.hide_on_max;
-    crate::ui::switch_fx(cv, t, m, "set:33", sw, on, hot, s);
-    hits.push((area, hh));
-}
-
-fn draw_islands(cv: &Canvas, t: &Theme, m: &mut Model, cr: R, s: f32, hover: Option<Hit>, hits: &mut Vec<(R, Hit)>) {
-    cv.fill_round(cr, 16.0 * s, t.tile);
-    cv.stroke_round(cr, 16.0 * s, t.tile_border, 1.0);
-    cv.glyph(0xE8A1, R::new(cr.x + 14.0 * s, cr.y + 10.0 * s, 22.0 * s, 22.0 * s), 13.0 * s, t.accent);
-    cv.text("Islands", R::new(cr.x + 42.0 * s, cr.y + 10.0 * s, 200.0 * s, 22.0 * s), 13.5 * s, 600, Align::Left, t.text);
-    let one = stacked(cr.w, s);
-    if !one {
-        max_switch(cv, t, m, cr.r() - 16.0 * s, cr.y + 21.0 * s, s, hover, hits);
-    }
-    let pv = R::new(cr.x + 12.0 * s, cr.y + CARD_HEAD * s, cr.w - 24.0 * s, PV_H * s);
-    islands_picture(cv, t, m, pv, s, hover);
-    let left = m.cfg.left.min(2) as usize;
-    let vis = |k: usize| m.cfg.autohide[k] as usize;
-    let (shown, auto, off) = ((0xE890u32, "Shown"), (0xED1Au32, "Auto-hide"), (0xE711u32, "Off"));
-    let show_rows = [
-        Row::Seg(30, 0xE7C4, "Left island", vec![shown, auto, off], if left >= 2 { 2 } else { vis(LEFT) }),
-        Row::Seg(31, 0xE71D, "Apps island", vec![shown, auto], vis(APPS)),
-        Row::Seg(32, 0xE823, "Status island", vec![shown, auto], vis(STATUS)),
-        Row::Seg(35, 0xE8A1, "Bar", vec![(0xE8A1, "Islands"), (0xE7FB, "Full width")], m.cfg.full as usize),
-    ];
-    // the left island off: neither is chosen (a choice turns it on with that)
-    let what_rows = [
-        Row::Seg(12, 0xE8FD, "Left island shows", vec![(0xE8FD, "Spaces"), (0xE7C4, "Desktops")], if left < 2 { left } else { usize::MAX }),
-        Row::Seg(5, 0xE8AB, "Status island at", vec![(0xE74B, "Bottom"), (0xE74A, "Top")], m.cfg.status_top as usize),
-        Row::Seg(36, 0xE71D, "Apps at", vec![(0xE740, "Centre"), (0xE76B, "Left")], m.cfg.apps_left as usize),
-        Row::Switch(14, 0xE71E, "Magnify icons", m.cfg.magnify),
-    ];
-    let y0 = pv.b() + 8.0 * s;
-    let inner = R::new(cr.x + 16.0 * s, y0, cr.w - 32.0 * s, 0.0);
-    let rh = ROW * s;
-    if one {
-        for (i, row) in show_rows.iter().chain(what_rows.iter()).enumerate() {
-            draw_row(cv, t, m, row, R::new(inner.x, y0 + i as f32 * rh, inner.w, rh), s, hover, hits, &mut []);
-        }
-        max_switch(cv, t, m, inner.r(), y0 + 8.0 * rh + rh / 2.0, s, hover, hits);
-    } else {
-        let gap = 28.0 * s;
-        let cw = ((inner.w - gap) / 2.0).floor();
-        for (c, rows) in [&show_rows[..], &what_rows[..]].iter().enumerate() {
-            let x = inner.x + c as f32 * (cw + gap);
-            for (i, row) in rows.iter().enumerate() {
-                draw_row(cv, t, m, row, R::new(x, y0 + i as f32 * rh, cw, rh), s, hover, hits, &mut []);
-            }
-        }
-        // a soft line between the two halves
-        let x = (inner.x + cw + gap / 2.0).round() + 0.5;
-        cv.line(x, y0 + 8.0 * s, x, y0 + 4.0 * rh - 8.0 * s, t.line, 1.0);
+        // the left island off: no auto-hide row for it
+        m.cfg.left = 2;
+        assert_eq!(page(&m, 2)[0].rows.len(), 2);
+        // Reset shows only once an island was dragged
+        assert_eq!(page(&m, 2)[1].rows.len(), 1);
+        m.cfg.island_pos[APPS] = Some((0.5, 0.1));
+        assert_eq!(page(&m, 2)[1].rows.len(), 2);
+        // signed in: the account and Sign out instead of the two sign-in buttons
+        assert!(matches!(&page(&m, SEC_AI)[0].rows[0], Row::Buttons(_, _, _, b) if b.len() == 2));
+        m.ai_account = Some(("mistral".into(), "x".into()));
+        assert!(matches!(&page(&m, SEC_AI)[0].rows[0], Row::Buttons(_, l, _, b) if b.len() == 1 && l == "Mistral"));
     }
 }

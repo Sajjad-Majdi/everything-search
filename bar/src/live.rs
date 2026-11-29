@@ -1783,7 +1783,7 @@ impl App {
                 (r, hs, vec![])
             }
             PanelKind::Settings => {
-                crate::setpage::draw_settings(cv, &t, &mut self.m, w, h, s, p.hover)
+                crate::setpage::draw_settings(cv, &t, &mut self.m, w, h, s, p.hover, None)
             }
             PanelKind::Preview(i) => {
                 let d = b.dock.get(i).cloned().unwrap_or_default();
@@ -3170,11 +3170,26 @@ impl App {
                 }
             }
             Hit::QAiError => {
-                // the fix is in Settings (switch, key, relay)
+                // the fix is in Settings > AI (switch, key, relay)
                 if !(self.m.ai_on && (self.m.ai_key || !self.m.ai_gemini)) {
+                    self.m.set_sec = crate::setpage::SEC_AI;
                     self.open_panel(PanelKind::Settings, bar);
                     return;
                 }
+            }
+            Hit::SetNav(k) => {
+                self.settings_section(k);
+                return;
+            }
+            Hit::SetBtn(b) => {
+                match b {
+                    0 => self.reset_island_pos(),
+                    1 => self.ai_sign_in("deepseek"),
+                    2 => self.ai_sign_in("mistral"),
+                    _ => self.ai_sign_out(),
+                }
+                self.paint_panel();
+                return;
             }
             Hit::SetField(k) => self.focus_edit(if k == 0 { EditField::Key } else { EditField::Relay }),
             Hit::SetClear(k) => {
@@ -3769,12 +3784,73 @@ impl App {
         taskbar::save_hidden_windows(&[]);
     }
 
+    /// The Settings window opens section `k`: its plate glides there and its page slides in from that side.
+    fn settings_section(&mut self, k: u8) {
+        let k = k.min(crate::setpage::SECTIONS.len() as u8 - 1);
+        if k == self.m.set_sec {
+            return;
+        }
+        // a text box on the page that goes keeps what was typed
+        self.leave_edit();
+        self.m.set_dir = if k > self.m.set_sec { 1.0 } else { -1.0 };
+        self.m.set_sec = k;
+        self.m.set_scroll = 0.0;
+        self.m.fx.snap("set:pg", 0.0);
+        start_anim();
+        self.paint_panel();
+    }
+
+    /// Settings > Status: VPN row `i` hidden (`v` 0) or its tile on Quick Settings page `v` (at that page's end,
+    /// unless it is on that page already).
+    fn set_vpn_tile(&mut self, i: usize, v: u8) {
+        let Some(r) = crate::setpage::vpn_rows(&self.m).into_iter().nth(i) else { return };
+        self.m.cfg.quick_hidden.retain(|n| n != r.tile);
+        if v == 0 {
+            self.m.cfg.quick_hidden.push(r.tile.to_string());
+        } else {
+            let shown: Vec<&'static str> = quick_tiles(&self.m).iter().map(|t| t.name).collect();
+            if let Some(from) = shown.iter().position(|n| *n == r.tile) {
+                let page = (v - 1) as usize;
+                if from / QUICK_PER_PAGE != page {
+                    let to = ((page + 1) * QUICK_PER_PAGE - 1).min(shown.len() - 1);
+                    self.m.cfg.quick_order = quick_move(&self.m.cfg.quick_order, &shown, from, to);
+                }
+            }
+        }
+        self.m.cfg.save();
+        self.paint_panel();
+    }
+
+    /// Settings > Auto-hide > Reset: every dragged island back in its own place.
+    fn reset_island_pos(&mut self) {
+        self.m.cfg.island_pos = [None; 3];
+        self.m.cfg.save();
+        self.build_bars();
+        self.fold_check();
+        self.paint_all();
+        self.raise_panel();
+    }
+
+    /// Settings > AI > Sign in with DeepSeek / Mistral.
+    /// Merge note: the AI search work opens its in-app sign-in window here and fills `m.ai_account` when done.
+    fn ai_sign_in(&mut self, provider: &str) {
+        taskbar::log(&format!("settings: sign in with {provider} asked (the sign-in window comes with the AI search work)"));
+    }
+
+    /// Settings > AI > Sign out. Merge note: the AI search work also forgets its saved sign-in here.
+    fn ai_sign_out(&mut self) {
+        self.m.ai_account = None;
+    }
+
     /// The settings page: option `o` set to `v`.
     fn set_option(&mut self, o: u8, v: u8) {
+        // Status > Quick Settings: a VPN app's tile
+        if (50..60).contains(&o) {
+            self.set_vpn_tile((o - 50) as usize, v);
+            return;
+        }
         let c = &mut self.m.cfg;
         let mut rebuild = false;
-        // the page changes height (rows shown or hidden): a new window of the new size
-        let mut rebuild_page = false;
         // leaving workspaces: every window they hid comes back first
         let mut leave_ws = false;
         // an island goes away or comes out (no new windows: the islands slide)
@@ -3831,8 +3907,9 @@ impl App {
                 c.autohide[(o - 30) as usize] = v == 1;
                 refold = true;
             }
+            // a maximized app: the islands hide (0) or stay shown (1)
             33 => {
-                c.hide_on_max = !c.hide_on_max;
+                c.hide_on_max = v == 0;
                 refold = true;
             }
             14 => {
@@ -3854,9 +3931,10 @@ impl App {
             }
             7 => {
                 let on = !rtbcore::aiwall::enabled();
-                let _ = rtbcore::aiwall::set_enabled(on);
+                if let Err(e) = rtbcore::aiwall::set_enabled(on) {
+                    taskbar::log(&format!("settings: AI wallpapers switch: {e}"));
+                }
                 self.m.ai_on = on;
-                rebuild_page = true;
             }
             8 => {
                 // the on/off switch: the bar quits (off) or starts (on, from the Settings-only window)
@@ -3864,10 +3942,10 @@ impl App {
                 return;
             }
             9 => {
-                let _ = rtbcore::aiwall::set_gemini(v == 1);
+                if let Err(e) = rtbcore::aiwall::set_gemini(v == 1) {
+                    taskbar::log(&format!("settings: picture maker: {e}"));
+                }
                 self.m.ai_gemini = v == 1;
-                self.m.edit = None;
-                rebuild_page = true;
             }
             _ => {}
         }
@@ -3886,12 +3964,9 @@ impl App {
         if refold {
             self.fold_check();
         }
-        // icons are drawn per theme only once: a new theme or glass keeps them; a rebuild makes new windows
-        if rebuild_page {
-            let bar = self.panel.as_ref().map(|p| p.bar).unwrap_or(0);
-            // open_panel replaces the page without closing it (closing ends a Settings-only run)
-            self.open_panel(PanelKind::Settings, bar);
-        } else if rebuild {
+        // icons are drawn per theme only once: a new theme or glass keeps them; a rebuild makes new windows (the
+        // Settings window keeps its size whatever rows its page shows)
+        if rebuild {
             self.build_bars();
             if status_moved {
                 // the status island comes in from the right at its new place
@@ -5978,6 +6053,12 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                 a.paint_panel();
                 return;
             }
+            // the Settings window: Up and Down move through its sections
+            if kind == Some(PanelKind::Settings) && matches!(k, VK_UP | VK_DOWN) {
+                let to = if k == VK_UP { a.m.set_sec.saturating_sub(1) } else { a.m.set_sec + 1 };
+                a.settings_section(to);
+                return;
+            }
             // the search text is a real text box: caret keys, selection, clipboard, undo. Up and Down still move
             // through the results; on the Start page's grids, with nothing typed, the arrows still move the tiles
             let paste = (ctrl && !shift && k == VK_V) || (shift && !ctrl && k == VK_INSERT);
@@ -6663,29 +6744,38 @@ fn selftest_steps() -> Vec<Step> {
         // round 6: the new settings (test data only; never the on/off switch, never a desktop button)
         Open(PanelKind::Settings),
         Check("settings open"),
+        // round 13: the Settings window's sections (Appearance, Layout, Auto-hide, Status, AI)
+        Click(|h| matches!(h, Hit::SetNav(0))),
         Click(|h| matches!(h, Hit::QSlider(1))),
         Check("transparency slider"),
         Click(|h| matches!(h, Hit::QSlider(0))),
         Click(|h| matches!(h, Hit::SetOpt(0, 2))),
         Click(|h| matches!(h, Hit::SetOpt(0, 0))),
+        Click(|h| matches!(h, Hit::SetNav(1))),
+        Check("settings layout"),
         Click(|h| matches!(h, Hit::SetOpt(12, 1))),
         Check("left desktops"),
         Click(|h| matches!(h, Hit::SetOpt(30, 2))),
         Click(|h| matches!(h, Hit::SetOpt(12, 0))),
         // the islands (Sajjad 2026-11-28): each one shown or hidden at its edge, the left one's content, the
         // status place, and all of them away over a maximized app
+        Click(|h| matches!(h, Hit::SetNav(2))),
+        Check("settings auto-hide"),
         Click(|h| matches!(h, Hit::SetOpt(32, 1))),
         Check("status auto-hide"),
         Click(|h| matches!(h, Hit::SetOpt(31, 1))),
         Click(|h| matches!(h, Hit::SetOpt(30, 1))),
         Check("all auto-hide"),
+        Click(|h| matches!(h, Hit::SetNav(1))),
         Click(|h| matches!(h, Hit::SetOpt(30, 2))),
         Check("left off"),
         Click(|h| matches!(h, Hit::SetOpt(12, 1))),
         Check("left desktops hidden"),
+        Click(|h| matches!(h, Hit::SetNav(2))),
         Click(|h| matches!(h, Hit::SetOpt(30, 0))),
         Click(|h| matches!(h, Hit::SetOpt(31, 0))),
         Click(|h| matches!(h, Hit::SetOpt(32, 0))),
+        Click(|h| matches!(h, Hit::SetNav(1))),
         Click(|h| matches!(h, Hit::SetOpt(12, 0))),
         Check("all shown"),
         MaxWin(true),
@@ -6697,17 +6787,26 @@ fn selftest_steps() -> Vec<Step> {
         Check("start keeps the apps island out"),
         Key(VK_ESCAPE),
         Open(PanelKind::Settings),
-        Click(|h| matches!(h, Hit::SetOpt(33, 0))),
-        Check("maximized, option off"),
+        Click(|h| matches!(h, Hit::SetNav(2))),
+        Click(|h| matches!(h, Hit::SetOpt(33, 1))),
+        Check("maximized, islands kept"),
         Click(|h| matches!(h, Hit::SetOpt(33, 0))),
         MaxWin(false),
         Check("app gone"),
+        Click(|h| matches!(h, Hit::SetNav(1))),
         Click(|h| matches!(h, Hit::SetOpt(5, 1))),
         Check("status top"),
         Click(|h| matches!(h, Hit::SetOpt(5, 0))),
+        // the keys move through the sections; the Status page (meter, VPN tiles) and the AI page
+        Key(VK_DOWN),
+        Key(VK_DOWN),
+        Check("settings status"),
+        Key(VK_DOWN),
+        Check("settings ai"),
         Wheel(-240),
         Wheel(240),
         Check("settings scrolled"),
+        Key(VK_UP),
         Key(VK_ESCAPE),
     ]
 }

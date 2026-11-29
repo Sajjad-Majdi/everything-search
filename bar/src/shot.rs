@@ -139,6 +139,12 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
             "gpu" => m.cfg.meter_gpu = n > 0.0,
             "magx" => mo.mag = Some((n * o.scale, 1.0)),
             "desks" => m.vdesks = (1..=(n as usize).max(1)).map(|i| i.to_string()).collect(),
+            // the Settings window: the open section; a signed-in AI search account (a Persian test name); an island
+            // dragged away (the Reset row); islands kept over a maximized app
+            "sec" => m.set_sec = n as u8,
+            "account" => m.ai_account = (n > 0.0).then(|| ("deepseek".to_string(), "حساب آزمایشی".to_string())),
+            "moved" => m.cfg.island_pos[APPS] = (n > 0.0).then_some((0.5, 0.2)),
+            "keep" => m.cfg.hide_on_max = n <= 0.0,
             _ => {}
         }
     }
@@ -319,7 +325,7 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
                 m.standalone = o.panel == "settings-off";
                 m.ai_on = matches!(o.panel.as_str(), "settings-ai" | "settings-gemini");
                 m.ai_gemini = o.panel == "settings-gemini";
-                let _ = crate::setpage::draw_settings(&cv, &t, &mut m, w as f32, h as f32, s, None);
+                let _ = crate::setpage::draw_settings(&cv, &t, &mut m, w as f32, h as f32, s, None, Some(&blurred));
             }
             "q-wifi" | "q-wifi-open" | "q-bt" | "q-sound" | "q-project" | "q-a11y" | "q-bg" => {
                 // a Quick Settings page with this PC's real data (read only)

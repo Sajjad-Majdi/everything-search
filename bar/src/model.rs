@@ -69,11 +69,16 @@ pub struct Config {
     pub old_glass: bool,
     /// the Quick Settings tiles in the user's order (tile names; empty = the default order), six to a page
     pub quick_order: Vec<String>,
+    /// Quick Settings tiles turned off in Settings > Status (VPN apps; tile names)
+    pub quick_hidden: Vec<String>,
+    /// where each island (LEFT, APPS, STATUS) was dragged to, as fractions of its screen (None: its own place).
+    /// Merge note: a placeholder for the island-drag work; Settings > Auto-hide shows Reset while one is set.
+    pub island_pos: [Option<(f32, f32)>; 3],
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { theme: ThemeMode::Auto, accent: None, meter: true, meter_cpu: false, meter_ram: false, meter_gpu: false, launcher_center: true, status_top: false, pins: vec![], pins_set: false, blur: true, transp: 70, strength: 50, left: 0, left_was: 0, autohide: [false; 3], hide_on_max: true, magnify: true, full: false, apps_left: false, workspaces: vec!["Main".into()], start_pins: None, start_folders: vec![], old_glass: false, quick_order: vec![] }
+        Config { theme: ThemeMode::Auto, accent: None, meter: true, meter_cpu: false, meter_ram: false, meter_gpu: false, launcher_center: true, status_top: false, pins: vec![], pins_set: false, blur: true, transp: 70, strength: 50, left: 0, left_was: 0, autohide: [false; 3], hide_on_max: true, magnify: true, full: false, apps_left: false, workspaces: vec!["Main".into()], start_pins: None, start_folders: vec![], old_glass: false, quick_order: vec![], quick_hidden: vec![], island_pos: [None; 3] }
     }
 }
 
@@ -144,6 +149,11 @@ impl Config {
                 .unwrap_or_default(),
             old_glass: v["old_glass"].as_bool().unwrap_or(false),
             quick_order: v["quick_tiles"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default(),
+            quick_hidden: v["quick_hidden"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default(),
+            island_pos: [0, 1, 2].map(|k| {
+                let p = &v["island_pos"][k];
+                Some((p[0].as_f64()? as f32, p[1].as_f64()? as f32))
+            }),
         };
         let mut c = c;
         c.blur = c.transp > 0;
@@ -178,6 +188,12 @@ impl Config {
         }
         if !self.quick_order.is_empty() {
             v["quick_tiles"] = json!(self.quick_order);
+        }
+        if !self.quick_hidden.is_empty() {
+            v["quick_hidden"] = json!(self.quick_hidden);
+        }
+        if self.island_pos.iter().any(|p| p.is_some()) {
+            v["island_pos"] = json!(self.island_pos.map(|p| p.map(|(x, y)| [x, y])));
         }
         v
     }
@@ -1160,8 +1176,14 @@ pub struct Model {
     pub qssid: String,
     /// how far the page's list is scrolled (pixels)
     pub qscroll: f32,
-    /// the settings page scrolls when it is taller than the screen
+    /// the Settings window: the open section's page scrolls when it is taller than the window
     pub set_scroll: f32,
+    /// the open Settings section (setpage::SECTIONS), and the way its page came in (1 from below, -1 from above)
+    pub set_sec: u8,
+    pub set_dir: f32,
+    /// the AI search account: (provider "deepseek" | "mistral", account name); None = signed out.
+    /// Merge note: a placeholder for the AI search sign-in work, which fills it from its own store.
+    pub ai_account: Option<(String, String)>,
     /// height of the monitor the open panel is on (tall pages fit under a top status area)
     pub scr_h: f32,
     /// the layout of the app in front (the language list checks it)
@@ -1281,6 +1303,9 @@ impl Model {
             qssid: String::new(),
             qscroll: 0.0,
             set_scroll: 0.0,
+            set_sec: 0,
+            set_dir: 1.0,
+            ai_account: None,
             scr_h: 0.0,
             kb_hkl: 0,
             kb_anim: None,
@@ -1607,7 +1632,7 @@ mod tests {
     fn config_round_trip() {
         let dir = std::env::temp_dir().join(format!("rtb-bar-cfg-{}", std::process::id()));
         unsafe { std::env::set_var("RTB_DATA_DIR", &dir) };
-        let c = Config { theme: ThemeMode::Light, accent: Some(0x123456), pins: vec!["a".into()], status_top: true, quick_order: vec!["Cast".into(), "Wi-Fi".into()], ..Default::default() };
+        let c = Config { theme: ThemeMode::Light, accent: Some(0x123456), pins: vec!["a".into()], status_top: true, quick_order: vec!["Cast".into(), "Wi-Fi".into()], quick_hidden: vec!["Windscribe".into()], island_pos: [None, Some((0.25, 0.5)), None], ..Default::default() };
         c.save();
         let (l, found) = Config::load();
         assert!(found);
@@ -1616,6 +1641,9 @@ mod tests {
         assert_eq!(l.pins, vec!["a".to_string()]);
         assert!(l.status_top && l.launcher_center);
         assert_eq!(l.quick_order, ["Cast", "Wi-Fi"]);
+        assert_eq!(l.quick_hidden, ["Windscribe"]);
+        assert_eq!(l.island_pos, [None, Some((0.25, 0.5)), None]);
+        assert_eq!(Config::from_json(&json!({})).island_pos, [None; 3]);
         let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]
