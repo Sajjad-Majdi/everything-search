@@ -211,7 +211,15 @@ pub fn score(q: &str, s: &Setting) -> Option<(i32, Vec<usize>, usize)> {
     let qn = qw.join(" ");
     let mut names: Vec<&str> = vec![s.en, s.fa];
     names.extend_from_slice(s.words);
-    let best = names.iter().enumerate().filter_map(|(i, n)| crate::search::score(&qn, n).map(|(sc, m)| (sc, m, i))).filter(|x| x.0 >= 400).max_by_key(|x| x.0);
+    // a hit in the page's own name beats the same hit in one of its other words ("display": Advanced display above
+    // Language and region's "display language")
+    let best = names
+        .iter()
+        .enumerate()
+        .filter_map(|(i, n)| crate::search::score(&qn, n).map(|(sc, m)| (sc, m, i)))
+        .filter(|x| x.0 >= 400)
+        .map(|(sc, m, i)| (if i > 1 { sc - 150 } else { sc }, m, i))
+        .max_by_key(|x| x.0);
     if best.is_some() {
         return best;
     }

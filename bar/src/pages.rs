@@ -1300,8 +1300,10 @@ fn answer_hit(a: &rtbcore::answers::Answer) -> SHit {
 
 /// The "Ask AI" row (Shift+Enter): while it works, and what it said last.
 fn ai_row(m: &Model) -> Option<SHit> {
-    let q = m.results.query.trim();
-    if q.chars().count() < 2 || m.results.calc.is_some() {
+    let (_, rest) = rtbcore::search::split_filter(m.results.query.trim());
+    let q = rest.trim();
+    // no row for a filter word alone or half typed (":se", ":set")
+    if q.chars().count() < 2 || m.results.calc.is_some() || (q.starts_with(':') && !q.contains(char::is_whitespace)) {
         return None;
     }
     let r = &m.results;
