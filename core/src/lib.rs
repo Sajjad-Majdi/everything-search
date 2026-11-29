@@ -33,4 +33,8 @@ pub mod vdesk;
 pub mod vpn;
 pub mod winkey;
 pub mod winlist;
+// Rust Seek & Date (the light edition): its names, the Win+F hook, the Windows clock's place
+pub mod seekname;
+pub mod trayclock;
+pub mod winf;
 pub mod wlan;

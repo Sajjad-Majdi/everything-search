@@ -2178,6 +2178,8 @@ pub enum MenuAct {
     TaskManager,
     ShowDesktop,
     BarSettings,
+    /// quit the app (Rust Seek & Date's clock menu)
+    Quit,
     /// a small grey title over a group of rows (not clickable)
     Head,
     /// a thin line between groups (not clickable)
@@ -2251,6 +2253,8 @@ pub fn bar_menu(kind: BarMenu, m: &Model) -> Vec<(String, u32, MenuAct)> {
             ("Power and battery".into(), 0xEBB5, MenuAct::Uri("ms-settings:batterysaver")),
             ("Rust Taskbar settings".into(), g::SETTINGS, MenuAct::BarSettings),
         ],
+        // Rust Seek & Date: its own short menu on the Windows clock
+        BarMenu::Clock if m.clock_only => crate::live::seek_clock_menu(),
         BarMenu::Clock => vec![
             ("Notifications".into(), 0xEA8F, MenuAct::Uri("ms-actioncenter:")),
             ("Adjust date and time".into(), 0xE787, MenuAct::Uri("ms-settings:dateandtime")),

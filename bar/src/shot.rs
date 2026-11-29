@@ -37,7 +37,7 @@ pub struct ShotOpts {
     pub sets: Vec<(String, String)>,
 }
 
-fn load_picture(cv: &Canvas, path: &str, max_w: u32) -> Option<ID2D1Bitmap> {
+pub(crate) fn load_picture(cv: &Canvas, path: &str, max_w: u32) -> Option<ID2D1Bitmap> {
     unsafe {
         let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
         let wp = util::wide(path);

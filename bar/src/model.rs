@@ -1268,6 +1268,8 @@ pub struct Model {
     pub layouts: Vec<(isize, u16, String)>,
     /// only the Settings page runs (the bar is off; the on/off switch there starts it)
     pub standalone: bool,
+    /// Rust Seek & Date: no bar at all; only our clock over the Windows clock, its calendar and the search page
+    pub clock_only: bool,
     /// the text field being typed in (a real text box)
     pub edit: Option<(EditField, crate::field::Field)>,
     /// wallpaper thumbnails are read right here (screenshots) instead of on a worker
@@ -1383,6 +1385,7 @@ impl Model {
             jump: vec![],
             dmenu: DockMenuInfo::default(),
             standalone: false,
+            clock_only: false,
             edit: None,
             search_gen: 0,
         }

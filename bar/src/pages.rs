@@ -1410,7 +1410,17 @@ pub fn app_acts(m: &Model, id: &str) -> Vec<(String, u32, CtxAct)> {
         v.push(("App settings".to_string(), g::SETTINGS, CtxAct::AppSettings(id.to_string())));
     }
     v.push(("Uninstall".to_string(), g::DELETE, CtxAct::Uninstall(id.to_string())));
+    no_pins_in_clock_edition(m, &mut v);
     v
+}
+
+/// Rust Seek & Date has no Start page and no bar of its own: no rows that pin to them (and no double lines left).
+pub fn no_pins_in_clock_edition(m: &Model, v: &mut Vec<(String, u32, CtxAct)>) {
+    if !m.clock_only {
+        return;
+    }
+    v.retain(|r| !matches!(r.2, CtxAct::PinStart(_) | CtxAct::UnpinStart(_) | CtxAct::PinBar(_) | CtxAct::UnpinBar(_) | CtxAct::MoveFirst(_)));
+    v.dedup_by(|a, b| matches!(a.2, CtxAct::Separator) && matches!(b.2, CtxAct::Separator));
 }
 
 /// Height of the labelled actions under an app's best match (wrapped pills).

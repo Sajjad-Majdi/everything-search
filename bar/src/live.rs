@@ -29,6 +29,15 @@ use windows::core::PCWSTR;
 #[path = "dnd.rs"]
 mod dnd;
 
+/// Rust Seek & Date (the light edition: no bar; our clock over the Windows clock, its calendar, Win+F search).
+/// Child modules too: they work on the app's own state.
+#[path = "clockmode.rs"]
+mod clockmode;
+#[path = "clockface.rs"]
+pub(crate) mod clockface;
+#[allow(unused_imports)]
+pub use clockmode::{ClockOpts, find_main as find_seek_main, run_clock, seek_clock_menu};
+
 const WM_STATUS: u32 = WM_APP + 10;
 const WM_APPS: u32 = WM_APP + 11;
 const WM_ACTS: u32 = WM_APP + 12;
@@ -800,10 +809,13 @@ impl App {
             let (y, h) = if whole { (mon.rect.top, mon.rect.bottom - mon.rect.top) } else { (mon.rect.bottom - strip, strip) };
             self.bars.push(Bar { isl: vec![], mon, origin: (x, y), size: (w, h), lay: BarLayout::default(), dock: vec![], hover: None, hidden_for_fullscreen: false, glide: None, preview_wait: None, mag_x: 0.0, mag: (0.0, 0.0, std::time::Instant::now()), magwin: None, shade: None, shade_key: None, fold, maxed, moving: false });
         }
+        if self.m.clock_only {
+            clockmode::after_build(self);
+        }
     }
 
     fn paint_bar(&mut self, i: usize) {
-        if self.m.standalone {
+        if self.m.standalone || self.m.clock_only {
             return;
         }
         // tests: how long each bar frame takes (RTB_SELFTEST / RTB_TRACE_FRAMES)
@@ -1961,6 +1973,10 @@ impl App {
     }
 
     fn tick(&mut self) {
+        if self.m.clock_only {
+            clockmode::tick(self);
+            return;
+        }
         if self.device_lost {
             self.rebuild_device();
         }
@@ -2238,6 +2254,10 @@ impl App {
         }
         if !rtbcore::aiweb::available() {
             self.m.results.ai_note = "Sign in first: Settings \u{203a} AI".into();
+            if self.m.clock_only {
+                self.m.results.ai_note = "Sign in to DeepSeek in the window that opens, then ask again".into();
+                self.ai_sign(rtbcore::aiweb::Provider::DeepSeek, true);
+            }
             self.paint_panel();
             return;
         }
@@ -2272,13 +2292,20 @@ impl App {
         if AI_SIGNING.swap(true, Ordering::SeqCst) {
             return;
         }
-        let Some(rtb) = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("rtb.exe"))).filter(|r| r.is_file()) else {
+        // the clock edition has no rtb.exe: its own exe opens the sign-in window (--ai-login)
+        let own = self.m.clock_only.then(|| std::env::current_exe().ok()).flatten();
+        let Some(rtb) = own.clone().or_else(|| std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("rtb.exe"))).filter(|r| r.is_file())) else {
             taskbar::log("AI sign-in: rtb.exe is not next to the bar");
             AI_SIGNING.store(false, Ordering::SeqCst);
             return;
         };
         let mut cmd = std::process::Command::new(rtb);
-        cmd.arg(if sign_in { "ai-login" } else { "ai-logout" }).arg(p.id()).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        if own.is_some() {
+            cmd.arg(if sign_in { "--ai-login" } else { "--ai-logout" }).arg(p.id());
+        } else {
+            cmd.arg(if sign_in { "ai-login" } else { "ai-logout" }).arg(p.id());
+        }
+        cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
         {
             use std::os::windows::process::CommandExt;
             // no console window; the sign-in window is its own
@@ -2582,6 +2609,7 @@ impl App {
                 v.push(("App settings".to_string(), g::SETTINGS, CtxAct::AppSettings(id.to_string())));
             }
             v.push(("Uninstall".to_string(), g::DELETE, CtxAct::Uninstall(id.to_string())));
+            crate::pages::no_pins_in_clock_edition(m, &mut v);
             v
         };
         let file_rows = |rc: &Recent| {
@@ -3640,6 +3668,9 @@ impl App {
             _ => None,
         };
         self.close_panel();
+        if self.m.clock_only && clockmode::menu_act(self, &act) {
+            return;
+        }
         match act {
             MenuAct::NewWindow => {
                 if let Some(id) = item.as_ref().and_then(|d| d.app_id.clone()) {
@@ -3789,6 +3820,7 @@ impl App {
                 self.open_panel(PanelKind::Settings, bar);
                 return;
             }
+            MenuAct::Quit => unsafe { PostQuitMessage(0) },
             MenuAct::NewDesk => {
                 std::thread::spawn(|| {
                     let _ = rtbcore::vdesk::create(Mode::Apply);
@@ -4971,6 +5003,8 @@ unsafe extern "system" fn mag_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
 
 unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let handled = match m {
+        // Rust Seek & Date: Win+F, the Windows clock's place, its timers
+        _ if clockmode::owns(h, m, wp) => with_app(|a| clockmode::on_main(a, m, wp, lp)).is_some(),
         // a pinned app can be dragged to a new place (like Windows)
         WM_LBUTTONDOWN => with_app(|a| {
             let (x, y) = lparam_xy(lp);
@@ -6430,16 +6464,30 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
 // ---------------------------------------------------------------------------------------------------------------
 
 pub fn run(target: Option<taskbar::Target>, quit_after: Option<u64>, win_key: bool, standalone: bool, launch: (Vec<String>, String)) -> Result<(), String> {
-    taskbar::log(&format!("starting {} ({})", env!("CARGO_PKG_VERSION"), if standalone { "settings only" } else { "bar" }));
+    run_with(target, quit_after, win_key, standalone, launch, None)
+}
+
+/// The bar, the Settings-only window, or (`clock`) Rust Seek & Date.
+fn run_with(target: Option<taskbar::Target>, quit_after: Option<u64>, win_key: bool, standalone: bool, launch: (Vec<String>, String), clock: Option<ClockOpts>) -> Result<(), String> {
+    taskbar::log(&format!("starting {} ({})", if clock.is_some() { rtbcore::seekname::SEEK_VERSION } else { env!("CARGO_PKG_VERSION") }, if clock.is_some() { rtbcore::seekname::SEEK_NAME } else if standalone { "settings only" } else { "bar" }));
     let _com = util::Com::init();
     dnd::init();
     let _ = LAUNCH.set(launch);
-    // Settings only: no taskbar, no Win key, no tray, no pipe (the bar it starts takes those)
-    let (target, win_key) = if standalone { (None, false) } else { (target, win_key) };
+    // Settings only: no taskbar, no Win key, no tray, no pipe (the bar it starts takes those). The clock edition
+    // never touches the taskbar either
+    let (target, win_key) = if standalone || clock.is_some() { (None, false) } else { (target, win_key) };
     // one bar per session (per pipe name, so test copies with RTB_PIPE never meet the real one)
-    let mutex_name = util::wide(&format!("Local\\RustTaskbar-{}{}", if standalone { "settings-" } else { "" }, progress::pipe_name()));
+    let mutex_name = util::wide(&match &clock {
+        Some(_) => clockmode::mutex_name(),
+        None => format!("Local\\RustTaskbar-{}{}", if standalone { "settings-" } else { "" }, progress::pipe_name()),
+    });
     let _mutex = unsafe { windows::Win32::System::Threading::CreateMutexW(None, true, PCWSTR(mutex_name.as_ptr())) };
-    if unsafe { windows::Win32::Foundation::GetLastError() } == ERROR_ALREADY_EXISTS {
+    let taken = unsafe { windows::Win32::Foundation::GetLastError() } == ERROR_ALREADY_EXISTS;
+    if taken && clock.is_some() {
+        if clockmode::other_copy_runs() {
+            return Ok(());
+        }
+    } else if taken {
         // another copy holds the lock. A live bar has its window: then this one goes. A copy stuck while exiting
         // (2026-11-28: one thread left in a Windows wait, not even killable) has none: then this one runs anyway,
         // or an update would leave no bar at all
@@ -6470,6 +6518,9 @@ pub fn run(target: Option<taskbar::Target>, quit_after: Option<u64>, win_key: bo
             let wc = WNDCLASSW { lpfnWndProc: Some(proc_), hInstance: inst.into(), lpszClassName: PCWSTR(cls.as_ptr()), hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(), ..Default::default() };
             RegisterClassW(&wc);
         }
+        if clock.is_some() {
+            clockmode::register_classes(inst.into(), bar_proc);
+        }
     }
     let dev: &'static Dev = Box::leak(Box::new(Dev::new().map_err(|e| e.message())?));
     taskbar::log("graphics device ready");
@@ -6478,6 +6529,9 @@ pub fn run(target: Option<taskbar::Target>, quit_after: Option<u64>, win_key: bo
     cfg.blur = blur_now(cfg.transp);
     let mut m = Model::new(cfg);
     m.standalone = standalone;
+    if clock.is_some() {
+        clockmode::adjust_model(&mut m);
+    }
     m.status = read_status();
     m.searches = load_searches();
     let recent_slot = Arc::new(Mutex::new(None));
@@ -6525,8 +6579,8 @@ pub fn run(target: Option<taskbar::Target>, quit_after: Option<u64>, win_key: bo
     let run_name = LAUNCH.get().map(|l| l.1.clone()).unwrap_or_else(|| rtbcore::onoff::DEFAULT_RUN_NAME.to_string());
     let main = unsafe {
         let inst = GetModuleHandleW(None).map_err(|e| e.message())?;
-        let cls = util::wide(MAIN_CLASS);
-        let title = util::wide(&rtbcore::onoff::main_title(&run_name));
+        let cls = util::wide(&if clock.is_some() { clockmode::main_class() } else { MAIN_CLASS.to_string() });
+        let title = util::wide(&if clock.is_some() { clockmode::main_class() } else { rtbcore::onoff::main_title(&run_name) });
         CreateWindowExW(WS_EX_TOOLWINDOW, PCWSTR(cls.as_ptr()), PCWSTR(title.as_ptr()), WS_POPUP, 0, 0, 0, 0, None, None, Some(inst.into()), None).map_err(|e| e.message())?
     };
     MAIN_HWND.store(main.0 as isize, Ordering::SeqCst);
@@ -6557,7 +6611,8 @@ pub fn run(target: Option<taskbar::Target>, quit_after: Option<u64>, win_key: bo
         });
         let slot = status_slot.clone();
         let stop2 = stop.clone();
-        std::thread::spawn(move || {
+        // the clock edition shows no status: read once at the start (and on settings broadcasts) only
+        if clock.is_none() { std::thread::spawn(move || {
             let _c = util::Com::init();
             // a full read every 15 s, or every 3 s while Quick Settings shows it all; the quick part every 3 s
             let mut last: Option<Status> = None;
@@ -6573,11 +6628,11 @@ pub fn run(target: Option<taskbar::Target>, quit_after: Option<u64>, win_key: bo
                 *slot.lock().unwrap() = Some(st);
                 post(WM_STATUS);
             }
-        });
+        }); }
     }
     // live activities pipe (not for the Settings-only window: the bar it starts serves it)
     let pipe_stop = Arc::new(AtomicBool::new(false));
-    let pipe_thread = (!standalone).then(|| {
+    let pipe_thread = (!standalone && clock.is_none()).then(|| {
         let (store, stop3) = (acts.clone(), pipe_stop.clone());
         std::thread::spawn(move || progress::serve(store, stop3, move || post(WM_ACTS)))
     });
@@ -6593,12 +6648,15 @@ pub fn run(target: Option<taskbar::Target>, quit_after: Option<u64>, win_key: bo
         a.tick();
     });
     let hook = if win_key { winkey::start_thread(main, WM_WINKEY) } else { None };
+    let clock_run = clock.as_ref().map(|c| clockmode::start(main, c));
     if standalone {
         with_app(|a| a.open_panel(PanelKind::Settings, 0));
     }
     unsafe {
         SetTimer(Some(main), T_TICK, 1000, None);
-        SetTimer(Some(main), T_LANG, 100, None);
+        if clock.is_none() {
+            SetTimer(Some(main), T_LANG, 100, None);
+        }
         if let Some(sec) = quit_after {
             SetTimer(Some(main), T_QUIT, (sec * 1000) as u32, None);
         }
@@ -6628,6 +6686,9 @@ pub fn run(target: Option<taskbar::Target>, quit_after: Option<u64>, win_key: bo
     });
     if let Some((t, tid)) = hook {
         winkey::stop_thread(t, tid);
+    }
+    if let Some(c) = clock_run {
+        clockmode::stop(c);
     }
     with_app(|a| a.show_all_workspaces());
     stop.store(true, Ordering::SeqCst);
