@@ -155,7 +155,11 @@ pub fn recently_installed(apps: &[App], n: usize) -> Vec<(String, u64)> {
             }
             let p = e.path();
             if p.is_dir() {
-                stack.push(p);
+                // Windows' own folders: an update makes their shortcuts again, they are not installed apps
+                let n = e.file_name().to_string_lossy().to_lowercase();
+                if !["windows powershell", "windows tools", "administrative tools", "accessibility", "accessories", "system tools", "maintenance", "startup"].contains(&n.as_str()) {
+                    stack.push(p);
+                }
             } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk")) {
                 if let (Some(stem), Some(t)) = (p.file_stem(), created(&p)) {
                     times.push((format!("lnk:{}", stem.to_string_lossy().to_lowercase()), t));

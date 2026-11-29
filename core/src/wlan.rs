@@ -1019,8 +1019,11 @@ mod tests {
         assert_eq!(profile_name("a/b:c"), "a_b_c");
     }
 
-    /// Read-only against the real adapter: list, scan, and DryRun of every change.
+    /// Read-only against the real adapter: list, scan, and DryRun of every change. By hand only
+    /// (`cargo test -p rtbcore real_state_and_dry_runs -- --ignored`): it hung for over 20 minutes on 2026-11-29 while
+    /// another test process used Wi-Fi at the same time (two worktrees testing at once).
     #[test]
+    #[ignore = "hangs while another process scans Wi-Fi; run by hand"]
     fn real_state_and_dry_runs() {
         let st = state();
         println!("has_adapter={} radio_on={} location_blocked={}", st.has_adapter, st.radio_on, st.location_blocked);
