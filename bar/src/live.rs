@@ -3060,33 +3060,51 @@ impl App {
                             self.open_qpage(QPage::Project);
                             return;
                         }
-                        // Windscribe connects or disconnects in the background; its window stays closed (Sajjad
-                        // 2026-11-28). One switch at a time.
-                        "Windscribe" => {
-                            use std::sync::atomic::Ordering::SeqCst;
-                            if crate::model::WS_BUSY.swap(true, SeqCst) {
+                        // a VPN app (Windscribe, OpenVPN, WARP, NordVPN ...) connects or disconnects in the
+                        // background through its own command line; its window stays closed (Sajjad 2026-11-28/29).
+                        // One switch at a time. An app with no switch of its own opens instead
+                        vname if st.vpns.iter().any(|v| v.name == vname && v.id != "v2rayn") => {
+                            let Some(v) = st.vpns.iter().find(|v| v.name == vname).cloned() else { return };
+                            // a test copy never changes the PC
+                            let mode = if std::env::var_os("RTB_SELFTEST").is_some() { Mode::DryRun } else { Mode::Apply };
+                            if !v.can_switch {
+                                std::thread::spawn(move || {
+                                    let _c = util::Com::init();
+                                    let _ = settings::set_vpn(v.id, true, mode);
+                                });
+                                self.close_panel();
                                 return;
                             }
-                            crate::model::WS_FAILED.store(false, SeqCst);
-                            let on = !st.vpns.iter().any(|v| v.id == "windscribe" && v.connected);
-                            self.m.ws_target = on;
+                            {
+                                let Ok(mut b) = crate::model::VPN_BUSY.lock() else { return };
+                                if b.is_some() {
+                                    return;
+                                }
+                                *b = Some((v.name, !v.connected, std::time::Instant::now()));
+                            }
+                            if let Ok(mut f) = crate::model::VPN_FAILED.lock() {
+                                *f = None;
+                            }
+                            let on = !v.connected;
                             on_worker(self.status_slot.clone(), move || {
                                 // the busy mark ends however the switch ends (an error, a panic)
                                 struct Done;
                                 impl Drop for Done {
                                     fn drop(&mut self) {
-                                        crate::model::WS_BUSY.store(false, std::sync::atomic::Ordering::SeqCst);
+                                        if let Ok(mut b) = crate::model::VPN_BUSY.lock() {
+                                            *b = None;
+                                        }
                                     }
                                 }
                                 let _done = Done;
-                                // a test copy never changes the PC
-                                let mode = if std::env::var_os("RTB_SELFTEST").is_some() { Mode::DryRun } else { Mode::Apply };
-                                if let Err(e) = settings::set_vpn("windscribe", on, mode) {
-                                    taskbar::log(&format!("quick tile Windscribe: {e}"));
-                                    crate::model::WS_FAILED.store(true, SeqCst);
+                                if let Err(e) = settings::set_vpn(v.id, on, mode) {
+                                    taskbar::log(&format!("quick tile {}: {e}", v.name));
+                                    if let Ok(mut f) = crate::model::VPN_FAILED.lock() {
+                                        *f = Some((v.name, on));
+                                    }
                                 }
-                                crate::model::WS_BUSY.store(false, SeqCst);
                             });
+                            start_anim();
                             self.paint_panel();
                             return;
                         }
@@ -5493,7 +5511,6 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                     st.wifi_radio = cur.wifi_radio;
                     st.bt_radio = cur.bt_radio;
                     st.brightness = cur.brightness;
-                    st.vpns = cur.vpns.clone();
                     st.media = cur.media.clone();
                     st.background = cur.background.clone();
                     st.light = false;

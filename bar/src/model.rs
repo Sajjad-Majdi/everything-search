@@ -8,10 +8,16 @@ use crate::gfx::R;
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 
-/// Windscribe is connecting or disconnecting now (its CLI runs on a worker).
-pub static WS_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// The last Windscribe switch failed (shown on the tile until the next click).
-pub static WS_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// A VPN app connecting or disconnecting now (its own command line runs on a worker): (its tile name, connecting
+/// (true) or disconnecting, since when). One switch at a time.
+pub static VPN_BUSY: std::sync::Mutex<Option<(&'static str, bool, std::time::Instant)>> = std::sync::Mutex::new(None);
+/// The VPN tile whose last switch failed (shown on it until the next click, or until the app gets there anyway).
+pub static VPN_FAILED: std::sync::Mutex<Option<(&'static str, bool)>> = std::sync::Mutex::new(None);
+
+/// Is the VPN tile `name` switching now? Some(connecting) while it is, with the time it started.
+pub fn vpn_busy(name: &str) -> Option<(bool, std::time::Instant)> {
+    VPN_BUSY.lock().ok().and_then(|g| g.filter(|b| b.0 == name).map(|b| (b.1, b.2)))
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ThemeMode {
@@ -245,7 +251,8 @@ pub const APPS: usize = 1;
 pub const STATUS: usize = 2;
 
 /// The Quick Settings tiles in their default order: the first page (six) holds the ones used most.
-pub const QUICK_DEFAULT: [&str; 12] = ["Wi-Fi", "Bluetooth", "Night light", "Dark mode", "Proxy", "Windscribe", "Airplane mode", "Energy saver", "Accessibility", "Mobile hotspot", "Project", "Cast"];
+/// The VPN apps (rtbcore::vpn) come after Windscribe; each one this PC has shows (Sajjad 2026-11-29).
+pub const QUICK_DEFAULT: [&str; 17] = ["Wi-Fi", "Bluetooth", "Night light", "Dark mode", "Proxy", "Windscribe", "OpenVPN", "WireGuard", "Cloudflare WARP", "Proton VPN", "NordVPN", "Airplane mode", "Energy saver", "Accessibility", "Mobile hotspot", "Project", "Cast"];
 /// Tiles on one Quick Settings page (two rows of three).
 pub const QUICK_PER_PAGE: usize = 6;
 
@@ -856,6 +863,7 @@ pub fn read_status_light(prev: &Status) -> Status {
         battery: settings::battery(),
         dark: apps_dark,
         accent: settings::windows_accent(),
+        vpns: settings::vpns(),
         light: true,
         ..prev.clone()
     }
@@ -1226,8 +1234,6 @@ pub struct Model {
     pub qpage_t0: Option<std::time::Instant>,
     /// the page shown before it: it slides out while the new one slides in
     pub qpage_prev: QPage,
-    /// Windscribe asked to connect (true) or disconnect: shown on its tile while `WS_BUSY`
-    pub ws_target: bool,
     pub qdata: QData,
     pub qopen: Option<String>,
     pub qbusy: Option<String>,
@@ -1350,7 +1356,6 @@ impl Model {
             qpage: QPage::None,
             qpage_t0: None,
             qpage_prev: QPage::None,
-            ws_target: false,
             qdata: QData::default(),
             qopen: None,
             qbusy: None,

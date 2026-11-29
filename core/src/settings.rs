@@ -487,13 +487,19 @@ pub struct Vpn {
     pub installed_running: bool,
     pub connected: bool,
     pub detail: String,
-    /// false: the switch is shown read-only / dry-run (Windscribe, by rule)
+    /// false: the app has no switch of its own without administrator rights; its tile opens the app
     pub can_switch: bool,
+    /// its program (opened when it cannot be switched from here); empty for v2rayN and Windscribe
+    pub app: String,
 }
 
-/// Known VPN / proxy tools: v2rayN (its switch = the system proxy it set) and Windscribe (read-only).
+/// Known VPN / proxy tools: v2rayN (its switch = the system proxy it set), Windscribe, and the others in vpn.rs
+/// (OpenVPN, WireGuard, WARP, Proton VPN, NordVPN) when installed. Cheap (one process walk, one adapter list): the
+/// bar reads it every few seconds, so each tile follows its app.
 pub fn vpns() -> Vec<Vpn> {
-    let run = running(&["v2rayn.exe", "windscribe.exe", "windscribeservice.exe"]);
+    let mut names = vec!["v2rayn.exe", "windscribe.exe", "windscribeservice.exe"];
+    names.extend(crate::vpn::proc_names());
+    let run = running(&names);
     let px = proxy();
     let ups = adapters_up();
     let ws_adapter = ups.iter().find(|(n, d)| n.to_lowercase().contains("windscribe") || d.to_lowercase().contains("windscribe"));
@@ -505,6 +511,7 @@ pub fn vpns() -> Vec<Vpn> {
             connected: px.enabled && px.local(),
             detail: if px.enabled { px.server.clone() } else { "system proxy off".into() },
             can_switch: true,
+            app: String::new(),
         },
     ]
     .into_iter()
@@ -515,7 +522,9 @@ pub fn vpns() -> Vec<Vpn> {
             connected: ws_adapter.is_some(),
             detail: ws_adapter.map(|(n, _)| n.clone()).unwrap_or_default(),
             can_switch: true,
+            app: String::new(),
         }))
+    .chain(crate::vpn::detect(&|p| std::path::Path::new(p).is_file(), &run, &ups))
     .collect()
 }
 
@@ -598,7 +607,7 @@ pub fn set_vpn(id: &str, on: bool, mode: Mode) -> Res<Value> {
     match id {
         "v2rayn" => set_proxy(on, None, mode),
         "windscribe" => set_windscribe(on, mode),
-        _ => Err("unknown VPN".into()),
+        other => crate::vpn::set(other, on, mode),
     }
 }
 

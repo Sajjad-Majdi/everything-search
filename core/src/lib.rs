@@ -24,6 +24,7 @@ pub mod timeir;
 pub mod tray;
 pub mod util;
 pub mod vdesk;
+pub mod vpn;
 pub mod winkey;
 pub mod winlist;
 pub mod wlan;

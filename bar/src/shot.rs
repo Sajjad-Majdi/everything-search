@@ -149,6 +149,19 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
             "gpu" => m.cfg.meter_gpu = n > 0.0,
             "magx" => mo.mag = Some((n * o.scale, 1.0)),
             "desks" => m.vdesks = (1..=(n as usize).max(1)).map(|i| i.to_string()).collect(),
+            // VPN tiles as if these apps were here (nothing is read or switched): Windscribe on, OpenVPN
+            // connecting, WireGuard (opens its app), NordVPN off; "vpn=2" puts the VPN tiles on the first page
+            "vpn" => {
+                let mk = |id: &'static str, name: &'static str, on: bool, can: bool, detail: &str| rtbcore::settings::Vpn { id, name, installed_running: true, connected: on, detail: detail.into(), can_switch: can, app: String::new() };
+                m.status.vpns.retain(|v| v.id == "v2rayn");
+                m.status.vpns.extend([mk("windscribe", "Windscribe", true, true, ""), mk("openvpn", "OpenVPN", false, true, ""), mk("wireguard", "WireGuard", false, false, ""), mk("nordvpn", "NordVPN", false, true, "")]);
+                if let Ok(mut b) = crate::model::VPN_BUSY.lock() {
+                    *b = Some(("OpenVPN", true, std::time::Instant::now() - std::time::Duration::from_millis(700)));
+                }
+                if n >= 2.0 {
+                    m.cfg.quick_order = ["Wi-Fi", "Windscribe", "OpenVPN", "WireGuard", "NordVPN", "Proxy"].map(String::from).to_vec();
+                }
+            }
             _ => {}
         }
     }
