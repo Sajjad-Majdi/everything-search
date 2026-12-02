@@ -35,8 +35,11 @@ fn main() {
     let data = val("--data").unwrap_or_else(|| {
         let base = std::env::var("LOCALAPPDATA").map(std::path::PathBuf::from).unwrap_or_else(|_| std::env::temp_dir());
         let (new, old) = (base.join(SEEK_ID), base.join(SEEK_OLD_ID));
-        // the first start after the rename takes the old data folder over (settings, history, the AI sign-in)
-        if !new.exists() && old.is_dir() {
+        // the first start after the rename takes the old data folder over (settings, history, the AI sign-in); an
+        // empty new folder (made by a setup) does not count
+        let empty = |p: &std::path::Path| std::fs::read_dir(p).map(|mut d| d.next().is_none()).unwrap_or(true);
+        if old.is_dir() && !empty(&old) && empty(&new) {
+            let _ = std::fs::remove_dir(&new);
             let _ = std::fs::rename(&old, &new);
         }
         new.to_string_lossy().into_owned()

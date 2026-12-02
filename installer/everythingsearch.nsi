@@ -106,7 +106,14 @@ Section "${APPNAME}"
   File "${STAGE}\LICENSES.txt"
   WriteUninstaller "$INSTDIR\uninstall.exe"
 
-  ; its data folder (settings, search history, cached occasions, the AI sign-in)
+  ; its data folder (settings, search history, cached occasions, the AI sign-in); the old name's folder is taken
+  ; over when the new one does not exist yet (the old app has quit above)
+!ifdef OLDEXE
+  IfFileExists "$LOCALAPPDATA\${EXE}\*.*" data_done
+  IfFileExists "$LOCALAPPDATA\${OLDEXE}\*.*" 0 data_done
+  Rename "$LOCALAPPDATA\${OLDEXE}" "$LOCALAPPDATA\${EXE}"
+  data_done:
+!endif
   CreateDirectory "$LOCALAPPDATA\${EXE}"
 
   ; starts with Windows (the clock menu's "Start with Windows" turns this value off and on)
