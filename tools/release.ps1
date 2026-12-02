@@ -1,4 +1,5 @@
-# Builds Rust Seek & Date (the light edition of Rust Taskbar) and writes ..\..\Executables\<ID>-<version>-setup.exe.
+# Builds Everything Search (was Rust Seek & Date; the light edition of Rust Taskbar) and writes
+# ..\..\Executables\<ID>-<version>-setup.exe.
 # Every name and the version come from core\src\seekname.rs (one place): a rename is a change there, plus the
 # [[bin]] name in bar\Cargo.toml (checked below). It never builds or packs Rust Taskbar's own setup.
 # Usage: powershell -File tools\release.ps1 [-OutDir DIR]
@@ -26,6 +27,11 @@ $id = Get-Seek "SEEK_ID"
 $dir = Get-Seek "SEEK_DIR"
 $appId = Get-Seek "SEEK_APPID"
 $ver = Get-Seek "SEEK_VERSION"
+# the names before the rename: the setup takes that install over
+$oldName = Get-Seek "SEEK_OLD_NAME"
+$oldId = Get-Seek "SEEK_OLD_ID"
+$oldDir = Get-Seek "SEEK_OLD_DIR"
+$oldAppId = Get-Seek "SEEK_OLD_APPID"
 $cargo = Get-Content -Raw (Join-Path $src "bar\Cargo.toml")
 if ($cargo -notmatch "name = ""$id""") { throw "bar\Cargo.toml has no [[bin]] named $id (it must equal SEEK_ID)" }
 
@@ -42,8 +48,8 @@ $stage = Join-Path $env:TEMP "rsd-stage"
 New-Item -ItemType Directory -Force $stage | Out-Null
 Copy-Item $exe $stage -Force
 Copy-Item (Join-Path $src "installer\LICENSES.txt") $stage -Force
-$icon = Join-Path $src "installer\rtb.ico"
-$nsi = Join-Path $src "installer\rustseekdate.nsi"
+$icon = Join-Path $src "installer\everythingsearch.ico"
+$nsi = Join-Path $src "installer\everythingsearch.nsi"
 
 # Everything (voidtools, MIT): installed by the setup when missing; the same signed file Rust Taskbar's setup ships
 $ev = Join-Path $src "installer\third-party\$EverythingSetup"
@@ -64,6 +70,6 @@ if ($sig.Status -ne "Valid" -or $sig.SignerCertificate.Subject -notlike "CN=void
 New-Item -ItemType Directory -Force $out | Out-Null
 $setup = Join-Path $out ("{0}-{1}-setup.exe" -f $id, $ver)
 $amp = $appName.Replace("&", "&&")
-& $nsis /V2 "/DVERSION=$ver" "/DSTAGE=$stage" "/DOUTFILE=$setup" "/DICON=$icon" "/DEVERYTHING=$ev" "/DAPPNAME=$appName" "/DAPPNAME_AMP=$amp" "/DEXE=$id" "/DAPPID=$appId" "/DDIRNAME=$dir" $nsi
+& $nsis /V2 "/DVERSION=$ver" "/DSTAGE=$stage" "/DOUTFILE=$setup" "/DICON=$icon" "/DEVERYTHING=$ev" "/DAPPNAME=$appName" "/DAPPNAME_AMP=$amp" "/DEXE=$id" "/DAPPID=$appId" "/DDIRNAME=$dir" "/DOLDNAME=$oldName" "/DOLDEXE=$oldId" "/DOLDDIR=$oldDir" "/DOLDAPPID=$oldAppId" $nsi
 if ($LASTEXITCODE -ne 0) { throw "makensis failed" }
 Get-Item $setup | Select-Object Name, Length, LastWriteTime | Format-Table -AutoSize

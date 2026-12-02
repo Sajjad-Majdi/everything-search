@@ -1,4 +1,6 @@
-; Rust Seek & Date setup (the light edition of Rust Taskbar): per-user, no admin for the app itself.
+; Everything Search setup (was Rust Seek & Date up to 0.1.0; the light edition of Rust Taskbar): per-user, no admin
+; for the app itself. It takes an old Rust Seek & Date install over: quits it, removes its files, shortcut, autostart
+; value and Apps & features entry (the app moves the old data folder to its own on its first start).
 ;   - the files (the exe, licenses) in %LOCALAPPDATA%\Programs\<DIRNAME>; its data folder %LOCALAPPDATA%\<EXE>
 ;   - starting with Windows (HKCU Run value <EXE>, with --win-f) and starting right after the setup (/NORUN: not now)
 ;   - a Start menu shortcut that starts it
@@ -64,6 +66,27 @@ Function .onInstSuccess
 FunctionEnd
 
 Section "${APPNAME}"
+!ifdef OLDEXE
+  ; the old name: quit it and take its install away (it never ran next to the new one)
+  ReadRegStr $R2 HKCU "Software\${OLDAPPID}" "InstallDir"
+  StrCmp $R2 "" 0 +2
+  StrCpy $R2 "$LOCALAPPDATA\Programs\${OLDDIR}"
+  IfFileExists "$R2\${OLDEXE}.exe" 0 old_files_done
+  DetailPrint "Replacing ${OLDNAME}..."
+  nsExec::Exec '"$R2\${OLDEXE}.exe" --quit'
+  Pop $0
+  Sleep 500
+  Delete /REBOOTOK "$R2\${OLDEXE}.exe"
+  Delete "$R2\${OLDEXE}.exe.old"
+  Delete "$R2\LICENSES.txt"
+  Delete "$R2\uninstall.exe"
+  RMDir /REBOOTOK "$R2"
+  old_files_done:
+  DeleteRegValue HKCU "${RUNKEY}" "${OLDEXE}"
+  Delete "$SMPROGRAMS\${OLDNAME}.lnk"
+  DeleteRegKey HKCU "Software\${OLDAPPID}"
+  DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${OLDAPPID}"
+!endif
   SetOutPath "$INSTDIR"
   ; a running copy (this or an older version) quits first
   IfFileExists "$INSTDIR\${EXE}.exe" 0 quit_done
@@ -111,7 +134,7 @@ SectionEnd
 !ifdef EVERYTHING
 ; Everything (voidtools, MIT) gives the search page its files. Installed only when no Everything is found (Rust
 ; Taskbar's setup may have put it there already). Its own setup asks for administrator rights (it installs a service).
-Section "Everything search (voidtools)"
+Section "Everything file index (voidtools)"
   ReadRegStr $R1 HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\Everything" "UninstallString"
   StrCmp $R1 "" 0 ev_done
   SetRegView 64
@@ -123,7 +146,7 @@ Section "Everything search (voidtools)"
   IfFileExists "$LOCALAPPDATA\Programs\Everything\Everything.exe" ev_done
   InitPluginsDir
   File "/oname=$PLUGINSDIR\EverythingSetup.exe" "${EVERYTHING}"
-  DetailPrint "Installing Everything search (voidtools)..."
+  DetailPrint "Installing Everything by voidtools (the file index)..."
   ; ShellExecute so Windows shows the UAC prompt (a plain Exec of an elevated setup fails)
   ExecShellWait "open" "$PLUGINSDIR\EverythingSetup.exe" "/S"
   IfFileExists "$PROGRAMFILES64\Everything\Everything.exe" 0 ev_done

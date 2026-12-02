@@ -1,12 +1,13 @@
-//! RustSeekDate.exe: Rust Seek & Date, the light edition of Rust Taskbar. The Windows taskbar stays as it is; our
-//! clock sits over its clock (24-hour time, Jalali date), a click opens our calendar, Win+F our search.
+//! EverythingSearch.exe: Everything Search (was Rust Seek & Date), the light edition of Rust Taskbar. The Windows
+//! taskbar stays as it is; our clock sits over its clock (24-hour time, Jalali date), a click opens our calendar,
+//! Win+F our search.
 //!
-//! Run:      RustSeekDate.exe [--win-f] [--data DIR] [--quit-after SECS]
+//! Run:      EverythingSearch.exe [--win-f] [--data DIR] [--quit-after SECS]
 //!           --win-f takes Win+F (the autostart value has it; tests never pass it).
 //!           --test-tray: a made-up taskbar of our own (a hidden test desktop only; RSD_SELFTEST=1 runs the self-test).
-//! Quit:     RustSeekDate.exe --quit   (the running copy quits; waits up to 5 s)
-//! Shots:    RustSeekDate.exe --shot out.png --kind face|calendar|search [--dark|--light] [--scale 1.5] [--query TEXT]
-//! Sign-in:  RustSeekDate.exe --ai-login deepseek|mistral, --ai-logout ...   (the search page's Ask AI)
+//! Quit:     EverythingSearch.exe --quit   (the running copy quits; waits up to 5 s)
+//! Shots:    EverythingSearch.exe --shot out.png --kind face|calendar|search [--dark|--light] [--scale 1.5] [--query TEXT]
+//! Sign-in:  EverythingSearch.exe --ai-login deepseek|mistral, --ai-logout ...   (the search page's Ask AI)
 #![windows_subsystem = "windows"]
 // the bar's own modules are shared: what only the bar uses is not dead code
 #![allow(dead_code)]
@@ -33,7 +34,12 @@ fn main() {
     // its own data folder: settings, search history, the calendar's cached occasions, the AI sign-in
     let data = val("--data").unwrap_or_else(|| {
         let base = std::env::var("LOCALAPPDATA").map(std::path::PathBuf::from).unwrap_or_else(|_| std::env::temp_dir());
-        base.join(SEEK_ID).to_string_lossy().into_owned()
+        let (new, old) = (base.join(SEEK_ID), base.join(SEEK_OLD_ID));
+        // the first start after the rename takes the old data folder over (settings, history, the AI sign-in)
+        if !new.exists() && old.is_dir() {
+            let _ = std::fs::rename(&old, &new);
+        }
+        new.to_string_lossy().into_owned()
     });
     unsafe { std::env::set_var("RTB_DATA_DIR", &data) };
     rtbcore::util::dpi_aware();

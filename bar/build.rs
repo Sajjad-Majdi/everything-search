@@ -1,11 +1,11 @@
-//! Adds the app icon and the version resource to RustSeekDate.exe (its own name and version, from
+//! Adds the app icon and the version resource to EverythingSearch.exe (its own name and version, from
 //! core/src/seekname.rs) with windres (GNU toolchain), the same way as the Win Tools apps. The GNU preprocessor breaks
 //! on paths with spaces, so the inputs are staged in a space-free temp folder first. On other toolchains the exe builds
 //! without resources.
 use std::path::PathBuf;
 use std::process::Command;
 
-// Rust Seek & Date's names and version (one place for them)
+// Everything Search names and version (one place for them)
 #[allow(dead_code)]
 mod seek {
     include!("../core/src/seekname.rs");
@@ -50,7 +50,7 @@ END
 }
 
 fn main() {
-    println!("cargo:rerun-if-changed=assets/rtb.ico");
+    println!("cargo:rerun-if-changed=assets/everythingsearch.ico");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=../core/src/seekname.rs");
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("gnu") {
@@ -59,7 +59,7 @@ fn main() {
     }
     let stage = PathBuf::from(std::env::var("TEMP").or_else(|_| std::env::var("TMP")).unwrap_or_else(|_| ".".into())).join("rsd-res-bar");
     std::fs::create_dir_all(&stage).unwrap();
-    std::fs::copy("assets/rtb.ico", stage.join("app.ico")).unwrap();
+    std::fs::copy("assets/everythingsearch.ico", stage.join("app.ico")).unwrap();
     if !resource(&stage, seek::SEEK_ID, seek::SEEK_NAME, seek::SEEK_VERSION) {
         println!("cargo:warning=windres failed: {}.exe built without icon/version resource", seek::SEEK_ID);
     }
