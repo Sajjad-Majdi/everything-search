@@ -6,7 +6,7 @@
 ;   - Apps & features entry; the uninstaller quits the app and removes the autostart, shortcut and files (the data
 ;     folder is kept)
 ; It never installs, starts or changes Rust Taskbar, and never changes a Windows taskbar setting.
-; Built by tools\release-clock.ps1, which reads every name from core\src\seekname.rs and passes: VERSION, STAGE,
+; Built by tools\release.ps1, which reads every name from core\src\seekname.rs and passes: VERSION, STAGE,
 ; OUTFILE, ICON, APPNAME, APPNAME_AMP (the name with && for dialog text), EXE, APPID, DIRNAME [, EVERYTHING].
 Unicode true
 SetCompressor /SOLID lzma
@@ -20,7 +20,7 @@ RequestExecutionLevel user
   !error "VERSION not defined"
 !endif
 !ifndef APPNAME | EXE | APPID | DIRNAME | APPNAME_AMP
-  !error "APPNAME, APPNAME_AMP, EXE, APPID and DIRNAME come from tools\release-clock.ps1"
+  !error "APPNAME, APPNAME_AMP, EXE, APPID and DIRNAME come from tools\release.ps1"
 !endif
 
 !define ARGS "--win-f"

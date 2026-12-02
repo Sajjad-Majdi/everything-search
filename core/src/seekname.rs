@@ -1,6 +1,6 @@
 // Rust Seek & Date: the light edition (search on Win+F and our calendar on the Windows clock; the Windows
 // taskbar itself is never changed). Every name people or Windows see comes from here: the window classes, the data
-// folder, the one-copy lock, the autostart value, the setup's folder and Apps & features entry (tools\release-clock.ps1
+// folder, the one-copy lock, the autostart value, the setup's folder and Apps & features entry (tools\release.ps1
 // reads these lines and hands them to installer\rustseekdate.nsi). A new name = change these lines, plus the [[bin]]
 // name in bar\Cargo.toml (it must equal SEEK_ID; the release script checks).
 // Also read by bar\build.rs (include!): plain constants only.

@@ -4,10 +4,6 @@ version = "0.4.14"
 edition = "2024"
 description = "Rust Taskbar: the bar, the launcher and the quick panel (Win32 + Direct2D + DirectComposition)"
 
-[[bin]]
-name = "RustTaskbar"
-path = "src/main.rs"
-
 # Rust Seek & Date: the light edition (our clock over the Windows clock, its calendar, Win+F search); names and
 # version in core/src/seekname.rs
 [[bin]]

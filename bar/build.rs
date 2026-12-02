@@ -1,7 +1,7 @@
-//! Adds the app icon and the version resource to RustTaskbar.exe (and RustSeekDate.exe, with its own name and
-//! version) with windres (GNU toolchain), the same way as the Win Tools apps. The GNU preprocessor breaks on paths
-//! with spaces, so the inputs are staged in a space-free temp folder first. On other toolchains the exes build without
-//! resources.
+//! Adds the app icon and the version resource to RustSeekDate.exe (its own name and version, from
+//! core/src/seekname.rs) with windres (GNU toolchain), the same way as the Win Tools apps. The GNU preprocessor breaks
+//! on paths with spaces, so the inputs are staged in a space-free temp folder first. On other toolchains the exe builds
+//! without resources.
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -57,13 +57,9 @@ fn main() {
         println!("cargo:warning=no icon/version resource (needs the GNU toolchain with windres)");
         return;
     }
-    let stage = PathBuf::from(std::env::var("TEMP").or_else(|_| std::env::var("TMP")).unwrap_or_else(|_| ".".into())).join("rtb-res-bar");
+    let stage = PathBuf::from(std::env::var("TEMP").or_else(|_| std::env::var("TMP")).unwrap_or_else(|_| ".".into())).join("rsd-res-bar");
     std::fs::create_dir_all(&stage).unwrap();
     std::fs::copy("assets/rtb.ico", stage.join("app.ico")).unwrap();
-    let v = std::env::var("CARGO_PKG_VERSION").unwrap();
-    if !resource(&stage, "RustTaskbar", "Rust Taskbar", &v) {
-        println!("cargo:warning=windres failed: RustTaskbar.exe built without icon/version resource");
-    }
     if !resource(&stage, seek::SEEK_ID, seek::SEEK_NAME, seek::SEEK_VERSION) {
         println!("cargo:warning=windres failed: {}.exe built without icon/version resource", seek::SEEK_ID);
     }
