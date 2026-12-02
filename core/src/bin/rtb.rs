@@ -29,6 +29,10 @@ Search
   files TEXT [--max N]                          files through Everything
   launch APP_ID [--apply]                       start an app (dry run unless --apply)
   settings-pages TEXT                           Windows settings pages, tools and switches for TEXT
+  settings-targets                              every settings row: its command (dry run) and whether probe-open may start it
+  probe-open ID [--wait-ms N] [--out FILE]     open a settings row, list its NEW windows on this desktop, close them
+                                                (run it through run-hidden; elevating / Explorer / Settings rows are not started)
+  probe-command FILE ARGS... [--wait-ms N] [--out FILE]   the same for a raw command (finding a tab argument)
 AI search (the user's own sign-in to DeepSeek or Le Chat; the Gemini key of AI wallpapers is the last fallback)
   ai-status                                     who is signed in, what is ready
   ai-login deepseek|mistral                     the sign-in window (WebView2, the site's own page)
@@ -79,7 +83,7 @@ impl Args {
 }
 
 /// Options that take a value; their values are not positional arguments.
-const VALUED: &[&str] = &["--profile", "--url", "--data", "--desktop", "--watch", "--file", "--fake", "--poll-ms", "--seconds", "--size", "--out", "--hwnd", "--app", "--max", "--pipe", "--detail", "--log", "--error", "--run-name"];
+const VALUED: &[&str] = &["--profile", "--url", "--data", "--desktop", "--watch", "--file", "--fake", "--poll-ms", "--seconds", "--size", "--out", "--hwnd", "--app", "--max", "--pipe", "--detail", "--log", "--error", "--run-name", "--wait-ms"];
 
 fn parse() -> Args {
     let all: Vec<String> = std::env::args().skip(1).collect();
@@ -243,6 +247,33 @@ fn main() {
             }
         }
         ["fullscreen"] => print(&fullscreen::probe()),
+        ["settings-targets"] => {
+            let mut v: Vec<Value> = setcat::all().map(|s| s.id.to_string()).chain(netadapt::list().iter().map(|a| format!("{}{}", netadapt::PREFIX, a.name))).map(|id| {
+                let would = setcat::open(&id, settings::Mode::DryRun).ok().and_then(|v| v.get("would").cloned());
+                json!({"id": id, "would": would, "probe": setprobe::block_reason(&id).unwrap_or_else(|| "ok".into())})
+            }).collect();
+            v.sort_by_key(|x| x["id"].as_str().unwrap_or("").to_string());
+            print(&json!(v));
+        }
+        ["probe-open", id] => {
+            let _c = util::Com::init();
+            let wait: u64 = a.val("--wait-ms").and_then(|x| x.parse().ok()).unwrap_or(5000);
+            let r = setprobe::probe(id, wait);
+            if let Some(out) = a.val("--out") {
+                let _ = std::fs::write(&out, serde_json::to_string_pretty(&r).unwrap_or_default());
+            }
+            print(&r);
+        }
+        ["probe-command", file, rest @ ..] => {
+            // a raw command through the same checks (to find a dialog's tab argument); hidden desktop only
+            let _c = util::Com::init();
+            let wait: u64 = a.val("--wait-ms").and_then(|x| x.parse().ok()).unwrap_or(5000);
+            let r = setprobe::probe_command(file, &rest.join(" "), wait);
+            if let Some(out) = a.val("--out") {
+                let _ = std::fs::write(&out, serde_json::to_string_pretty(&r).unwrap_or_default());
+            }
+            print(&r);
+        }
         ["settings-pages", rest @ ..] => print(&json!(setcat::search(&rest.join(" "), 12).iter().map(|h| h.json()).collect::<Vec<_>>())),
         ["ai-status"] => print(&aiweb::status()),
         ["ai-login", "selftest"] => {
