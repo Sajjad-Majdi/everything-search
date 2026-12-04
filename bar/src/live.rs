@@ -2939,7 +2939,14 @@ impl App {
     fn panel_click(&mut self, hit: Hit, x: f32) {
         let kind = self.panel.as_ref().map(|p| p.kind);
         let bar = self.panel.as_ref().map(|p| p.bar).unwrap_or(0);
+        // the occasions' small panel is open: a click anywhere else only closes it
+        if self.m.cal_opts && !matches!(hit, Hit::CalOpts | Hit::CalSet(_) | Hit::CalPop) {
+            self.m.cal_opts = false;
+            self.paint_panel();
+            return;
+        }
         match hit {
+            Hit::CalPop => return,
             Hit::CalPrev | Hit::CalNext => {
                 let (jy, jm) = self.m.cal_month;
                 self.m.cal_month = crate::calpage::add_months(jy, jm, if hit == Hit::CalNext { 1 } else { -1 });
@@ -2958,6 +2965,18 @@ impl App {
                 self.m.cal_month = (jy, jm);
                 self.m.cal_sel = (jy, jm, jd);
                 self.load_cal_month();
+                self.paint_panel();
+                return;
+            }
+            Hit::CalOpts => {
+                self.m.cal_opts = !self.m.cal_opts;
+                self.paint_panel();
+                return;
+            }
+            Hit::CalSet(k) => {
+                let k = (k as usize).min(3);
+                self.m.cfg.cal_sets[k] = !self.m.cfg.cal_sets[k];
+                self.m.cfg.save();
                 self.paint_panel();
                 return;
             }

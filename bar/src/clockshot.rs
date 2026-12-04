@@ -120,6 +120,13 @@ pub fn run(o: &Opts) -> Result<String, String> {
         let (jy, jm, jd) = crate::calpage::today_jalali();
         m.cal_month = (jy, jm);
         m.cal_sel = (jy, jm, jd);
+        // shots of the occasions' settings: RSD_SHOT_CALSETS="1011" (lunar, republic, iranian, gregorian) opens them
+        if let Ok(v) = std::env::var("RSD_SHOT_CALSETS") {
+            m.cal_opts = true;
+            for (k, c) in v.chars().take(4).enumerate() {
+                m.cfg.cal_sets[k] = c == '1';
+            }
+        }
         if let Some(l) = rtbcore::timeir::month(jy, jm) {
             m.cal_events.insert((jy, jm), l);
         }

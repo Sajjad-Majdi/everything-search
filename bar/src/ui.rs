@@ -221,6 +221,11 @@ pub enum Hit {
     CalDay(u8),
     CalToday,
     CalLink(u8),
+    /// the calendar page's settings button, and its four occasion switches (rtbcore::calendar::SET_NAMES)
+    CalOpts,
+    CalSet(u8),
+    /// the occasions' small panel itself (a click there between its rows does nothing)
+    CalPop,
     /// right-click menu row
     Menu(usize),
     /// settings page: (option, value)

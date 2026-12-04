@@ -73,6 +73,9 @@ pub fn calendar_for(gy: i64, gm: i64, gd: i64) -> Answer {
         Some(v) => v.into_iter().map(|e| (e.title, e.holiday)).collect(),
         None => cal::occasions(gy, gm, gd).into_iter().map(|o| (o.text.to_string(), o.holiday)).collect(),
     };
+    // only the kinds of occasions the user keeps on (calendar page settings)
+    let shown = cal::shown_sets();
+    let lines: Vec<(String, bool)> = lines.into_iter().filter(|(t, _)| shown[cal::occasion_set(t)]).collect();
     Answer { kind: "calendar", title, sub, hijri, lines }
 }
 

@@ -78,11 +78,14 @@ pub struct Config {
     /// each island (LEFT, APPS, STATUS) where the user dragged it: its centre as a part of the screen's width and
     /// height (None: its usual place). A moved island stays out, also over a maximized app (Sajjad 2026-11-29)
     pub isl_pos: [Option<(f32, f32)>; 3],
+    /// the calendar page's kinds of occasions, each shown or hidden (rtbcore::calendar::SET_KEYS order: lunar,
+    /// the Islamic Republic's, Iranian, Gregorian)
+    pub cal_sets: [bool; 4],
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { theme: ThemeMode::Auto, accent: None, meter: true, meter_cpu: false, meter_ram: false, meter_gpu: false, launcher_center: true, status_top: false, pins: vec![], pins_set: false, blur: true, transp: 70, strength: 50, left: 0, left_was: 0, autohide: [false; 3], hide_on_max: true, magnify: true, full: false, apps_left: false, workspaces: vec!["Main".into()], start_pins: None, start_folders: vec![], old_glass: false, quick_order: vec![], isl_pos: [None; 3] }
+        Config { theme: ThemeMode::Auto, accent: None, meter: true, meter_cpu: false, meter_ram: false, meter_gpu: false, launcher_center: true, status_top: false, pins: vec![], pins_set: false, blur: true, transp: 70, strength: 50, left: 0, left_was: 0, autohide: [false; 3], hide_on_max: true, magnify: true, full: false, apps_left: false, workspaces: vec!["Main".into()], start_pins: None, start_folders: vec![], old_glass: false, quick_order: vec![], isl_pos: [None; 3], cal_sets: [true; 4] }
     }
 }
 
@@ -171,6 +174,7 @@ impl Config {
                 let p = &v["island_places"][k];
                 Some((p[0].as_f64()? as f32, p[1].as_f64()? as f32)).filter(|(x, y)| (0.0..=1.0).contains(x) && (0.0..=1.0).contains(y))
             }),
+            cal_sets: rtbcore::calendar::SET_KEYS.map(|k| v["calendar_occasions"][k].as_bool().unwrap_or(true)),
         };
         let mut c = c;
         c.blur = c.transp > 0;
@@ -216,6 +220,11 @@ impl Config {
             "start_folders": self.start_folders.iter().map(|(n, a)| json!({"name": n, "apps": a})).collect::<Vec<_>>(),
         });
         let mut v = v;
+        let mut sets = serde_json::Map::new();
+        for (k, on) in rtbcore::calendar::SET_KEYS.iter().zip(self.cal_sets) {
+            sets.insert(k.to_string(), json!(on));
+        }
+        v["calendar_occasions"] = Value::Object(sets);
         if self.old_glass {
             v["old_glass"] = json!(true);
         }
@@ -1179,6 +1188,8 @@ pub struct Model {
     pub cal_month: (i64, i64),
     pub cal_sel: (i64, i64, i64),
     pub cal_events: HashMap<(i64, i64), Vec<rtbcore::timeir::Event>>,
+    /// the calendar page's settings row (which kinds of occasions show) is open
+    pub cal_opts: bool,
     /// the hover plate while it glides between two tiles (motion)
     pub hover_glide: Option<crate::gfx::R>,
     /// Start page: which view, and when the last view change started (slide)
@@ -1312,6 +1323,7 @@ impl Model {
             cal_month: (1405, 1),
             cal_sel: (1405, 1, 1),
             cal_events: HashMap::new(),
+        cal_opts: false,
             hover_glide: None,
             start_view: StartView::Home,
             page_centre: false,

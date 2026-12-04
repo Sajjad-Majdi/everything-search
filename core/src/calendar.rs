@@ -199,6 +199,51 @@ const GREGORIAN: &[Row] = &[
     (12, 25, "کریسمس", false),
 ];
 
+/// The four kinds of occasions the calendar page can show or hide (a user's ask, 2026-12-03): religious (lunar),
+/// the Islamic Republic's, Iranian (national, cultural, professional days) and Gregorian (international days).
+pub const SET_NAMES: [&str; 4] = ["اسلامی", "جمهوری اسلامی", "ایرانی", "میلادی"];
+/// Their keys in bar.json's "calendar_occasions".
+pub const SET_KEYS: [&str; 4] = ["lunar", "republic", "iranian", "gregorian"];
+
+/// Words that mark an occasion of the Islamic Republic (checked first: «رحلت امام خمینی», «روز جهانی قدس»).
+const REPUBLIC_WORDS: &[&str] = &[
+    "جمهوری اسلامی", "انقلاب", "خمینی", "ارتش", "سپاه", "بسیج", "شهید", "شهدا", "دفاع مقدس", "جانباز", "آزادگان", "ایثار",
+    "استکبار", "نیروی دریایی", "نیروی هوایی", "نیروی انتظامی", "قوه", "مجلس", "پاسدار", "رهبر", "ولایت", "بصیرت", "قیام",
+    "خرمشهر", "عملیات", "هسته", "قدس", "مقاومت", "رزمنده", "تروریسم", "حجاب", "عفاف", "روحانیت", "آمریکا", "بهشتی",
+    "مطهری", "رجایی", "باهنر", "چمران", "سلیمانی", "اسلامی",
+];
+/// Words of the religious (lunar Hijri) occasions.
+const LUNAR_WORDS: &[&str] = &[
+    "(ع)", "(س)", "(ص)", "(عج)", "امام", "حضرت", "پیامبر", "رسول", "فطر", "قربان", "غدیر", "عاشورا", "تاسوعا", "اربعین",
+    "رمضان", "شعبان", "مبعث", "عرفه", "مباهله", "قمری", "قدر", "ولادت", "شهادت", "وفات", "اعتکاف", "محرم", "عید سعید",
+];
+/// Words of the international (Gregorian) days.
+const WORLD_WORDS: &[&str] = &["جهانی", "بین\u{200c}المللی", "بین المللی", "بین\u{200c}الملل", "میلادی", "کریسمس", "ملل متحد"];
+
+/// Which of the four kinds (index into SET_NAMES) an occasion's title belongs to. Titles come from the built-in
+/// tables or from the official calendar online, which carries no kind, so it goes by the words in the title.
+pub fn occasion_set(title: &str) -> usize {
+    let has = |ws: &[&str]| ws.iter().any(|w| title.contains(w));
+    // a holy name's mark wins (a birth that is also "روز جانباز" stays religious)
+    if has(&["(ع)", "(س)", "(ص)", "(عج)"]) {
+        0
+    } else if has(REPUBLIC_WORDS) {
+        1
+    } else if has(LUNAR_WORDS) {
+        0
+    } else if has(WORLD_WORDS) {
+        3
+    } else {
+        2
+    }
+}
+
+/// Which kinds of occasions are shown (bar.json "calendar_occasions"; each on unless turned off).
+pub fn shown_sets() -> [bool; 4] {
+    let v: serde_json::Value = std::fs::read_to_string(crate::util::data_dir().join("bar.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    SET_KEYS.map(|k| v["calendar_occasions"][k].as_bool().unwrap_or(true))
+}
+
 /// All occasions of a Gregorian day: official holidays first, then the rest.
 pub fn occasions(gy: i64, gm: i64, gd: i64) -> Vec<Occasion> {
     let jdn = g2d(gy, gm, gd);
@@ -417,5 +462,28 @@ mod tests {
     fn persian_digits() {
         assert_eq!(fa_digits("1405/09/06"), "۱۴۰۵/۰۹/۰۶");
         assert_eq!(fa_digits("ab"), "ab");
+    }
+
+    #[test]
+    fn each_built_in_occasion_lands_in_its_kind() {
+        // every lunar row is religious, every Gregorian row international
+        for &(_, _, t, _) in LUNAR {
+            assert_eq!(occasion_set(t), 0, "{t}");
+        }
+        for &(_, _, t, _) in GREGORIAN {
+            assert_eq!(occasion_set(t), 3, "{t}");
+        }
+        let republic = ["روز جمهوری اسلامی", "روز ملی فناوری هسته\u{200c}ای", "روز ارتش جمهوری اسلامی", "فتح خرمشهر", "رحلت امام خمینی", "قیام ۱۵ خرداد", "روز قوه قضاییه", "قیام ۱۷ شهریور", "آغاز هفته دفاع مقدس", "روز مبارزه با تروریسم", "روز دانش\u{200c}آموز و مبارزه با استکبار جهانی", "روز بسیج مستضعفان", "روز بصیرت و میثاق امت با ولایت", "بازگشت امام خمینی به ایران", "روز نیروی هوایی", "پیروزی انقلاب اسلامی", "قیام مردم تبریز", "روز جهانی قدس", "روز نیروی دریایی", "بازگشت آزادگان به میهن"];
+        let iranian = ["عید نوروز", "روز طبیعت", "روز بزرگداشت سعدی", "روز ملی خلیج فارس", "روز معلم", "روز بزرگداشت فردوسی", "سالروز مشروطیت", "روز خبرنگار", "روز بزرگداشت ابوعلی سینا و روز پزشک", "روز ملی سینما", "شب یلدا", "روز درختکاری", "روز ملی شدن صنعت نفت ایران", "روز دانشجو", "روز حسابدار", "آغاز سال تحصیلی", "روز کتاب و کتاب\u{200c}خوانی"];
+        for t in republic {
+            assert_eq!(occasion_set(t), 1, "{t}");
+        }
+        for t in iranian {
+            assert_eq!(occasion_set(t), 2, "{t}");
+        }
+        // every Jalali row is either the Republic's or Iranian
+        for &(_, _, t, _) in JALALI {
+            assert!(matches!(occasion_set(t), 1 | 2), "{t}");
+        }
     }
 }

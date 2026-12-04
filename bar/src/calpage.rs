@@ -27,8 +27,14 @@ fn fa(n: i64) -> String {
     cal::fa_digits(&n.to_string())
 }
 
-/// The occasions of a Jalali day: (text, holiday). time.ir's when its month is cached, else the built-in table.
+/// The occasions of a Jalali day the user keeps on (the calendar's settings): (text, holiday).
 pub fn day_occasions(m: &Model, jy: i64, jm: i64, jd: i64) -> Vec<(String, bool)> {
+    day_all(m, jy, jm, jd).into_iter().filter(|(t, _)| m.cfg.cal_sets[cal::occasion_set(t)]).collect()
+}
+
+/// All occasions of a Jalali day: (text, holiday). time.ir's when its month is cached, else the built-in table.
+/// (A hidden kind still makes its official holiday red: the day is off all the same.)
+pub fn day_all(m: &Model, jy: i64, jm: i64, jd: i64) -> Vec<(String, bool)> {
     if let Some(list) = m.cal_events.get(&(jy, jm)) {
         return list.iter().filter(|e| e.jd == jd).map(|e| (e.title.clone(), e.holiday)).collect();
     }
@@ -115,7 +121,7 @@ pub fn draw_calendar(cv: &Canvas, t: &Theme, m: &Model, anchor: R, w: f32, h: f3
         let is_today = (jy, jm, d) == today;
         let is_sel = (jy, jm, d) == (sy, sm, sd);
         let dayocc = day_occasions(m, jy, jm, d);
-        let red = col == 6 || dayocc.iter().any(|(_, hol)| *hol);
+        let red = col == 6 || day_all(m, jy, jm, d).iter().any(|(_, hol)| *hol);
         let dot = R::new(r.cx() - 18.0 * s, r.y + 3.0 * s, 36.0 * s, 36.0 * s);
         if is_today {
             cv.fill_round(dot, 18.0 * s, t.accent);
@@ -150,8 +156,51 @@ pub fn draw_calendar(cv: &Canvas, t: &Theme, m: &Model, anchor: R, w: f32, h: f3
         }
     }
 
-    // 5. the footer: back to today, Windows' notifications, the date settings
+    // 5. the footer: back to today, Windows' notifications, the date settings; the occasions' settings at the end
     let fy = panel.b() - foot_h + 6.0 * s;
+    let or = R::new(panel.r() - pad - 30.0 * s, fy + 2.0 * s, 30.0 * s, 30.0 * s);
+    if hov(Hit::CalOpts) || m.cal_opts {
+        cv.fill_round(or, 9.0 * s, t.hover);
+    }
+    cv.glyph(0xE713, or, 13.0 * s, if m.cal_opts { t.accent } else { t.text2 });
+    hits.push((or, Hit::CalOpts));
+
+    // the occasions' small panel: opens above its button, over the page, and closes again (the button, or a click
+    // anywhere else); one switch per kind of occasion
+    if m.cal_opts {
+        let (row_h, head) = (34.0 * s, 34.0 * s);
+        let (qw, qh) = (220.0 * s, head + 4.0 * row_h + 10.0 * s);
+        let q = R::new(or.r() - qw, or.y - 8.0 * s - qh, qw, qh);
+        cv.shadow(q, 14.0 * s, 6.0 * s, 18.0 * s, if t.solid.0 < 0.5 { 0.45 } else { 0.18 });
+        cv.fill_round(q, 14.0 * s, t.solid);
+        cv.stroke_round(q, 14.0 * s, t.line, 1.0);
+        let qx = q.x + 12.0 * s;
+        let qiw = qw - 24.0 * s;
+        cv.text_mixed("\u{0645}\u{0646}\u{0627}\u{0633}\u{0628}\u{062a}\u{200c}\u{0647}\u{0627}", R::new(qx, q.y + 8.0 * s, qiw, 22.0 * s), 12.5 * s, 600, Align::Right, t.text2);
+        let mut ph_hits = vec![];
+        for (k, name) in cal::SET_NAMES.iter().enumerate() {
+            let r = R::new(q.x + 6.0 * s, q.y + head + k as f32 * row_h, qw - 12.0 * s, row_h);
+            let hh = Hit::CalSet(k as u8);
+            if hov(hh) {
+                cv.fill_round(r, 8.0 * s, t.hover);
+            }
+            let on = m.cfg.cal_sets[k];
+            // a tick box at the right (the first thing an RTL reader meets), the name to its left
+            let bx = R::new(r.r() - 6.0 * s - 18.0 * s, r.cy() - 9.0 * s, 18.0 * s, 18.0 * s);
+            if on {
+                cv.fill_round(bx, 5.0 * s, t.accent);
+                cv.glyph(0xE73E, bx, 11.0 * s, t.on_accent);
+            } else {
+                cv.stroke_round(bx, 5.0 * s, t.text3, 1.2 * s);
+            }
+            cv.text_mixed(name, R::new(r.x + 8.0 * s, r.y, bx.x - r.x - 16.0 * s, r.h), 13.0 * s, 500, Align::Right, if on { t.text } else { t.text2 });
+            ph_hits.push((r, hh));
+        }
+        // its rows first, then the panel itself: they win over the page under it
+        ph_hits.push((q, Hit::CalPop));
+        ph_hits.extend(hits);
+        hits = ph_hits;
+    }
     cv.line(ix, fy - 4.0 * s, panel.r() - pad, fy - 4.0 * s, t.line, 1.0);
     let mut fx = ix;
     let not_today = (jy, jm) != (today.0, today.1) || (sy, sm, sd) != today;
