@@ -121,6 +121,21 @@ pub fn run(o: &Opts) -> Result<String, String> {
         m.cal_month = (jy, jm);
         m.cal_sel = (jy, jm, jd);
         // shots of the occasions' settings: RSD_SHOT_CALSETS="1011" (lunar, republic, iranian, gregorian) opens them
+        // shots of the update notice: RSD_SHOT_UPD="0.2.9" (a pretend offer), "0.2.9:later" (put off: the settings
+        // panel's button), "0.2.9:42" (downloading, 42 %)
+        if let Ok(v) = std::env::var("RSD_SHOT_UPD") {
+            let mut it = v.split(':');
+            let ver = it.next().unwrap_or("0.2.9").to_string();
+            m.upd = Some(rtbcore::update::Offer { version: ver, url: String::new(), size: 0, notes: vec![] });
+            match it.next() {
+                Some("later") => {
+                    m.upd_later = true;
+                    m.cal_opts = true;
+                }
+                Some(p) => m.upd_prog = p.parse::<f32>().ok().map(|x| x / 100.0),
+                None => {}
+            }
+        }
         if let Ok(v) = std::env::var("RSD_SHOT_CALSETS") {
             m.cal_opts = true;
             for (k, c) in v.chars().take(4).enumerate() {

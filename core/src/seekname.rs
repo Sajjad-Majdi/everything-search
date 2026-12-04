@@ -15,7 +15,7 @@ pub const SEEK_DIR: &str = "Everything Search";
 /// The Apps & features key.
 pub const SEEK_APPID: &str = "com.sm.everythingsearch";
 /// Its own version (Rust Taskbar's crates keep theirs).
-pub const SEEK_VERSION: &str = "0.2.2";
+pub const SEEK_VERSION: &str = "0.2.3";
 
 /// The names before the rename: the setup removes that install (shortcut, autostart, Apps & features entry, files)
 /// and the app moves its data folder (settings, history, AI sign-in) to the new one on its first start.

@@ -63,7 +63,10 @@ pub fn draw_calendar(cv: &Canvas, t: &Theme, m: &Model, anchor: R, w: f32, h: f3
     let occ_line = 22.0 * s;
     let occ_h = if occ.is_empty() { 0.0 } else { 14.0 * s + occ.iter().map(|(o, _)| if cv.measure(o, 12.5 * s, 400) > iw - 18.0 * s { 2.0 } else { 1.0 }).sum::<f32>() * occ_line };
     let foot_h = 44.0 * s;
-    let ph = (pad + head_h + 10.0 * s + month_h + wk_h + rows * cell_h + 8.0 * s + occ_h + foot_h).round();
+    // the update notice at the top (a newer version, not put off with Later; or its download / failure)
+    let notice = m.upd.is_some() && (!m.upd_later || m.upd_prog.is_some() || m.upd_err.is_some());
+    let note_h = if notice { 44.0 * s } else { 0.0 };
+    let ph = (pad + note_h + head_h + 10.0 * s + month_h + wk_h + rows * cell_h + 8.0 * s + occ_h + foot_h).round();
     let px = (anchor.r() - pw).clamp(8.0 * s, w - pw - 8.0 * s).round();
     let py = if anchor.y > h / 2.0 { anchor.y - 12.0 * s - ph } else { anchor.b() + 12.0 * s }.clamp(8.0 * s, (h - ph - 8.0 * s).max(8.0 * s)).round();
     let panel = R::new(px, py, pw, ph);
@@ -72,8 +75,43 @@ pub fn draw_calendar(cv: &Canvas, t: &Theme, m: &Model, anchor: R, w: f32, h: f3
     let ix = panel.x + pad;
     let hov = |hh: Hit| hover == Some(hh);
 
-    // 1. the chosen day in the three calendars: the day number big on the left, the dates right-aligned
+    // 0. the update notice: a small line with Update and Later (like Rust File Explorer's)
     let mut y = panel.y + pad;
+    if notice && let Some(o) = &m.upd {
+        let nr = R::new(ix, y - 6.0 * s, iw, 36.0 * s);
+        cv.fill_round(nr, 10.0 * s, t.accent.a(0.14));
+        let (msg, buttons) = match (m.upd_prog, &m.upd_err) {
+            (Some(p), _) if p >= 1.0 => ("Installing the update...".to_string(), false),
+            (Some(p), _) => (format!("Downloading {}... {}%", o.version, (p * 100.0).round() as i64), false),
+            (None, Some(e)) => (e.clone(), true),
+            (None, None) => (format!("Version {} is ready", o.version), true),
+        };
+        let mut bx = nr.r() - 6.0 * s;
+        if buttons {
+            for (label, hh, main) in [("Later", Hit::CalUpdLater, false), ("Update", Hit::CalUpd, true)] {
+                let bw = cv.measure(label, 12.0 * s, 600) + 22.0 * s;
+                let br = R::new(bx - bw, nr.y + 5.0 * s, bw, nr.h - 10.0 * s);
+                if main {
+                    cv.fill_round(br, 8.0 * s, if hov(hh) { t.accent.a(0.85) } else { t.accent });
+                } else if hov(hh) {
+                    cv.fill_round(br, 8.0 * s, t.hover);
+                }
+                cv.text(label, br, 12.0 * s, 600, Align::Center, if main { t.on_accent } else { t.text2 });
+                hits.push((br, hh));
+                bx = br.x - 4.0 * s;
+            }
+        } else if let Some(p) = m.upd_prog {
+            // a thin bar under the line while it downloads
+            let tr = R::new(nr.x + 12.0 * s, nr.b() - 7.0 * s, nr.w - 24.0 * s, 3.0 * s);
+            cv.fill_round(tr, 1.5 * s, t.track);
+            cv.fill_round(R::new(tr.x, tr.y, (tr.w * p).max(3.0 * s), tr.h), 1.5 * s, t.accent);
+        }
+        cv.glyph(0xE896, R::new(nr.x + 8.0 * s, nr.y, 18.0 * s, nr.h), 12.0 * s, t.accent);
+        cv.text(&msg, R::new(nr.x + 30.0 * s, nr.y, bx - nr.x - 34.0 * s, nr.h), 12.5 * s, 500, Align::Left, t.text);
+        y += note_h;
+    }
+
+    // 1. the chosen day in the three calendars: the day number big on the left, the dates right-aligned
     let (gy, gm, gd) = datetime::from_jalali(sy, sm, sd).unwrap_or((2026, 1, 1));
     let wd = datetime::weekday(gy, gm, gd);
     let is_friday = wd == 4;
@@ -169,7 +207,8 @@ pub fn draw_calendar(cv: &Canvas, t: &Theme, m: &Model, anchor: R, w: f32, h: f3
     // anywhere else); one switch per kind of occasion
     if m.cal_opts {
         let (row_h, head) = (34.0 * s, 34.0 * s);
-        let (qw, qh) = (220.0 * s, head + 4.0 * row_h + 10.0 * s);
+        let ver_h = 34.0 * s;
+        let (qw, qh) = (220.0 * s, head + 4.0 * row_h + 6.0 * s + ver_h);
         let q = R::new(or.r() - qw, or.y - 8.0 * s - qh, qw, qh);
         cv.shadow(q, 14.0 * s, 6.0 * s, 18.0 * s, if t.solid.0 < 0.5 { 0.45 } else { 0.18 });
         cv.fill_round(q, 14.0 * s, t.solid);
@@ -195,6 +234,19 @@ pub fn draw_calendar(cv: &Canvas, t: &Theme, m: &Model, anchor: R, w: f32, h: f3
             }
             cv.text_mixed(name, R::new(r.x + 8.0 * s, r.y, bx.x - r.x - 16.0 * s, r.h), 13.0 * s, 500, Align::Right, if on { t.text } else { t.text2 });
             ph_hits.push((r, hh));
+        }
+        // the version, small, at the bottom; with an update put off by Later, its Update button beside it
+        let vy = q.b() - ver_h;
+        cv.line(q.x + 12.0 * s, vy, q.r() - 12.0 * s, vy, t.line, 1.0);
+        let vr = R::new(qx, vy, qiw, ver_h);
+        cv.text(&format!("Version {}", rtbcore::seekname::SEEK_VERSION), vr, 11.5 * s, 400, Align::Right, t.text3);
+        if let Some(o) = m.upd.as_ref().filter(|_| m.upd_later && m.upd_prog.is_none()) {
+            let label = format!("Update to {}", o.version);
+            let bw = cv.measure(&label, 11.5 * s, 600) + 18.0 * s;
+            let br = R::new(vr.x, vr.y + 5.0 * s, bw, vr.h - 10.0 * s);
+            cv.fill_round(br, 7.0 * s, if hov(Hit::CalUpd) { t.accent.a(0.85) } else { t.accent });
+            cv.text(&label, br, 11.5 * s, 600, Align::Center, t.on_accent);
+            ph_hits.push((br, Hit::CalUpd));
         }
         // its rows first, then the panel itself: they win over the page under it
         ph_hits.push((q, Hit::CalPop));

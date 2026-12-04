@@ -53,6 +53,38 @@ const WM_QDATA: u32 = WM_APP + 19;
 const WM_VDESK: u32 = WM_APP + 22;
 /// time.ir's occasions arrived (calendar page)
 const WM_CALDATA: u32 = WM_APP + 23;
+/// the update check found a newer version (in UPD_SLOT); the download moved on (wparam = per mille); it ended
+/// (wparam 1 = the setup runs, 0 = failed: the reason in UPD_ERR)
+const WM_UPD: u32 = WM_APP + 60;
+const WM_UPDPROG: u32 = WM_APP + 61;
+const WM_UPDDONE: u32 = WM_APP + 62;
+static UPD_SLOT: Mutex<Option<(rtbcore::update::Offer, bool)>> = Mutex::new(None);
+static UPD_ERR: Mutex<Option<String>> = Mutex::new(None);
+
+fn post_main(msg: u32, wp: usize) {
+    let h = HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _);
+    unsafe {
+        let _ = PostMessageW(Some(h), msg, WPARAM(wp), LPARAM(0));
+    }
+}
+
+/// The update checks: a few seconds after start, then every 12 hours (silent when offline or up to date). A local
+/// build (WT_NO_UPDATE at compile time) and the self-test never check.
+fn upd_schedule() {
+    if !rtbcore::update::ENABLED || std::env::var("RSD_SELFTEST").is_ok() {
+        return;
+    }
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_secs(8));
+        loop {
+            if let Ok(Some(found)) = rtbcore::update::check_snoozed("es", rtbcore::seekname::SEEK_VERSION, false) {
+                *UPD_SLOT.lock().unwrap() = Some(found);
+                post_main(WM_UPD, 0);
+            }
+            std::thread::sleep(std::time::Duration::from_secs(12 * 3600));
+        }
+    });
+}
 /// one motion frame, posted by the frame clock thread once per compositor frame
 const WM_FRAME: u32 = WM_APP + 24;
 /// a program picked by "Pin a program…" waits in PIN_PICK
@@ -2940,13 +2972,49 @@ impl App {
         let kind = self.panel.as_ref().map(|p| p.kind);
         let bar = self.panel.as_ref().map(|p| p.bar).unwrap_or(0);
         // the occasions' small panel is open: a click anywhere else only closes it
-        if self.m.cal_opts && !matches!(hit, Hit::CalOpts | Hit::CalSet(_) | Hit::CalPop) {
+        if self.m.cal_opts && !matches!(hit, Hit::CalOpts | Hit::CalSet(_) | Hit::CalPop | Hit::CalUpd) {
             self.m.cal_opts = false;
             self.paint_panel();
             return;
         }
         match hit {
             Hit::CalPop => return,
+            Hit::CalUpd => {
+                // download (progress on the notice), then the setup closes this app and starts the new one
+                if self.m.upd_prog.is_none()
+                    && let Some(o) = self.m.upd.clone()
+                {
+                    self.m.upd_prog = Some(0.0);
+                    self.m.upd_err = None;
+                    self.m.upd_later = false;
+                    self.m.cal_opts = false;
+                    std::thread::spawn(move || {
+                        let r = rtbcore::update::download(&o, &|d, t| {
+                            post_main(WM_UPDPROG, if t > 0 { (d * 1000 / t).min(1000) as usize } else { 0 });
+                            true
+                        })
+                        .and_then(|p| rtbcore::update::install(&p));
+                        match r {
+                            Ok(()) => post_main(WM_UPDDONE, 1),
+                            Err(e) => {
+                                *UPD_ERR.lock().unwrap() = Some(e);
+                                post_main(WM_UPDDONE, 0);
+                            }
+                        }
+                    });
+                }
+                self.paint_panel();
+                return;
+            }
+            Hit::CalUpdLater => {
+                if let Some(o) = &self.m.upd {
+                    rtbcore::update::snooze("es", &o.version);
+                }
+                self.m.upd_later = true;
+                self.m.upd_err = None;
+                self.paint_panel();
+                return;
+            }
             Hit::CalPrev | Hit::CalNext => {
                 let (jy, jm) = self.m.cal_month;
                 self.m.cal_month = crate::calpage::add_months(jy, jm, if hit == Hit::CalNext { 1 } else { -1 });
@@ -5881,6 +5949,40 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             a.paint_all();
         })
         .is_some(),
+        WM_UPD => with_app(|a| {
+            if let Some((o, snoozed)) = UPD_SLOT.lock().unwrap().take()
+                && a.m.upd_prog.is_none()
+            {
+                a.m.upd = Some(o);
+                a.m.upd_later = snoozed;
+                if a.kind() == Some(PanelKind::Calendar) {
+                    a.paint_panel();
+                }
+            }
+        })
+        .is_some(),
+        WM_UPDPROG => with_app(|a| {
+            if a.m.upd_prog.is_some() {
+                a.m.upd_prog = Some(wp.0 as f32 / 1000.0);
+                if a.kind() == Some(PanelKind::Calendar) {
+                    a.paint_panel();
+                }
+            }
+        })
+        .is_some(),
+        WM_UPDDONE => with_app(|a| {
+            if wp.0 == 1 {
+                // the setup closes this app in a moment; nothing to do but wait
+                a.m.upd_prog = Some(1.0);
+            } else {
+                a.m.upd_prog = None;
+                a.m.upd_err = UPD_ERR.lock().unwrap().take();
+            }
+            if a.kind() == Some(PanelKind::Calendar) {
+                a.paint_panel();
+            }
+        })
+        .is_some(),
         WM_CALDATA => with_app(|a| {
             a.cal_fail = if wp.0 == 0 { Some(std::time::Instant::now()) } else { None };
             a.load_cal_month();
@@ -6613,6 +6715,7 @@ fn run_with(target: Option<taskbar::Target>, quit_after: Option<u64>, win_key: b
         CreateWindowExW(WS_EX_TOOLWINDOW, PCWSTR(cls.as_ptr()), PCWSTR(title.as_ptr()), WS_POPUP, 0, 0, 0, 0, None, None, Some(inst.into()), None).map_err(|e| e.message())?
     };
     MAIN_HWND.store(main.0 as isize, Ordering::SeqCst);
+    upd_schedule();
     let post = |msg: u32| {
         let h = HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _);
         unsafe {

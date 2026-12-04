@@ -226,6 +226,9 @@ pub enum Hit {
     CalSet(u8),
     /// the occasions' small panel itself (a click there between its rows does nothing)
     CalPop,
+    /// the update notice's Update and Later (Update also next to the version in the settings panel)
+    CalUpd,
+    CalUpdLater,
     /// right-click menu row
     Menu(usize),
     /// settings page: (option, value)

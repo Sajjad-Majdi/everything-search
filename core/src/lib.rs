@@ -42,3 +42,5 @@ pub mod seekname;
 pub mod trayclock;
 pub mod winf;
 pub mod wlan;
+/// Built-in updates (manifest on the site, download, silent setup)
+pub mod update;

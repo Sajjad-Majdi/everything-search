@@ -1190,6 +1190,12 @@ pub struct Model {
     pub cal_events: HashMap<(i64, i64), Vec<rtbcore::timeir::Event>>,
     /// the calendar page's settings row (which kinds of occasions show) is open
     pub cal_opts: bool,
+    /// a newer version on the update server (rtbcore::update), "Later" pressed for it (the notice goes, the settings
+    /// panel keeps an Update button), the download's share while it runs, and why the last try failed
+    pub upd: Option<rtbcore::update::Offer>,
+    pub upd_later: bool,
+    pub upd_prog: Option<f32>,
+    pub upd_err: Option<String>,
     /// the hover plate while it glides between two tiles (motion)
     pub hover_glide: Option<crate::gfx::R>,
     /// Start page: which view, and when the last view change started (slide)
@@ -1324,6 +1330,10 @@ impl Model {
             cal_sel: (1405, 1, 1),
             cal_events: HashMap::new(),
         cal_opts: false,
+        upd: None,
+        upd_later: false,
+        upd_prog: None,
+        upd_err: None,
             hover_glide: None,
             start_view: StartView::Home,
             page_centre: false,
