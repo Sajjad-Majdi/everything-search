@@ -415,6 +415,18 @@ fn apply_reads(a: &mut App) {
     let dev = a.dev;
     with_cs(|c| {
         c.dev = dev as *const Dev as usize;
+        if reads.is_empty() && !c.faces.is_empty() {
+            let n = EMPTY_READS.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == 1 {
+                taskbar::log("clock: no taskbar found; the clock stays for a while");
+            }
+            if n < EMPTY_HOLD {
+                return;
+            }
+            taskbar::log("clock: no taskbar for a long time; the clock is taken away");
+        } else {
+            EMPTY_READS.store(0, Ordering::SeqCst);
+        }
         // taskbars that are gone (or show no clock any more for good) take their face with them
         c.faces.retain(|f| {
             let keep = reads.iter().any(|r| r.tray == f.tray);
@@ -595,6 +607,13 @@ fn bar_of_face(a: &App, tray: isize) -> usize {
 
 /// how often a clock showed its hover plate (the self-test: on a test desktop the pointer is never really there, so
 /// Windows ends the hover at once)
+/// reads in a row that found no taskbar at all while our clock was showing
+static EMPTY_READS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Windows hides its taskbars from the list for a few seconds at times (Start, search or the notification centre
+/// open: the log showed `clock: taskbars []` gaps of 1-24 s with the same taskbar before and after). Our clock stays
+/// through such a gap instead of leaving Windows' own clock to be clicked (a user's report, 2026-12-04).
+const EMPTY_HOLD: u32 = 30;
+
 static HOVERS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 fn set_state(h: HWND, st: State, a: &mut App) -> Option<isize> {

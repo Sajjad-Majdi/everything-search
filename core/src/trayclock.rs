@@ -21,6 +21,28 @@ pub struct Taskbar {
 /// Explorer's taskbars on this desktop: the main one and those of other monitors. Windows of the same classes made
 /// by other programs (Rust Taskbar's own tray host is a "Shell_TrayWnd") are left out.
 pub fn taskbars() -> Vec<Taskbar> {
+    // FindWindowExW walks every top-level window of the desktop; EnumWindows was seen to skip the taskbar for a few
+    // seconds at times (it then counts as gone)
+    let mut found = vec![];
+    for (class, primary) in [("Shell_TrayWnd", true), ("Shell_SecondaryTrayWnd", false)] {
+        let c = wide(class);
+        let mut prev: Option<HWND> = None;
+        for _ in 0..16 {
+            let Ok(h) = (unsafe { FindWindowExW(None, prev, PCWSTR(c.as_ptr()), PCWSTR::null()) }) else { break };
+            if h.is_invalid() {
+                break;
+            }
+            prev = Some(h);
+            let mut pid = 0u32;
+            unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
+            if is_explorer(&process_path(pid)) {
+                found.push(Taskbar { hwnd: h.0 as isize, primary });
+            }
+        }
+    }
+    if !found.is_empty() {
+        return found;
+    }
     let mut out = vec![];
     unsafe extern "system" fn each(h: HWND, lp: LPARAM) -> windows::core::BOOL {
         let v = unsafe { &mut *(lp.0 as *mut Vec<Taskbar>) };
